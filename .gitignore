@@ -3,6 +3,7 @@
 /.venv/
 /.deps/
 /results/
+/models/
 __pycache__/
 *.py[cod]
 *.air

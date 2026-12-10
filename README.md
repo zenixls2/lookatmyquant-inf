@@ -24,8 +24,23 @@ It does not distribute model weights.
 
 Requirements: Apple Silicon macOS, Xcode with the Metal toolchain, Python 3.11+
 with NumPy, Rust/Cargo, `pkg-config`, `json-c`, and `libarchive`.
-Use a compatible packed Inkling-2-Mini checkpoint (the historical experiments
-used Inkling-2-Mini-LookAtMyQuant-3.9GB).
+Use the packed Inkling-2-Mini checkpoint listed below.
+
+### Model downloads
+
+| Model | Hugging Face repository | Usage |
+|---|---|---|
+| LookAtMyQuant 3.9 GB | [shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB) | Target checkpoint used for validation |
+| Original Inkling-2-Mini | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Original model, upstream reference |
+| Intuit DSpark | [intuit/Inkling-2-Mini-dspark](https://huggingface.co/intuit/Inkling-2-Mini-dspark) | Optional experimental drafter |
+| Inco DFlash2 | [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) | Optional experimental drafter |
+
+The standalone runtime requires the packed LookAtMyQuant checkpoint format.
+The original model is not a drop-in replacement. Neither drafter is required
+for ordinary serial inference. See [Speculative draft models](docs/drafters.md)
+for experimental usage.
+
+### Build
 
 ```sh
 brew install pkg-config json-c libarchive rust
@@ -49,7 +64,10 @@ Xcode Metal toolchain if `xcrun -sdk macosx metal` is unavailable.
 Set the local checkpoint directory and start the server:
 
 ```sh
-export CHECKPOINT=/absolute/path/to/Inkling-2-Mini-LookAtMyQuant-3.9GB
+pip install huggingface_hub
+hf download shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB \
+    --local-dir ./models/Inkling-2-Mini-LookAtMyQuant-3.9GB
+export CHECKPOINT="$PWD/models/Inkling-2-Mini-LookAtMyQuant-3.9GB"
 ./build/native-owned-http --checkpoint="$CHECKPOINT" --model=inkling-2-mini \
     --port=8080 --context=4096 --prefill-width=1 \
     --kernel-config=native_kernel_config.json

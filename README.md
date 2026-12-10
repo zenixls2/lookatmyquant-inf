@@ -39,7 +39,7 @@ git -C .deps/lookatmyquant checkout 6170110d7f564f2abc825034d6dbb41894206e17
 
 export LIBARCHIVE_PREFIX="$(brew --prefix libarchive)"
 python build_native_target_checkpoint.py \
-    --upstream .deps/lookatmyquant --output build --http
+    --upstream=.deps/lookatmyquant --output=build --http
 ```
 
 The upstream checkout supplies pinned shader source at build time; MLX is not
@@ -63,7 +63,67 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 The server listens on loopback and serves one request at a time. Greedy
 generation is the supported sampling mode. Reasoning tokens count toward the
-completion limit. See [Serving](docs/serving.md) for configuration and SSD use.
+completion limit.
+
+## Native command-line configuration
+
+The server accepts `--parameter=value` options in any order.
+
+| Parameter | Default | Description |
+|---|---|---|
+| `--checkpoint=PATH` | Required | Local packed model directory |
+| `--model=ID` | `inkling-2-mini` | Model ID exposed by the HTTP API |
+| `--port=PORT` | `8080` | Loopback HTTP port |
+| `--context=TOKENS` | `4096` | Reserved context capacity |
+| `--prefill-width=ROWS` | `1` | Prompt processing chunk size (1–8) |
+| `--kernel-config=PATH` | `build/native_kernel_config.json` | Optional kernel configuration override |
+
+The build copies the default kernel configuration alongside the executable.
+The native runtime reads this file automatically and merges any supplied
+JSON override before opening the checkpoint. Override values take precedence
+over inherited kernel environment variables. Unknown options, duplicate
+command-line parameters, and invalid kernel settings are rejected.
+
+For example, the minimal launch command is:
+
+```sh
+./build/native-owned-http --checkpoint="$CHECKPOINT"
+```
+
+### Experimental SSD-backed context
+
+```sh
+mkdir -p results/ssd
+NATIVE_SSD_DIR="$PWD/results/ssd" \
+NATIVE_SSD_SINK_TOKENS=32 \
+NATIVE_SSD_RECENT_PAGES=1024 \
+NATIVE_SSD_READ_WORKERS=4 \
+NATIVE_SSD_RESIDENT_RECENT=1 \
+caffeinate -i ./build/native-owned-http \
+    --checkpoint="$CHECKPOINT" \
+    --context=12800 \
+    --kernel-config=native_kernel_ssd_config.json
+```
+
+This retains 8,192 recent tokens plus sink tokens in global attention.
+Quality at the full 12,800-token capacity remains experimental. See
+[Serving](docs/serving.md) for memory sizing and configuration details.
+
+### Benchmark
+
+```sh
+mkdir -p results
+python bench_native_target_checkpoint.py \
+    --build-dir=build --skip-build \
+    --checkpoint="$CHECKPOINT" \
+    --kernel-config=native_kernel_config.json \
+    --preset=128 --output=results/short.json
+```
+
+The native benchmark executable also accepts
+`--checkpoint=PATH --build-dir=PATH --spec=PATH --kernel-config=PATH`
+directly, using a prepared JSON benchmark specification. See
+[Benchmarking and quality gates](docs/validation.md).
 
 ## Research status
 

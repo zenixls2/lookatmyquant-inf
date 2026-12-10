@@ -1,0 +1,14 @@
+lookatmyquant-inf is an independent research runtime based on experiments with
+lookatmyquant and Inkling-2-Mini.
+
+Upstream: https://github.com/ShinMegamiBoson/lookatmyquant
+Pinned shader source revision: 6170110d7f564f2abc825034d6dbb41894206e17
+Upstream copyright (c) 2026 Shin Megami Boson; MIT License.
+
+The generated packed Metal shader header derives from that upstream source.
+The upstream license accompanies this repository in LICENSE. Model
+checkpoints, tokenizer assets, draft weights, and evaluation corpora are not
+distributed here and retain their respective licenses.
+
+The Rust tokenizer uses third-party crates listed in native_tokenizer/Cargo.lock.
+Their respective licenses apply.

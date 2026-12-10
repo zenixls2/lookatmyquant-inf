@@ -1,0 +1,12 @@
+[package]
+name = "kv_native_tokenizer"
+version = "0.1.0"
+edition = "2021"
+[lib]
+crate-type = ["staticlib", "cdylib"]
+[dependencies]
+aho-corasick = "=1.1.5"
+foldhash = "=0.2.0"
+fancy-regex = "=0.16.2"
+serde_json = { version = "=1.0.154", features = ["preserve_order"] }
+uuid = { version = "=1.29.3", features = ["v4"] }

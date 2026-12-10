@@ -1,0 +1,6 @@
+[project]
+name = "lookatmyquant-inf"
+version = "0.1.0"
+description = "Research runtime for packed Inkling inference on Apple Silicon"
+requires-python = ">=3.11"
+dependencies = ["numpy>=2", "tokenizers>=0.20"]

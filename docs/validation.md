@@ -18,6 +18,12 @@ experiments supply `--reference` with a JSON containing `prompt_ids`,
 `output_ids`, and `shared_loop_kv` (and `decode_ids` for teacher forcing).
 The report records the resolved configuration and output IDs.
 
+The native benchmark executable also accepts a JSON specification directly:
+`build/bench-native-target-checkpoint CHECKPOINT build SPEC.json --kernel-config PATH`.
+It reads the default kernel configuration from the build directory and
+merges the supplied override before loading the checkpoint. Omitting the
+optional flag preserves environment-driven benchmark experiments.
+
 For trained compatible DSpark weights, use `--width 8 --dspark-checkpoint
 /path/to/drafter --kernel-config native_kernel_speculative_config.json`.
 Alternatively use `--dflash2-checkpoint /path/to/drafter

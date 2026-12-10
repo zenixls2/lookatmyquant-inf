@@ -1,9 +1,9 @@
-"""Launch the standalone HTTP server with an explicitly validated kernel config."""
+"""Convenience launcher for the native HTTP server."""
 import argparse
 import os
 from pathlib import Path
 
-from bench_native_target_checkpoint import benchmark_environment, DEFAULT_KERNEL_CONFIG
+from bench_native_target_checkpoint import DEFAULT_KERNEL_CONFIG
 from build_native_target_checkpoint import DEFAULT_CHECKPOINT
 
 
@@ -17,12 +17,11 @@ def main():
     parser.add_argument("--context", type=int, default=4096)
     parser.add_argument("--prefill-width", type=int, choices=range(1, 9), default=1)
     args = parser.parse_args()
-    env, flags = benchmark_environment("optimized", args.kernel_config)
     executable = str(args.build_dir.expanduser().resolve() / "native-owned-http")
-    print(f"Loaded {len(flags)} kernel settings from {args.kernel_config}", flush=True)
-    os.execve(executable, [executable, str(args.checkpoint.expanduser().resolve()),
+    os.execv(executable, [executable, str(args.checkpoint.expanduser().resolve()),
                           args.model, str(args.port), str(args.context),
-                          str(args.prefill_width)], env)
+                          str(args.prefill_width), "--kernel-config",
+                          str(args.kernel_config.expanduser().resolve())])
 
 
 if __name__ == "__main__":

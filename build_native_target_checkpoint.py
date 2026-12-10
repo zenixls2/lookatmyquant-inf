@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import shutil
 
 from build_native_layer_checkpoint import build as build_model, DEFAULT_CHECKPOINT, ROOT
 from native_dspark_build import build as build_dspark
@@ -10,6 +11,7 @@ from native_dspark_build import build as build_dspark
 
 def build(directory, upstream, http=False):
     directory.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / "native_kernel_config.json", directory / "native_kernel_config.json")
     model, _ = build_model(directory, upstream)
     prefix = Path(os.environ.get("LIBARCHIVE_PREFIX", "/opt/homebrew/opt/libarchive"))
     flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "json-c"], text=True).split()

@@ -41,6 +41,12 @@ struct native_target_checkpoint {
 };
 
 int initialized_model_load_with_override(initialized_model *m,const char *d,int fast,const char *o) {
+#ifdef OWNED_HTTP_MOCK_SERVER
+    assert(getenv("NATIVE_METAL_CONV_PROJECT_SIMD") &&
+           !strcmp(getenv("NATIVE_METAL_CONV_PROJECT_SIMD"),"2"));
+    assert(getenv("NATIVE_METAL_T1_MOE") &&
+           !strcmp(getenv("NATIVE_METAL_T1_MOE"),"1"));
+#endif
     (void)m; (void)d; (void)o; assert(fast==1); return 1;
 }
 void initialized_model_free(initialized_model *m) { (void)m; }

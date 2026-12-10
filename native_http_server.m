@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include "native_api.h"
 #include "native_tokenizer.h"
+#include "native_kernel_config.h"
 #ifdef NATIVE_HTTP_OWNED_TARGET
 #include "native_owned_http_backend.h"
 #endif
@@ -440,9 +441,11 @@ static void handle(int fd, native_api_model *model, NSString *model_id, size_t c
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc != 6) {
-            fprintf(stderr, "usage: %s MODEL_DIRECTORY MODEL_ID PORT CONTEXT_CAPACITY PREFILL_CHUNK\n", argv[0]); return 2;
+        if (argc != 6 && (argc != 8 || strcmp(argv[6], "--kernel-config"))) {
+            fprintf(stderr, "usage: %s MODEL_DIRECTORY MODEL_ID PORT CONTEXT_CAPACITY PREFILL_CHUNK [--kernel-config PATH]\n", argv[0]); return 2;
         }
+        NSString *directory = [NSBundle.mainBundle.executablePath stringByDeletingLastPathComponent];
+        if (!native_kernel_configure(directory, argc == 8 ? @(argv[7]) : nil)) return 2;
         NSString *model_id = [NSString stringWithUTF8String:argv[2]];
         NSInteger port = [[NSString stringWithUTF8String:argv[3]] integerValue];
         NSInteger capacity = [[NSString stringWithUTF8String:argv[4]] integerValue];

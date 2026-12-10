@@ -2,6 +2,8 @@
 from pathlib import Path
 import http.client
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -35,8 +37,22 @@ class OwnedHTTPBackendTest(unittest.TestCase):
                             *[str(ROOT / source) for source in sources],
                             str(tokenizer / "target/release/libkv_native_tokenizer.a"),
                             "-framework", "Foundation", "-o", str(exe)], check=True)
-            process = subprocess.Popen([str(exe), "unused", "mock", "0", "8", "2"],
-                                       stderr=subprocess.PIPE, text=True)
+            base = Path(directory) / "native_kernel_config.json"
+            shutil.copyfile(ROOT / base.name, base)
+            override = Path(directory) / "override.json"
+            command = [str(exe), "unused", "mock", "0", "8", "2"]
+            for invalid in ('[]', '{', '{"UNKNOWN":"1"}',
+                            '{"NATIVE_METAL_CONV_PROJECT_SIMD":3}',
+                            '{"NATIVE_METAL_CONV_PROJECT_SIMD":"4"}'):
+                override.write_text(invalid)
+                result = subprocess.run([*command, "--kernel-config", str(override)],
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertNotIn("Listening on", result.stderr)
+            override.write_text('{"NATIVE_METAL_CONV_PROJECT_SIMD":"2"}')
+            env = dict(os.environ, NATIVE_METAL_CONV_PROJECT_SIMD="0")
+            process = subprocess.Popen([*command, "--kernel-config", str(override)],
+                                       stderr=subprocess.PIPE, text=True, env=env)
             try:
                 for line in process.stderr:
                     if line.startswith("Listening on "):

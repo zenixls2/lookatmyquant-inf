@@ -265,9 +265,12 @@ static int propose(native_target_checkpoint *target, native_dflash2 *draft,
     return 1;
 }
 
+#include "native_kernel_config.h"
+
 int main(int argc,char **argv) {
-    if (argc!=4) return 2;
+    if (argc!=4 && (argc!=6 || strcmp(argv[4],"--kernel-config"))) return 2;
     @autoreleasepool {
+        if (argc==6 && !native_kernel_configure(@(argv[2]),@(argv[5]))) return 2;
         NSData *data=[NSData dataWithContentsOfFile:@(argv[3])];
         CHECK(data);
         NSDictionary *spec=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];

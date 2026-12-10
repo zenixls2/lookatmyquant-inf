@@ -1,7 +1,14 @@
 # Serving
 
-Build the HTTP target as described in the README. Python's launcher validates
-the kernel configuration and replaces itself with `native-owned-http`.
+Build the HTTP target as described in the README. The native executable
+reads and validates `native_kernel_config.json` alongside itself before
+opening the model. An optional `--kernel-config PATH` merges a full or
+partial JSON override into those defaults. Explicit JSON settings take
+precedence over inherited kernel environment variables; unrelated settings
+such as `NATIVE_SSD_DIR` remain available through the environment.
+Invalid values or unknown override keys cause startup to fail.
+Python is not required at runtime. `launch_native_http.py` is an optional
+convenience wrapper around the same executable.
 
 ## Endpoints
 
@@ -31,9 +38,8 @@ export NATIVE_SSD_SINK_TOKENS=32
 export NATIVE_SSD_RECENT_PAGES=1024
 export NATIVE_SSD_READ_WORKERS=4
 export NATIVE_SSD_RESIDENT_RECENT=1
-caffeinate -i python launch_native_http.py --build-dir build \
-    --checkpoint "$CHECKPOINT" --kernel-config native_kernel_ssd_config.json \
-    --context 12800
+caffeinate -i ./build/native-owned-http "$CHECKPOINT" inkling-2-mini 8080 12800 1 \
+    --kernel-config native_kernel_ssd_config.json
 ```
 
 Each recent page holds eight tokens. This setting retains 8192 recent tokens

@@ -50,8 +50,8 @@ Set the local checkpoint directory and start the server:
 
 ```sh
 export CHECKPOINT=/absolute/path/to/Inkling-2-Mini-LookAtMyQuant-3.9GB
-python launch_native_http.py --build-dir build --checkpoint "$CHECKPOINT" \
-    --kernel-config native_kernel_config.json --context 4096
+./build/native-owned-http "$CHECKPOINT" inkling-2-mini 8080 4096 1 \
+    --kernel-config native_kernel_config.json
 ```
 
 ```sh

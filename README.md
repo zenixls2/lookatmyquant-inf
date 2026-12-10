@@ -50,8 +50,9 @@ Set the local checkpoint directory and start the server:
 
 ```sh
 export CHECKPOINT=/absolute/path/to/Inkling-2-Mini-LookAtMyQuant-3.9GB
-./build/native-owned-http "$CHECKPOINT" inkling-2-mini 8080 4096 1 \
-    --kernel-config native_kernel_config.json
+./build/native-owned-http --checkpoint="$CHECKPOINT" --model=inkling-2-mini \
+    --port=8080 --context=4096 --prefill-width=1 \
+    --kernel-config=native_kernel_config.json
 ```
 
 ```sh

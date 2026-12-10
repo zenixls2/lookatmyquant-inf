@@ -6,6 +6,27 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Named options use --name=value, preserving '=' inside the value. */
+static inline NSDictionary *native_cli_options(int argc, char **argv, NSArray *allowed) {
+    NSMutableDictionary *options = [NSMutableDictionary dictionary];
+    for (int i = 1; i < argc; ++i) {
+        NSString *arg = [NSString stringWithUTF8String:argv[i]];
+        NSRange separator = [arg rangeOfString:@"="];
+        if (!arg || ![arg hasPrefix:@"--"] || separator.location == NSNotFound ||
+            separator.location <= 2 || separator.location + 1 >= arg.length) return nil;
+        NSString *key = [arg substringWithRange:NSMakeRange(2, separator.location - 2)];
+        if (![allowed containsObject:key] || options[key]) return nil;
+        options[key] = [arg substringFromIndex:separator.location + 1];
+    }
+    return options;
+}
+
+static inline BOOL native_cli_integer(NSString *value, NSInteger *result) {
+    NSScanner *scanner = [NSScanner scannerWithString:value ?: @""];
+    scanner.charactersToBeSkipped = nil;
+    return [scanner scanInteger:result] && scanner.isAtEnd;
+}
+
 static inline NSDictionary *native_kernel_read(NSString *path) {
     NSError *error = nil;
     NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&error];

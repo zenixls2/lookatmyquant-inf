@@ -268,10 +268,23 @@ static int propose(native_target_checkpoint *target, native_dflash2 *draft,
 #include "native_kernel_config.h"
 
 int main(int argc,char **argv) {
-    if (argc!=4 && (argc!=6 || strcmp(argv[4],"--kernel-config"))) return 2;
     @autoreleasepool {
-        if (argc==6 && !native_kernel_configure(@(argv[2]),@(argv[5]))) return 2;
-        NSData *data=[NSData dataWithContentsOfFile:@(argv[3])];
+        NSDictionary *options=nil;
+        if (argc>1 && !strncmp(argv[1],"--",2)) {
+            options=native_cli_options(argc,argv,@[@"checkpoint",@"build-dir",@"spec",@"kernel-config"]);
+        } else if (argc==4 || (argc==6 && !strcmp(argv[4],"--kernel-config"))) {
+            NSMutableDictionary *legacy=[@{@"checkpoint":@(argv[1]),@"build-dir":@(argv[2]),
+                @"spec":@(argv[3])} mutableCopy];
+            if (argc==6) legacy[@"kernel-config"]=@(argv[5]);
+            options=legacy;
+        }
+        NSString *checkpoint=options[@"checkpoint"], *directory=options[@"build-dir"];
+        if (!checkpoint.length || !directory.length || ![options[@"spec"] length]) {
+            fprintf(stderr,"usage: %s --checkpoint=PATH --build-dir=PATH --spec=PATH [--kernel-config=PATH]\n",argv[0]);
+            return 2;
+        }
+        if (options[@"kernel-config"] && !native_kernel_configure(directory,options[@"kernel-config"])) return 2;
+        NSData *data=[NSData dataWithContentsOfFile:options[@"spec"]];
         CHECK(data);
         NSDictionary *spec=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         CHECK([spec isKindOfClass:NSDictionary.class]);
@@ -288,13 +301,12 @@ int main(int argc,char **argv) {
         CHECK(greedy || teacher.count>=count-1);
         double start=now();
         initialized_model model={0};
-        CHECK(initialized_model_load(&model,argv[1],1));
+        CHECK(initialized_model_load(&model,checkpoint.fileSystemRepresentation,1));
         uint32_t passes=[spec[@"loop_passes"] unsignedIntValue];
         if (passes) json_object_object_add(model.weights.config,"loop_passes",json_object_new_int64(passes));
         BOOL shared=[spec[@"shared_loop_kv"] boolValue];
         id<MTLDevice> device=MTLCreateSystemDefaultDevice();
         CHECK(device);
-        NSString *directory=@(argv[2]);
         uint32_t max_rows=MAX(width,prefill);
         native_target_checkpoint *target=native_target_checkpoint_create(device,
             library(device,directory,@"native_acceptance.metallib"),&model,max_rows,NULL,0);

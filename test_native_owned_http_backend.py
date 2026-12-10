@@ -40,18 +40,24 @@ class OwnedHTTPBackendTest(unittest.TestCase):
             base = Path(directory) / "native_kernel_config.json"
             shutil.copyfile(ROOT / base.name, base)
             override = Path(directory) / "override.json"
-            command = [str(exe), "unused", "mock", "0", "8", "2"]
+            command = [str(exe), "--context=8", "--checkpoint=unused",
+                       "--model=mock", "--prefill-width=2", "--port=0"]
+            for invalid in ("--unknown=1", "--context=9", "--kernel-config=",
+                            "--port", "--checkpoint=other"):
+                result = subprocess.run([*command, invalid], capture_output=True,
+                                        text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stderr)
             for invalid in ('[]', '{', '{"UNKNOWN":"1"}',
                             '{"NATIVE_METAL_CONV_PROJECT_SIMD":3}',
                             '{"NATIVE_METAL_CONV_PROJECT_SIMD":"4"}'):
                 override.write_text(invalid)
-                result = subprocess.run([*command, "--kernel-config", str(override)],
+                result = subprocess.run([*command, f"--kernel-config={override}"],
                                         capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertNotIn("Listening on", result.stderr)
             override.write_text('{"NATIVE_METAL_CONV_PROJECT_SIMD":"2"}')
             env = dict(os.environ, NATIVE_METAL_CONV_PROJECT_SIMD="0")
-            process = subprocess.Popen([*command, "--kernel-config", str(override)],
+            process = subprocess.Popen([*command, f"--kernel-config={override}"],
                                        stderr=subprocess.PIPE, text=True, env=env)
             try:
                 for line in process.stderr:

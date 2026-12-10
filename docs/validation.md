@@ -19,7 +19,7 @@ experiments supply `--reference` with a JSON containing `prompt_ids`,
 The report records the resolved configuration and output IDs.
 
 The native benchmark executable also accepts a JSON specification directly:
-`build/bench-native-target-checkpoint CHECKPOINT build SPEC.json --kernel-config PATH`.
+`build/bench-native-target-checkpoint --checkpoint=CHECKPOINT --build-dir=build --spec=SPEC.json --kernel-config=PATH`.
 It reads the default kernel configuration from the build directory and
 merges the supplied override before loading the checkpoint. Omitting the
 optional flag preserves environment-driven benchmark experiments.

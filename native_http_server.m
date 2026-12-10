@@ -441,29 +441,43 @@ static void handle(int fd, native_api_model *model, NSString *model_id, size_t c
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc != 6 && (argc != 8 || strcmp(argv[6], "--kernel-config"))) {
-            fprintf(stderr, "usage: %s MODEL_DIRECTORY MODEL_ID PORT CONTEXT_CAPACITY PREFILL_CHUNK [--kernel-config PATH]\n", argv[0]); return 2;
+        NSDictionary *options = nil;
+        if (argc > 1 && !strncmp(argv[1], "--", 2)) {
+            options = native_cli_options(argc, argv, @[@"checkpoint", @"model", @"port",
+                @"context", @"prefill-width", @"kernel-config"]);
+        } else if (argc == 6 || (argc == 8 && !strcmp(argv[6], "--kernel-config"))) {
+            NSMutableDictionary *legacy = [@{@"checkpoint": @(argv[1]), @"model": @(argv[2]),
+                @"port": @(argv[3]), @"context": @(argv[4]), @"prefill-width": @(argv[5])} mutableCopy];
+            if (argc == 8) legacy[@"kernel-config"] = @(argv[7]);
+            options = legacy;
+        }
+        if (![options[@"checkpoint"] length]) {
+            fprintf(stderr, "usage: %s --checkpoint=PATH [--model=inkling-2-mini] [--port=8080] [--context=4096] [--prefill-width=1] [--kernel-config=PATH]\n", argv[0]); return 2;
+        }
+        NSString *checkpoint = options[@"checkpoint"];
+        NSString *model_id = options[@"model"] ?: @"inkling-2-mini";
+        NSInteger port, capacity, chunk;
+        if (!native_cli_integer(options[@"port"] ?: @"8080", &port) ||
+            !native_cli_integer(options[@"context"] ?: @"4096", &capacity) ||
+            !native_cli_integer(options[@"prefill-width"] ?: @"1", &chunk)) {
+            fprintf(stderr, "Invalid numeric command-line option\n"); return 2;
         }
         NSString *directory = [NSBundle.mainBundle.executablePath stringByDeletingLastPathComponent];
-        if (!native_kernel_configure(directory, argc == 8 ? @(argv[7]) : nil)) return 2;
-        NSString *model_id = [NSString stringWithUTF8String:argv[2]];
-        NSInteger port = [[NSString stringWithUTF8String:argv[3]] integerValue];
-        NSInteger capacity = [[NSString stringWithUTF8String:argv[4]] integerValue];
-        NSInteger chunk = [[NSString stringWithUTF8String:argv[5]] integerValue];
+        if (!native_kernel_configure(directory, options[@"kernel-config"])) return 2;
         NSDictionary *env = NSProcessInfo.processInfo.environment;
         NSTimeInterval timeout = [env[@"NATIVE_HTTP_GENERATION_TIMEOUT"] doubleValue];
         if (!model_id.length || port < 0 || port > 65535 || capacity < 1 || capacity > 1048576 || chunk < 1 || chunk > capacity || !isfinite(timeout) || timeout < 0) return 2;
 #ifdef NATIVE_HTTP_OWNED_TARGET
         NSString *shaders = env[@"NATIVE_HTTP_SHADER_DIRECTORY"] ?: [NSBundle.mainBundle.executablePath stringByDeletingLastPathComponent];
         if (!shaders.length || chunk > 8) return 2;
-        native_api_model *model = native_owned_http_model_open(argv[1], getenv("NATIVE_HTTP_OVERRIDE"),
+        native_api_model *model = native_owned_http_model_open(checkpoint.fileSystemRepresentation, getenv("NATIVE_HTTP_OVERRIDE"),
             shaders.fileSystemRepresentation, (size_t)capacity, (size_t)chunk);
 #else
-        native_api_model *model = native_api_model_open(argv[1], getenv("NATIVE_HTTP_OVERRIDE"));
+        native_api_model *model = native_api_model_open(checkpoint.fileSystemRepresentation, getenv("NATIVE_HTTP_OVERRIDE"));
 #endif
         if (!model) { fprintf(stderr, "Model open failed\n"); return 1; }
         kv_tokenizer *tokenizer = NULL;
-        NSString *tokenizer_path = env[@"NATIVE_HTTP_TOKENIZER"] ?: [[NSString stringWithUTF8String:argv[1]] stringByAppendingPathComponent:@"tokenizer.json"];
+        NSString *tokenizer_path = env[@"NATIVE_HTTP_TOKENIZER"] ?: [checkpoint stringByAppendingPathComponent:@"tokenizer.json"];
         if (env[@"NATIVE_HTTP_TOKENIZER"] || [NSFileManager.defaultManager fileExistsAtPath:tokenizer_path]) {
             kv_tokenizer_bytes error = {0};
             if (kv_tokenizer_open(tokenizer_path.fileSystemRepresentation, &tokenizer, &error)) {

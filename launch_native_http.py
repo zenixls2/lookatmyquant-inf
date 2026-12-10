@@ -18,10 +18,10 @@ def main():
     parser.add_argument("--prefill-width", type=int, choices=range(1, 9), default=1)
     args = parser.parse_args()
     executable = str(args.build_dir.expanduser().resolve() / "native-owned-http")
-    os.execv(executable, [executable, str(args.checkpoint.expanduser().resolve()),
-                          args.model, str(args.port), str(args.context),
-                          str(args.prefill_width), "--kernel-config",
-                          str(args.kernel_config.expanduser().resolve())])
+    os.execv(executable, [executable, f"--checkpoint={args.checkpoint.expanduser().resolve()}",
+                          f"--model={args.model}", f"--port={args.port}",
+                          f"--context={args.context}", f"--prefill-width={args.prefill_width}",
+                          f"--kernel-config={args.kernel_config.expanduser().resolve()}"])
 
 
 if __name__ == "__main__":

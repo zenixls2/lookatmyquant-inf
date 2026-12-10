@@ -24,13 +24,33 @@ It does not distribute model weights.
 
 Requirements: Apple Silicon macOS, Xcode with the Metal toolchain, Python 3.11+
 with NumPy, Rust/Cargo, `pkg-config`, `json-c`, and `libarchive`.
-Use the packed Inkling-2-Mini checkpoint listed below.
+Use a packed Inkling-2-Mini checkpoint from the table below.
 
-### Model downloads
+### Model downloads — quantization variants
+
+Choose a weight budget and follow its Hugging Face link to download the
+packed checkpoint. The mixed-precision quantizations use different bit
+allocations across weights; bpp is the average bits per parameter.
+
+| Checkpoint | Text weights | Average bpp | Hugging Face download | Native validation |
+|---|---:|---:|---|---|
+| 3.9 GB | 3.85 GB | 1.18 | [Download](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB) | Full-corpus qualified |
+| 4.7 GB | 4.72 GB | 1.45 | [Download](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-4.7GB) | Not qualified |
+| 5.4 GB | 5.38 GB | 1.65 | [Download](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB) | Not qualified |
+| 8.9 GB | 8.85 GB | 2.72 | [Download](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB) | Not qualified |
+| 11.2 GB | 11.16 GB | 3.43 | [Download](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-11.2GB) | Not qualified |
+| 12.8 GB | 12.74 GB | 3.92 | [Download](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB) | Not qualified |
+
+Weight sizes and bpp are from the [upstream published model table](https://github.com/ShinMegamiBoson/lookatmyquant/blob/6170110d7f564f2abc825034d6dbb41894206e17/README.md#inkling-2-mini-39-gb-to-128-gb).
+Actual download size and runtime memory requirements are larger than the
+text-weight size alone. The native quality and performance results in this
+repository apply to the 3.9 GB checkpoint; the other variants require
+separate validation.
+
+### Reference model and optional drafters
 
 | Model | Hugging Face repository | Usage |
 |---|---|---|
-| LookAtMyQuant 3.9 GB | [shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB) | Target checkpoint used for validation |
 | Original Inkling-2-Mini | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Original model, upstream reference |
 | Intuit DSpark | [intuit/Inkling-2-Mini-dspark](https://huggingface.co/intuit/Inkling-2-Mini-dspark) | Optional experimental drafter |
 | Inco DFlash2 | [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) | Optional experimental drafter |
@@ -65,9 +85,11 @@ Set the local checkpoint directory and start the server:
 
 ```sh
 pip install huggingface_hub
-hf download shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB \
-    --local-dir ./models/Inkling-2-Mini-LookAtMyQuant-3.9GB
-export CHECKPOINT="$PWD/models/Inkling-2-Mini-LookAtMyQuant-3.9GB"
+# Choose 3.9, 4.7, 5.4, 8.9, 11.2, or 12.8.
+QUANT_SIZE=3.9
+MODEL_NAME="Inkling-2-Mini-LookAtMyQuant-${QUANT_SIZE}GB"
+export CHECKPOINT="$PWD/models/$MODEL_NAME"
+hf download "shinmegamiboson/$MODEL_NAME" --local-dir="$CHECKPOINT"
 ./build/native-owned-http --checkpoint="$CHECKPOINT" --model=inkling-2-mini \
     --port=8080 --context=4096 --prefill-width=1 \
     --kernel-config=native_kernel_config.json

@@ -79,3 +79,8 @@ with `--initialize-accepted` and using a new output path. This checks all
 absolute gates on the complete corpus and refuses to overwrite an existing
 baseline. Cumulative comparison is unavailable for that first run; keep
 the resulting report immutable and use it for all later candidates.
+
+The historical `eval_native_kv_accuracy.py` and
+`eval_native_upstream_accuracy.py` commands require an external older
+MLX-backed native API library. Use the standalone reference and logits
+commands above for this repository's owned Metal runtime.

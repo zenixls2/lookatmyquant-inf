@@ -26,7 +26,7 @@ Requirements: Apple Silicon macOS, Xcode with the Metal toolchain, Python 3.11+
 with NumPy, Rust/Cargo, `pkg-config`, `json-c`, and `libarchive`.
 Use a packed Inkling-2-Mini checkpoint from the table below.
 
-### Model downloads — quantization variants
+### Model downloads — Inkling-2-Mini quantization variants
 
 Choose a weight budget and follow its Hugging Face link to download the
 packed checkpoint. The mixed-precision quantizations use different bit
@@ -46,6 +46,15 @@ Actual download size and runtime memory requirements are larger than the
 text-weight size alone. The native quality and performance results in this
 repository apply to the 3.9 GB checkpoint; the other variants require
 separate validation.
+
+### Other LookAtMyQuant models
+
+| Model | Hugging Face download | Native support |
+|---|---|---|
+| Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB | [Download](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB) | Not supported by the Inkling-specific runtime |
+
+This Qwen checkpoint uses a different model architecture and a split
+weight format. It is listed for reference; use its upstream runtime.
 
 ### Reference model and optional drafters
 

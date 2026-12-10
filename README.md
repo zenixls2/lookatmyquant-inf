@@ -69,13 +69,14 @@ completion limit. See [Serving](docs/serving.md) for configuration and SSD use.
 Historical M3 (24 GB) shared-loop experiments reached standalone serial
 19.283 / 17.409 tokens/s at short / long contexts, respectively. These are
 historical best observations, not a guarantee for the current snapshot.
-The previously qualified standalone configuration had perplexity changes of
+The current standalone configuration passed full-corpus requalification with perplexity changes of
 +0.214%, −0.062%, and +0.525% on documentation, literature, and code.
+All 3,264 evaluated logits rows were bit-identical to the previously
+qualified standalone configuration.
 
 The 40% throughput improvement objective remains unmet. Speculative decoding
 has not consistently surpassed serial decoding; aggressive SSD eviction has
-failed the top-1 agreement gate at longer contexts. The latest convolution
-ring and prefill changes require full-corpus requalification.
+failed the top-1 agreement gate at longer contexts.
 
 ## Developer documentation
 

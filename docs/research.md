@@ -1,8 +1,9 @@
 # Research results
 
 Historical results on an Apple M3 with 24 GB unified memory, using the
-Inkling-2-Mini-LookAtMyQuant-3.9GB checkpoint. These are measurements from
-the preceding research lab, not freshly reproduced results from this export.
+Inkling-2-Mini-LookAtMyQuant-3.9GB checkpoint. The throughput records below
+are from the preceding research lab; the quality results were also reproduced
+using the exported standalone runtime.
 
 | Backend | Short tok/s | Long tok/s |
 |---|---:|---:|
@@ -19,11 +20,17 @@ reproduced all 128 expected shared-loop greedy tokens. The measured
 10.344 tok/s was obtained on battery power and is not a matched performance
 comparison with the AC-powered historical results.
 
-| Corpus | Qualified standalone PPL change vs upstream | Cumulative vs accepted MLX-backed |
-|---|---:|---:|
-| Documentation | +0.214% | −0.007% |
-| Literature | −0.062% | −0.165% |
-| Code | +0.525% | −0.267% |
+| Corpus | Standalone PPL change vs upstream | Cumulative vs accepted MLX-backed | Top-1 agreement | Mean KL (nats) |
+|---|---:|---:|---:|---:|
+| Documentation | +0.214% | −0.007% | 98.438% | 0.002235 |
+| Literature | −0.062% | −0.165% | 97.702% | 0.001445 |
+| Code | +0.525% | −0.267% | 97.059% | 0.006112 |
+
+The exported runtime passed all quality gates using 1,088 teacher-forced
+positions per corpus, context capacity 1152, the shared-loop architecture,
+and `native_kernel_config.json`. Each complete FP32 logit file matched the
+previously qualified standalone file by SHA-256. The largest next-token
+accuracy degradation was 0.184 percentage points.
 
 The historical serial-order speculative configuration produced bit-identical
 1088-position logits on all three corpora, but was slower than serial
@@ -36,12 +43,12 @@ attention. Those budgets were rejected.
 The bounded convolution history and skipped intermediate vocabulary
 projection reduced a previously swapping 12800-capacity server from
 approximately 55 seconds to approximately 1.5 seconds total on a short
-16-input/16-output request. Full-corpus requalification of those changes is
-pending.
+16-input/16-output request. The exported dense decoder passed the
+full-corpus requalification described above; this does not establish
+quality at the server's larger SSD-backed context capacity.
 
 ## Remaining research
 
-- Requalify the current standalone snapshot.
 - Improve exact recurrent MoE and draft verification costs.
 - Establish long-context SSD quality and memory/throughput trade-offs.
 - Reproduce the matched controls and meet the throughput target without

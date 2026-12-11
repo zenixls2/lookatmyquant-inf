@@ -9,6 +9,7 @@
 #include "native_api.h"
 #include "native_tokenizer.h"
 #include "native_kernel_config.h"
+#include "native_runtime_config.h"
 #ifdef NATIVE_HTTP_OWNED_TARGET
 #include "native_owned_http_backend.h"
 #endif
@@ -444,7 +445,7 @@ int main(int argc, char **argv) {
         NSDictionary *options = nil;
         if (argc > 1 && !strncmp(argv[1], "--", 2)) {
             options = native_cli_options(argc, argv, @[@"checkpoint", @"model", @"port",
-                @"context", @"prefill-width", @"kernel-config"]);
+                @"context", @"prefill-width", @"kernel-config", @"runtime-config"]);
         } else if (argc == 6 || (argc == 8 && !strcmp(argv[6], "--kernel-config"))) {
             NSMutableDictionary *legacy = [@{@"checkpoint": @(argv[1]), @"model": @(argv[2]),
                 @"port": @(argv[3]), @"context": @(argv[4]), @"prefill-width": @(argv[5])} mutableCopy];
@@ -452,7 +453,7 @@ int main(int argc, char **argv) {
             options = legacy;
         }
         if (![options[@"checkpoint"] length]) {
-            fprintf(stderr, "usage: %s --checkpoint=PATH [--model=inkling-2-mini] [--port=8080] [--context=4096] [--prefill-width=1] [--kernel-config=PATH]\n", argv[0]); return 2;
+            fprintf(stderr, "usage: %s --checkpoint=PATH [--model=inkling-2-mini] [--port=8080] [--context=4096] [--prefill-width=1] [--kernel-config=PATH] [--runtime-config=PATH]\n", argv[0]); return 2;
         }
         NSString *checkpoint = options[@"checkpoint"];
         NSString *model_id = options[@"model"] ?: @"inkling-2-mini";
@@ -464,6 +465,8 @@ int main(int argc, char **argv) {
         }
         NSString *directory = [NSBundle.mainBundle.executablePath stringByDeletingLastPathComponent];
         if (!native_kernel_configure(directory, options[@"kernel-config"])) return 2;
+        if (options[@"runtime-config"] &&
+            !native_runtime_configure(directory,options[@"runtime-config"],nil,YES)) return 2;
         NSDictionary *env = NSProcessInfo.processInfo.environment;
         NSTimeInterval timeout = [env[@"NATIVE_HTTP_GENERATION_TIMEOUT"] doubleValue];
         if (!model_id.length || port < 0 || port > 65535 || capacity < 1 || capacity > 1048576 || chunk < 1 || chunk > capacity || !isfinite(timeout) || timeout < 0) return 2;

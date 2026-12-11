@@ -7,6 +7,7 @@ import sys
 
 from model_memory_probe import ROOT, SOURCES
 from build_native_decoder_layer_metal import SOURCES as METAL_SOURCES
+from native_build_config import compiler_flags
 DEFAULT_CHECKPOINT = (
     Path.home() / ".lmstudio/models/shinmegamiboson/"
     "Inkling-2-Mini-LookAtMyQuant-3.9GB"
@@ -16,7 +17,7 @@ DEFAULT_CHECKPOINT = (
 def build(directory, upstream):
     prefix = Path(os.environ.get("LIBARCHIVE_PREFIX", "/opt/homebrew/opt/libarchive"))
     flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "json-c"], text=True).split()
-    common = ["clang", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DTENSOR_LIBRARY",
+    common = ["clang", *compiler_flags(), "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DTENSOR_LIBRARY",
               "-I" + str(prefix / "include"), "-I" + str(directory)]
     host = [str(ROOT / name) for name in SOURCES if name != "model_memory_probe.c"]
     link = ["-L" + str(prefix / "lib"), "-Wl,-rpath," + str(prefix / "lib"), "-larchive", *flags]
@@ -28,6 +29,8 @@ def build(directory, upstream):
                     str(ROOT / "native_decoder_layer_checkpoint.m"),
                     str(ROOT / "native_model_checkpoint.c"), str(ROOT / "native_model_checkpoint.m"),
                     str(ROOT / "native_ssd_slot.c"),
+                    str(ROOT / "native_ssd_adaptive.c"), str(ROOT / "native_ssd_stream_metal.m"),
+                    str(ROOT / "native_ssd_feature_predictor.c"),
                     *[str(ROOT / name) for name in METAL_SOURCES], *host, *link,
                     "-framework", "Foundation", "-framework", "Metal", "-o", str(library)], check=True)
     fixture = directory / "layer-checkpoint"

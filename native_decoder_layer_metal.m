@@ -79,14 +79,14 @@ static int convolve(const native_layer_metal_pipelines *p,
     return native_conv_encode(e,p->convolution,p->dynamic,p->conv_append,c,1,buffers);
 }
 
-int native_decoder_layer_encode(const native_layer_metal_pipelines *p,
+static int encode_layer(const native_layer_metal_pipelines *p,
     const native_layer_metal_bindings *b, id<MTLCommandBuffer> command,
     native_kv_transaction *kv, native_conv_transaction conv[NLC_COUNT],
     uint32_t tokens, int kv_commit, id<MTLBuffer> q, id<MTLBuffer> k,
     id<MTLBuffer> v, id<MTLBuffer> hidden, native_layer_mlp_input_fn mlp_input,
-    void *user) {
+    void *user, int prepare_only, int resume) {
     if (!p || !b || !command || command.status!=MTLCommandBufferStatusNotEnqueued ||
-        !command.retainedReferences || !kv || !conv || !mlp_input || !b->moe ||
+        !command.retainedReferences || !kv || !conv || (!prepare_only && !mlp_input) || !b->moe ||
         !b->workspace || !tokens || tokens>8) return 0;
     native_kv_transaction next_kv=*kv;
     native_conv_transaction next_conv[NLC_COUNT];
@@ -127,18 +127,20 @@ int native_decoder_layer_encode(const native_layer_metal_pipelines *p,
             if (!usable(command,b->conv[i][j])) return 0;
     for (unsigned i=0;i<NAP_BUFFER_COUNT;++i)
         if (!usable(command,b->attention[i])) return 0;
+    if (b->prepared_q_capture &&
+        (!usable(command,b->prepared_q_capture) ||
+         b->prepared_q_capture.storageMode!=MTLStorageModeShared ||
+         b->prepared_q_capture.length<sizes[NAP_OUT_Q] ||
+         b->prepared_q_capture==b->attention[NAP_OUT_Q])) return 0;
     for (unsigned i=0;i<9;++i)
         if (!usable(command,b->kv[i])) return 0;
     if (!usable(command,b->kv_partial) || !usable(command,b->cold[0]) || !usable(command,b->cold[1])) return 0;
-    id<MTLComputeCommandEncoder> e=native_stage_encoder(command,@"attention_input_projection");
+    id<MTLComputeCommandEncoder> e=native_stage_encoder(command,
+        resume?@"kv_attention":@"attention_input_projection");
     if (!e) return 0;
     id<MTLBuffer> inputs[NLP_OUT]={q,k,v,q,q};
     int ok=1;
     @try {
-        ok=project_attention(p,b,e,tokens,inputs);
-        if (ok) ok=native_stage_next(command,&e,@"attention_kv_convolution");
-        if (ok) ok=convolve(p,b,e,NLC_K,cc[NLC_K],b->dense[NLP_K][NDP_OUTPUT],k,nil);
-        if (ok) ok=convolve(p,b,e,NLC_V,cc[NLC_V],b->dense[NLP_V][NDP_OUTPUT],v,nil);
         id<MTLBuffer> a[NAP_BUFFER_COUNT];
         for (unsigned i=0;i<NAP_BUFFER_COUNT;++i) a[i]=b->attention[i];
         a[NAP_Q]=b->dense[NLP_Q][NDP_OUTPUT];
@@ -146,8 +148,16 @@ int native_decoder_layer_encode(const native_layer_metal_pipelines *p,
         a[NAP_V]=b->conv[NLC_V][NC_OUTPUT];
         a[NAP_REL]=b->dense[NLP_REL][NDP_OUTPUT];
         a[NAP_INPUT]=q;
-        if (ok) ok=native_stage_next(command,&e,@"attention_preparation");
-        if (ok) ok=native_attention_prep_encode(e,p->prep,ac,a);
+        if (b->prepared_q_capture) a[NAP_OUT_Q]=b->prepared_q_capture;
+        if (!resume) {
+            ok=project_attention(p,b,e,tokens,inputs);
+            if (ok) ok=native_stage_next(command,&e,@"attention_kv_convolution");
+            if (ok) ok=convolve(p,b,e,NLC_K,cc[NLC_K],b->dense[NLP_K][NDP_OUTPUT],k,nil);
+            if (ok) ok=convolve(p,b,e,NLC_V,cc[NLC_V],b->dense[NLP_V][NDP_OUTPUT],v,nil);
+            if (ok) ok=native_stage_next(command,&e,@"attention_preparation");
+            if (ok) ok=native_attention_prep_encode(e,p->prep,ac,a);
+        }
+        if (prepare_only) return ok;
         id<MTLBuffer> kb[9];
         for (unsigned i=0;i<9;++i) kb[i]=b->kv[i];
         kb[0]=a[NAP_OUT_Q]; kb[3]=a[NAP_OUT_K]; kb[4]=a[NAP_OUT_V];
@@ -160,7 +170,9 @@ int native_decoder_layer_encode(const native_layer_metal_pipelines *p,
             sc.tail.history.position0=kc.position0;
             id<MTLBuffer> sb[12]={kb[0],b->ssd->pages,b->ssd->descriptors,b->ssd->selection,
                 kb[5],kb[6],kb[7],kb[8],kb[3],kb[4],kb[1],kb[2]};
-            if (p->ssd_ordered_partial)
+            if (b->ssd->streamed_attention_ready)
+                ok=resume;
+            else if (p->ssd_ordered_partial)
                 ok=native_ssd_attention_ring_ordered_encode(e,p->ssd_ordered_compact,
                     p->ssd_ordered_partial,p->kv_reduce,p->ssd_ordered_grouped,sc,sb,b->kv_partial);
             else ok=native_ssd_attention_ring_encode(e,p->ssd_attention,sc,sb);
@@ -226,4 +238,44 @@ int native_decoder_layer_encode(const native_layer_metal_pipelines *p,
     *kv=next_kv;
     for (unsigned i=0;i<NLC_COUNT;++i) conv[i]=next_conv[i];
     return 1;
+}
+
+int native_decoder_layer_encode(const native_layer_metal_pipelines *p,
+    const native_layer_metal_bindings *b, id<MTLCommandBuffer> command,
+    native_kv_transaction *kv, native_conv_transaction conv[NLC_COUNT],
+    uint32_t tokens, int kv_commit, id<MTLBuffer> q, id<MTLBuffer> k,
+    id<MTLBuffer> v, id<MTLBuffer> hidden, native_layer_mlp_input_fn mlp_input,
+    void *user) {
+    return encode_layer(p,b,command,kv,conv,tokens,kv_commit,q,k,v,hidden,mlp_input,user,0,0);
+}
+
+int native_decoder_layer_prepare_split(native_layer_metal_split *ticket,
+    const native_layer_metal_pipelines *p, const native_layer_metal_bindings *b,
+    id<MTLCommandBuffer> source, native_kv_transaction *kv,
+    native_conv_transaction conv[NLC_COUNT], uint32_t tokens, int kv_commit,
+    id<MTLBuffer> q, id<MTLBuffer> k, id<MTLBuffer> v, id<MTLBuffer> hidden) {
+    if (!ticket || ticket->active || !b || !b->prepared_q_capture ||
+        native_shared_encoder(source)) return 0;
+    if (!encode_layer(p,b,source,kv,conv,tokens,kv_commit,q,k,v,hidden,NULL,NULL,1,0)) return 0;
+    *ticket=(native_layer_metal_split){.pipelines=p,.bindings=b,.source=source,
+        .q=q,.k=k,.v=v,.hidden=hidden,.kv=kv,.conv=conv,.tokens=tokens,
+        .kv_commit=kv_commit,.active=1};
+    memcpy(&ticket->before_kv,kv,sizeof(*kv));
+    memcpy(ticket->before_conv,conv,sizeof(ticket->before_conv));
+    return 1;
+}
+
+int native_decoder_layer_resume_split(native_layer_metal_split *ticket,
+    id<MTLCommandBuffer> destination, native_layer_mlp_input_fn mlp_input, void *user) {
+    if (!ticket || !ticket->active || !destination || !mlp_input ||
+        ticket->source.status!=MTLCommandBufferStatusCompleted ||
+        destination==ticket->source || destination.device!=ticket->source.device ||
+        destination.status!=MTLCommandBufferStatusNotEnqueued || !destination.retainedReferences ||
+        native_shared_encoder(destination) ||
+        memcmp(ticket->kv,&ticket->before_kv,sizeof(ticket->before_kv)) ||
+        memcmp(ticket->conv,ticket->before_conv,sizeof(ticket->before_conv))) return 0;
+    ticket->active=0;
+    return encode_layer(ticket->pipelines,ticket->bindings,destination,ticket->kv,ticket->conv,
+        ticket->tokens,ticket->kv_commit,ticket->q,ticket->k,ticket->v,ticket->hidden,
+        mlp_input,user,0,1);
 }

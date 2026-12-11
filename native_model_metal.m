@@ -14,6 +14,10 @@ typedef struct {
     BOOL consolidate, carry_hidden, recurrent_seen;
     id<MTLBuffer> __unsafe_unretained carried;
     id<MTLComputeCommandEncoder> encoder;
+    id<MTLCommandQueue> queue;
+    id<MTLCommandBuffer> command_owner;
+    native_model_split_ready_fn ready;
+    void *ready_user;
 } model_span;
 
 static void end_arithmetic(model_span *s) {
@@ -202,9 +206,33 @@ static int encode_span(void *user,const native_model_event *e,size_t first,size_
         for (unsigned i=0;i<NLC_COUNT;++i) if (conv[i].staged!=first) return 0;
         // Release the arithmetic stage before attention.
         end_arithmetic(s);
-        if (!native_decoder_layer_encode(&s->p->layer,visit,s->pending->command,kv,conv,
-            s->rows,e->mapping.kv_commit,w->qkv[0],w->qkv[1],w->qkv[2],
-            residual,mlp_input,s)) return 0;
+        if (s->ready && visit->ssd && visit->prepared_q_capture) {
+            __attribute__((objc_precise_lifetime)) id<MTLCommandBuffer> source=s->command_owner;
+            native_layer_metal_split ticket={0};
+            if (!native_decoder_layer_prepare_split(&ticket,&s->p->layer,visit,
+                s->pending->command,kv,conv,s->rows,e->mapping.kv_commit,
+                w->qkv[0],w->qkv[1],w->qkv[2],residual)) return 0;
+            [s->command_owner commit];
+            [s->command_owner waitUntilCompleted];
+            if (s->command_owner.status!=MTLCommandBufferStatusCompleted ||
+                !s->ready(s->ready_user,e,first,s->rows,visit)) return 0;
+            id<MTLCommandBuffer> next=[s->queue commandBuffer];
+            if (!next) return 0;
+            // MLP arithmetic and all later visits must see the continuation.
+            s->command_owner=next;
+            s->pending->command=next;
+            if (!native_decoder_layer_resume_split(&ticket,next,mlp_input,s)) return 0;
+        } else if (!native_decoder_layer_encode(&s->p->layer,visit,s->pending->command,kv,conv,
+                s->rows,e->mapping.kv_commit,w->qkv[0],w->qkv[1],w->qkv[2],
+                residual,mlp_input,s)) return 0;
+        if (visit->prepared_q_archive) {
+            native_decoder_config capture=config(s);
+            capture.width=visit->prep.heads*visit->prep.dim;
+            native_decoder_view buffers[ND_BUFFER_COUNT]={
+                view(visit->prepared_q_capture,0),
+                view(visit->prepared_q_archive,first*capture.width*sizeof(float))};
+            if (!arithmetic(s,ND_COPY,capture,buffers)) return 0;
+        }
         id<MTLBuffer> output=visit->conv[NLC_MOE][NC_OUTPUT];
         if (!trace_visit_root(s,2,output)) return 0;
         if (s->carry_hidden) {
@@ -236,12 +264,14 @@ static void cancel(native_model_metal_pending *p) {
     *p=(native_model_metal_pending){0};
 }
 
-int native_model_metal_encode(const inference_cache *cache,size_t passes,
+static int encode_model(const inference_cache *cache,size_t passes,
     const native_model_layer_schedule *flags,uint32_t rows,
     const native_model_metal_pipelines *pipelines,const native_model_metal_bindings *bindings,
     const native_model_metal_workspace *workspace,id<MTLCommandBuffer> command,
     id<MTLBuffer> initial,native_kv_transaction *kv,native_conv_transaction (*conv)[NLC_COUNT],
-    native_model_metal_pending *pending) {
+    native_model_metal_pending *pending, id<MTLCommandQueue> queue,
+    native_model_split_ready_fn ready, void *ready_user,
+    id<MTLCommandBuffer> __strong *final_command) {
     if (!cache || !cache->slot_count || cache->layers>UINT32_MAX || !flags || !rows || rows>8 ||
         !pipelines || !bindings || bindings->width!=2304 || !isfinite(bindings->eps) || bindings->eps<=0 ||
         !bindings->layers || !bindings->visits || !workspace || !initial || !command ||
@@ -250,7 +280,9 @@ int native_model_metal_encode(const inference_cache *cache,size_t passes,
             (cache->slot_count>SIZE_MAX/(3*rows*2304*sizeof(float)) ||
              workspace->visit_trace.length<cache->slot_count*3*rows*2304*sizeof(float))) ||
         command.status!=MTLCommandBufferStatusNotEnqueued || !command.retainedReferences ||
-        !kv || !conv || !pending || pending->command) return 0;
+        !kv || !conv || !pending || pending->command ||
+        (ready && (!queue || queue.device!=command.device || !final_command ||
+            native_stage_state(command) || native_shared_encoder(command)))) return 0;
     for (size_t i=0;i<cache->slot_count;++i) {
         if (kv[i].active) return 0;
         for (unsigned j=0;j<NLC_COUNT;++j) if (conv[i][j].active) return 0;
@@ -262,11 +294,12 @@ int native_model_metal_encode(const inference_cache *cache,size_t passes,
     model_span s={.p=pipelines,.b=bindings,.w=workspace,.pending=pending,
         .stride=(size_t)rows*bindings->width*sizeof(float),.rows=rows,
         .carry_hidden=carry && !strcmp(carry,"1"),
-        .consolidate=consolidate && !strcmp(consolidate,"1") && !native_stage_state(command)};
+        .consolidate=consolidate && !strcmp(consolidate,"1") && !native_stage_state(command),
+        .queue=queue,.command_owner=command,.ready=ready,.ready_user=ready_user};
     int ok=0;
     BOOL shared=NO;
     @try {
-        shared=native_shared_begin(command);
+        shared=!ready && native_shared_begin(command);
         if (shared) s.consolidate=YES;
         ok=native_model_traverse(cache,passes,flags,reserve,pending) &&
             copy(&s,view(initial,0),view(workspace->hidden,0)) &&
@@ -276,12 +309,18 @@ int native_model_metal_encode(const inference_cache *cache,size_t passes,
             flush_hidden(&s);
     } @catch (NSException *exception) {
         (void)exception;
+        ok=0;
     } @finally {
         @try { end_arithmetic(&s); }
         @finally { if (shared) native_shared_finish(command); }
         native_stage_region(command,nil);
     }
     if (!ok) {
+        // The split executor is the sole submitter. Drain before rollback/reuse,
+        // including exceptions after commit but before the ordinary wait.
+        if (ready && s.command_owner.status>=MTLCommandBufferStatusCommitted &&
+            s.command_owner.status<MTLCommandBufferStatusCompleted)
+            [s.command_owner waitUntilCompleted];
         cancel(pending); return 0;
     }
     for (size_t i=0;i<pending->slots;++i) {
@@ -289,7 +328,32 @@ int native_model_metal_encode(const inference_cache *cache,size_t passes,
         for (unsigned j=0;j<NLC_COUNT;++j)
             if (!conv[i][j].active || conv[i][j].staged!=rows) { cancel(pending); return 0; }
     }
+    if (final_command) *final_command=s.command_owner;
     return 1;
+}
+
+int native_model_metal_encode(const inference_cache *cache,size_t passes,
+    const native_model_layer_schedule *flags,uint32_t rows,
+    const native_model_metal_pipelines *pipelines,const native_model_metal_bindings *bindings,
+    const native_model_metal_workspace *workspace,id<MTLCommandBuffer> command,
+    id<MTLBuffer> initial,native_kv_transaction *kv,native_conv_transaction (*conv)[NLC_COUNT],
+    native_model_metal_pending *pending) {
+    return encode_model(cache,passes,flags,rows,pipelines,bindings,workspace,command,
+        initial,kv,conv,pending,nil,NULL,NULL,NULL);
+}
+
+int native_model_metal_encode_split(const inference_cache *cache,size_t passes,
+    const native_model_layer_schedule *flags,uint32_t rows,
+    const native_model_metal_pipelines *pipelines,const native_model_metal_bindings *bindings,
+    const native_model_metal_workspace *workspace,id<MTLCommandBuffer> command,
+    id<MTLCommandQueue> queue,id<MTLBuffer> initial,native_kv_transaction *kv,
+    native_conv_transaction (*conv)[NLC_COUNT],native_model_metal_pending *pending,
+    native_model_split_ready_fn ready,void *user,id<MTLCommandBuffer> __strong *final_command) {
+    if (!final_command) return 0;
+    *final_command=nil;
+    if (!ready) return 0;
+    return encode_model(cache,passes,flags,rows,pipelines,bindings,workspace,command,
+        initial,kv,conv,pending,queue,ready,user,final_command);
 }
 
 int native_model_metal_finish(native_model_metal_pending *p,uint32_t accepted) {

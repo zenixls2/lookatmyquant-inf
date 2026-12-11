@@ -151,7 +151,9 @@ int native_target_checkpoint_acceptance(const native_target_checkpoint *owner,
 
 static int encode_target(native_target_checkpoint *owner,
     native_model_checkpoint *model, id<MTLCommandBuffer> command, uint32_t rows,
-    const native_acceptance_config *acceptance, id<MTLBuffer> full_logits, BOOL prefill) {
+    const native_acceptance_config *acceptance, id<MTLBuffer> full_logits, BOOL prefill,
+    id<MTLCommandQueue> queue,native_model_split_ready_fn ready,void *user,
+    id<MTLCommandBuffer> __strong *final_command) {
     if (!owner || !model || !command || !command.retainedReferences ||
         command.status!=MTLCommandBufferStatusNotEnqueued) return 0;
     TargetCheckpoint *o=(__bridge TargetCheckpoint *)owner;
@@ -189,7 +191,13 @@ static int encode_target(native_target_checkpoint *owner,
             ok=native_target_embedding_encode(encoder,o->embed_pipeline,ec,
                 o->plan.code_words,o->plan.scales,o->plan.levels,embedding);
         } @finally { [encoder endEncoding]; }
-        if (!ok || !native_model_checkpoint_encode(model,command,o->embedding_output,rows)) return 0;
+        if (!ok) return 0;
+        if (ready) {
+            id<MTLCommandBuffer> continuation=nil;
+            if (!native_model_checkpoint_encode_split(model,command,queue,
+                o->embedding_output,rows,ready,user,&continuation)) return 0;
+            command=continuation;
+        } else if (!native_model_checkpoint_encode(model,command,o->embedding_output,rows)) return 0;
         started=1;
         if (!prefill) {
             ok=0;
@@ -217,18 +225,30 @@ static int encode_target(native_target_checkpoint *owner,
     o->pending_model=model;
     o->pending_command=command;
     o->pending_rows=rows;
+    if (final_command) *final_command=command;
     return 1;
 }
 
 int native_target_checkpoint_encode_logits(native_target_checkpoint *owner,
     native_model_checkpoint *model, id<MTLCommandBuffer> command, uint32_t rows,
     const native_acceptance_config *acceptance, id<MTLBuffer> full_logits) {
-    return encode_target(owner,model,command,rows,acceptance,full_logits,NO);
+    return encode_target(owner,model,command,rows,acceptance,full_logits,NO,nil,NULL,NULL,NULL);
 }
 
 int native_target_checkpoint_encode_prefill(native_target_checkpoint *owner,
     native_model_checkpoint *model, id<MTLCommandBuffer> command, uint32_t rows) {
-    return encode_target(owner,model,command,rows,NULL,nil,YES);
+    return encode_target(owner,model,command,rows,NULL,nil,YES,nil,NULL,NULL,NULL);
+}
+
+int native_target_checkpoint_encode_split(native_target_checkpoint *owner,
+    native_model_checkpoint *model,id<MTLCommandBuffer> command,id<MTLCommandQueue> queue,
+    uint32_t rows,const native_acceptance_config *acceptance,id<MTLBuffer> full_logits,int prefill,
+    native_model_split_ready_fn ready,void *user,id<MTLCommandBuffer> __strong *final_command) {
+    if (!final_command) return 0;
+    *final_command=nil;
+    if (!ready || !queue || (prefill && (acceptance || full_logits))) return 0;
+    return encode_target(owner,model,command,rows,acceptance,full_logits,!!prefill,
+        queue,ready,user,final_command);
 }
 
 int native_target_checkpoint_encode(native_target_checkpoint *owner,

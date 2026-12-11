@@ -5,6 +5,7 @@
 #include "conv_forward.h"
 #include "packed_moe_forward.h"
 #include <stdio.h>
+#include <CommonCrypto/CommonDigest.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"line %d: %s\n",__LINE__,#x); return 2; } } while (0)
 #define WIDTH 2304
@@ -102,7 +103,7 @@ static void append(float *prefix, const float *tail, unsigned old, unsigned toke
 
 static int visit_layer(const initialized_model *model, unsigned layer, id<MTLDevice> d,
     id<MTLCommandQueue> queue, const native_layer_checkpoint_pipelines *p, id<MTLLibrary> decoder,
-    NSString *directory) {
+    NSString *directory, int split) {
     decoder_linears linears={0};
     CHECK(decoder_linears_init(&linears,model->weights.layers[layer].packed,model->weights.luts));
     native_layer_checkpoint_plan cpu_plan={0};
@@ -132,6 +133,11 @@ static int visit_layer(const initialized_model *model, unsigned layer, id<MTLDev
         CHECK(w);
         scratch=native_layer_checkpoint_scratch_create(p,native_layer_checkpoint_weights_plan(w));
         CHECK(scratch && native_layer_checkpoint_bind(&b,w,scratch,kv,conv,1));
+    }
+    id<MTLBuffer> query_capture=split?allocate(d,MAX_TOKENS*24*128*sizeof(float),1):nil;
+    if (split) {
+        CHECK(query_capture);
+        b.prepared_q_capture=query_capture;
     }
     const attention_steering *a=&model->attention[layer];
     const initialized_conv_layer *c=&model->convolutions[layer];
@@ -204,8 +210,27 @@ static int visit_layer(const initialized_model *model, unsigned layer, id<MTLDev
         CHECK(native_kv_group_begin(&kv_tx,1,tokens) && native_conv_group_begin(conv_tx,NLC_COUNT,tokens));
         id<MTLCommandBuffer> command=[queue commandBuffer];
         CHECK(command);
-        if (!native_decoder_layer_encode(native_layer_checkpoint_pipeline_view(p),&b,command,
-            &kv_tx,conv_tx,tokens,1,q,k,v,h,mlp_input,(__bridge void *)ctx)) {
+        int encoded;
+        if (split) {
+            native_layer_metal_split ticket={0};
+            CHECK(native_decoder_layer_prepare_split(&ticket,native_layer_checkpoint_pipeline_view(p),
+                &b,command,&kv_tx,conv_tx,tokens,1,q,k,v,h));
+            CHECK(kv_tx.staged==0);
+            for (unsigned i=0;i<NLC_COUNT;++i) CHECK(conv_tx[i].staged==0);
+            id<MTLCommandBuffer> continuation=[queue commandBuffer];
+            CHECK(continuation && !native_decoder_layer_resume_split(&ticket,continuation,
+                mlp_input,(__bridge void *)ctx));
+            [command commit]; [command waitUntilCompleted];
+            CHECK(command.status==MTLCommandBufferStatusCompleted);
+            const float *prepared=query_capture.contents;
+            for (size_t i=0;i<tokens*24*128;++i) CHECK(isfinite(prepared[i]));
+            encoded=native_decoder_layer_resume_split(&ticket,continuation,mlp_input,(__bridge void *)ctx);
+            CHECK(!ticket.active);
+            command=continuation;
+        } else
+            encoded=native_decoder_layer_encode(native_layer_checkpoint_pipeline_view(p),&b,command,
+                &kv_tx,conv_tx,tokens,1,q,k,v,h,mlp_input,(__bridge void *)ctx);
+        if (!encoded) {
             native_kv_group_finish(&kv_tx,1,0); native_conv_group_finish(conv_tx,NLC_COUNT,0);
             fprintf(stderr,"layer=%u position=%u encode failed\n",layer,position);
             return 2;
@@ -234,6 +259,11 @@ static int visit_layer(const initialized_model *model, unsigned layer, id<MTLDev
         for (unsigned i=0;i<NLC_COUNT;++i) CHECK(conv_tx[i].committed.old==position+tokens);
         const char *names[STAGES]={"attention_raw","attention_residual","moe_input","moe_raw","output"};
         const float *actual=readback.contents;
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(readback.contents,(CC_LONG)readback.length,digest);
+        printf("readback_sha256 layer=%u position=%u tokens=%u ",layer,position,tokens);
+        for (unsigned i=0;i<sizeof(digest);++i) printf("%02x",digest[i]);
+        printf("\n");
         for (unsigned i=0;i<STAGES;++i) passed &= compare(layer,position,names[i],actual+i*n,expected[i],n);
         /* Tail from Metal is token-major half, oracle is head-major float. */
         const _Float16 *half=(const _Float16 *)(actual+STAGES*n);
@@ -258,7 +288,8 @@ static int visit_layer(const initialized_model *model, unsigned layer, id<MTLDev
 }
 
 int main(int argc, char **argv) {
-    if (argc!=4 && (argc!=5 || strcmp(argv[4],"--cpu-only"))) return 2;
+    if (argc!=4 && (argc!=5 || (strcmp(argv[4],"--cpu-only") && strcmp(argv[4],"--split")))) return 2;
+    int split=argc==5 && !strcmp(argv[4],"--split");
     @autoreleasepool {
         initialized_model model={0};
         CHECK(initialized_model_load(&model,argv[1],1));
@@ -267,7 +298,7 @@ int main(int argc, char **argv) {
         NSString *root=@(argv[2]), *directory=@(argv[3]);
         native_layer_checkpoint_pipelines *p=NULL;
         id<MTLLibrary> decoder=nil;
-        if (argc==4) {
+        if (argc==4 || split) {
             d=MTLCreateSystemDefaultDevice();
             if (!d) return 77;
             queue=[d newCommandQueue];
@@ -279,7 +310,7 @@ int main(int argc, char **argv) {
         const unsigned layers[]={0,5,6,23};
         int failed=0;
         for (unsigned i=0;i<sizeof(layers)/sizeof(layers[0]);++i) @autoreleasepool {
-            int result=visit_layer(&model,layers[i],d,queue,p,decoder,directory);
+            int result=visit_layer(&model,layers[i],d,queue,p,decoder,directory,split);
             if (result==2) return 2;
             failed |= result;
         }

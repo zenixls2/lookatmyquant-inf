@@ -10,6 +10,7 @@
 
 typedef struct native_ssd_slot native_ssd_slot;
 typedef struct native_ssd_stage native_ssd_stage;
+typedef struct native_ssd_async native_ssd_async;
 typedef struct {
     uint64_t read_bytes, write_bytes, page_hits;
     uint32_t length, index_bytes, hot_bytes;
@@ -34,6 +35,13 @@ typedef struct {
 native_ssd_slot *native_ssd_slot_create(const char *directory, uint32_t max_positions,
                                        uint32_t hot_pages, int nocache);
 void native_ssd_slot_destroy(native_ssd_slot *slot);
+/* Idle-only bounded LRU resize. Caller must first join every slot user.
+ * Successful resize clears cached payloads, not archive/index/stat counters. */
+int native_ssd_slot_set_hot_pages(native_ssd_slot *, uint32_t hot_pages);
+uint64_t native_ssd_slot_hot_allocated_bytes(const native_ssd_slot *);
+/* Idle-only diagnostic invalidation, without allocation or counter reset.
+ * Does not flush the OS/filesystem cache. Join all slot users first. */
+int native_ssd_slot_clear_hot(native_ssd_slot *);
 int native_ssd_slot_append(native_ssd_slot *slot, uint32_t start, uint32_t count,
                            const uint16_t *kv);
 int native_ssd_slot_truncate(native_ssd_slot *slot, uint32_t length);
@@ -44,6 +52,20 @@ int native_ssd_slot_commit_path(native_ssd_slot *slot, uint32_t base,
                                 uint32_t path_count, uint16_t *scratch,
                                 size_t scratch_elements);
 int native_ssd_slot_stats(native_ssd_slot *slot, native_ssd_stats *stats);
+
+/* Opt-in conservative mean/radius index. Enable only while empty and idle;
+ * no added allocations or work on the existing disabled path.
+ * Radius measures deviation from the STORED FP16 mean, not an exact mean.
+ * Partial pages have unknown bounds and must be read.
+ * Caller must include a conservative relative-bias/numerical upper margin;
+ * pass +INFINITY if unavailable (forces reading, never silently prunes).
+ * Bound covers all eight tokens, so also bounds any visible subset.
+ * Radius is retained for dim 64 and 128 independently. */
+int native_ssd_slot_bounds_enable(native_ssd_slot *);
+uint64_t native_ssd_slot_bounds_allocated_bytes(const native_ssd_slot *);
+int native_ssd_slot_log_mass_upper(native_ssd_slot *, uint32_t block,
+    uint32_t kv_head, const float *query, uint32_t dim, double scale,
+    double bias_upper, double *log_mass_upper);
 
 /* Publish accepted GPU rows at a completed command/window boundary.
  * Each pair uses separate K/V planes. If ring_capacity is zero, planes
@@ -73,11 +95,48 @@ native_ssd_stage *native_ssd_stage_create(uint32_t max_rows, uint32_t max_width,
 int native_ssd_stage_set_read_workers(native_ssd_stage *stage, uint32_t workers);
 void native_ssd_stage_destroy(native_ssd_stage *stage);
 uint64_t native_ssd_stage_allocated_bytes(const native_ssd_stage *stage);
+/* Load explicit archive keys (block*8+kv_head) in a bounded payload chunk.
+ * No selection-width limit, no allocations, no silent truncation. Each key
+ * must be consumed only once by an adaptive traversal. Returned selection
+ * is NULL: this is a page slab for a streaming consumer, not stage_run. */
+int native_ssd_stage_read_chunk(native_ssd_stage *, native_ssd_slot *,
+    const uint32_t *keys, uint32_t count, uint32_t dim, native_ssd_staged *);
 int native_ssd_stage_run(native_ssd_stage *stage, native_ssd_slot *slot,
                          const float *queries, uint32_t tokens, uint32_t heads,
                          uint32_t dim, const native_ssd_visibility *visibility,
                          uint32_t sink_tokens, uint32_t top_pages,
-                         native_ssd_staged *result);
+                          native_ssd_staged *result);
+
+/* Bounded ranked-query staging with one persistent CPU worker and one request.
+ * Owns its stage and copies queries/visibility before submit returns. Creation
+ * reserves max_rows*128 floats and max_rows/8 visibility records; no allocations
+ * in submit/wait. Uses the same selection and SSD read workers as stage_run.
+ *
+ * Single caller/owner: after successful submit, do not access, mutate, stage,
+ * query stats on, or destroy the slot until wait returns (even if poll is ready).
+ * The slot must outlive destroy, which joins/drains pending work. Caller inputs
+ * may be changed/freed immediately after submit. No GPU/Python work is performed.
+ * Submit and configuration return EBUSY until wait consumes the prior request,
+ * including a completed/failed request. Result pointers last until next submit
+ * or destroy. Wait always consumes worker errors, preserving their errno.
+ * All int APIs return 1/0 with errno except poll: 1 ready, 0 pending, -1 error.
+ */
+/* Cumulative since creation; read_bytes counts actual pread bytes (not hits).
+ * worker_ns covers rank/read/pack, wait_ns covers only time spent inside wait. */
+typedef struct {
+    uint64_t requests, read_bytes, worker_ns, wait_ns;
+} native_ssd_async_stats;
+native_ssd_async *native_ssd_async_create(uint32_t max_rows, uint32_t max_width,
+                                         uint32_t max_pages);
+void native_ssd_async_destroy(native_ssd_async *request);
+int native_ssd_async_set_read_workers(native_ssd_async *request, uint32_t workers);
+uint64_t native_ssd_async_allocated_bytes(const native_ssd_async *request);
+int native_ssd_async_submit(native_ssd_async *request, native_ssd_slot *slot,
+    const float *queries, uint32_t tokens, uint32_t heads, uint32_t dim,
+    const native_ssd_visibility *visibility, uint32_t sink_tokens, uint32_t top_pages);
+int native_ssd_async_poll(native_ssd_async *request);
+int native_ssd_async_wait(native_ssd_async *request, native_ssd_staged *result,
+                           native_ssd_async_stats *stats);
 /* Query-independent policy for a decoder boundary. Select sink, mandatory
  * local historical pages, and up to recent_pages additional older pages
  * (newest first, emitted chronologically). Only committed SSD rows enter
@@ -86,6 +145,13 @@ int native_ssd_stage_prefetch(native_ssd_stage *stage, native_ssd_slot *slot,
     uint32_t tokens, uint32_t heads, uint32_t dim,
     const native_ssd_visibility *visibility, uint32_t sink_tokens,
     uint32_t recent_pages, native_ssd_staged *result);
+/* Metadata-only exact selection: queries NULL selects newest-first; otherwise
+ * the identical query ranker as stage_run. No payload reads or cache mutation.
+ * result.pages=NULL; descriptors/selection valid until stage reuse. */
+int native_ssd_stage_select(native_ssd_stage *, native_ssd_slot *,
+    const float *queries, uint32_t tokens, uint32_t heads, uint32_t dim,
+    const native_ssd_visibility *, uint32_t sink_tokens, uint32_t top_pages,
+    native_ssd_staged *);
 
 /* Exact partition of the boundary prefetch (local_start == base).
  * Sink pages precede the resident recent suffix, including partial pages.

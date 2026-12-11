@@ -105,6 +105,8 @@ def main():
     parser.add_argument('--checkpoint', type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument('--upstream', type=Path, default=Path.home() / 'src/lookatmyquant')
     parser.add_argument('--build-dir', type=Path, required=True)
+    parser.add_argument('--runtime-config', type=Path,
+                        help='Native SSD/drafter policy JSON (separate from kernel arithmetic)')
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--reference', type=Path)
     source.add_argument('--reference-cache', type=Path,
@@ -146,9 +148,27 @@ def main():
                         help='Keep the selected recent SSD history in a bounded GPU ring')
     parser.add_argument('--ssd-retain-sink', action='store_true',
                         help='Retain sink pages between resident-recent commands')
+    parser.add_argument('--ssd-speculative-prefetch', action='store_true',
+                        help='Overlap committed SSD history reads with DSpark/DFlash2 drafting')
+    parser.add_argument('--ssd-prefetch-validation', action='store_true',
+                        help='Teacher-only async staging diagnostic for full-logit parity (no drafting overlap)')
+    parser.add_argument('--ssd-feature-prefetch', action='store_true',
+                        help='Experimental advisory ranked-page reads from future draft features')
+    parser.add_argument('--ssd-feature-observe', action='store_true',
+                        help='Feature-prefetch control: same bounded capture/bank/cache without predictions')
+    parser.add_argument('--ssd-feature-replay', action='store_true',
+                        help='Diagnostic synchronous frozen-query replay; not end-to-end throughput')
+    parser.add_argument('--draft-background', action='store_true',
+                        help='Use a fixed native worker and separate drafter Metal queue')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--skip-build', action='store_true')
     args = parser.parse_args()
+    if args.ssd_feature_replay and not args.ssd_feature_prefetch:
+        parser.error('--ssd-feature-replay requires --ssd-feature-prefetch')
+    if args.ssd_feature_replay and args.ssd_dir is None:
+        parser.error('--ssd-feature-replay requires --ssd-dir')
+    if args.draft_background and not (args.dspark_checkpoint or args.dflash2_checkpoint):
+        parser.error('--draft-background requires DSpark or DFlash2')
     if args.kernel_config and args.kernel_profile == 'legacy':
         parser.error('--kernel-config requires the optimized kernel profile')
     if args.dflash2_checkpoint and (args.mode != 'greedy' or args.width != 8):
@@ -161,6 +181,16 @@ def main():
         parser.error('--dspark-coreml-markov requires DSpark')
     if args.dflash2_backend != 'cpu' and not args.dflash2_checkpoint:
         parser.error('--dflash2-backend requires --dflash2-checkpoint')
+    if args.ssd_speculative_prefetch and not (args.dspark_checkpoint or args.dflash2_checkpoint):
+        parser.error('--ssd-speculative-prefetch requires DSpark or DFlash2')
+    if args.ssd_prefetch_validation and args.mode != 'teacher':
+        parser.error('--ssd-prefetch-validation requires teacher mode')
+    if (args.ssd_feature_prefetch or (args.ssd_feature_observe and args.mode != 'teacher')) and not (args.dspark_checkpoint or args.dflash2_checkpoint):
+        parser.error('SSD feature experiments require DSpark or DFlash2')
+    if (args.ssd_feature_prefetch or args.ssd_feature_observe) and args.ssd_speculative_prefetch:
+        parser.error('feature and window prefetch experiments must run separately')
+    if args.ssd_feature_prefetch and (args.profile_stages or args.profile_decode_only or args.profile_verification_regions):
+        parser.error('feature prefetch requires an unprofiled run')
     if args.reference_cache and args.mode != 'teacher':
         parser.error('--reference-cache requires teacher mode')
     if args.full_logits and (args.mode != "teacher" or args.prepare_only):
@@ -184,7 +214,9 @@ def main():
     spec = specification(ref, args.mode, args.preset or args.tokens,
                          args.preset + 64 if args.preset else args.context,
                          args.width, args.prefill_width, args.profile_stages or args.profile_decode_only
-                         or args.profile_verification_regions)
+                          or args.profile_verification_regions)
+    if args.runtime_config:
+        spec['runtime_config'] = str(args.runtime_config.expanduser().resolve())
     if args.profile_decode_only or args.profile_verification_regions:
         spec['profile_decode_only'] = True
     if args.profile_verification_regions:
@@ -194,6 +226,18 @@ def main():
         spec['dflash2_backend'] = args.dflash2_backend
     if args.dspark_checkpoint:
         spec['dspark_checkpoint'] = str(args.dspark_checkpoint.expanduser().resolve())
+    if args.draft_background:
+        spec['draft_background'] = True
+    if args.ssd_speculative_prefetch:
+        spec['ssd_speculative_prefetch'] = True
+    if args.ssd_prefetch_validation:
+        spec['ssd_prefetch_validation'] = True
+    if args.ssd_feature_prefetch:
+        spec['ssd_feature_prefetch'] = True
+    if args.ssd_feature_observe:
+        spec['ssd_feature_observe'] = True
+    if args.ssd_feature_replay:
+        spec['ssd_feature_replay'] = True
     if args.dspark_coreml_backbone:
         spec['dspark_coreml_backbone'] = str(args.dspark_coreml_backbone.expanduser().resolve())
         spec['dspark_coreml_capacity'] = args.dspark_coreml_capacity

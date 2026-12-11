@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from native_build_config import compiler_flags
 
 ROOT = Path(__file__).resolve().parent
 SOURCES = ('native_decoder_layer_metal.m', 'native_dense_projection_metal.m',
@@ -19,7 +20,7 @@ def build(output, upstream):
         subprocess.run([sys.executable, str(ROOT/'generate_packed_expert_metal.py'),
                         str(upstream), str(Path(tmp)/'packed_expert_metal_sources.h')], check=True)
         includes = subprocess.check_output(['pkg-config', '--cflags', 'json-c'], text=True).split()
-        subprocess.run(['clang', '-dynamiclib', '-O2', '-Wall', '-Wextra', '-Werror',
+        subprocess.run(['clang', *compiler_flags(), '-dynamiclib', '-O2', '-Wall', '-Wextra', '-Werror',
                         '-fobjc-arc', '-fobjc-arc-exceptions', '-I'+tmp, *includes,
                         *[str(ROOT/s) for s in SOURCES], '-framework', 'Foundation',
                         '-framework', 'Metal', '-o', str(output)], check=True)

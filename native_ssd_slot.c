@@ -2,10 +2,13 @@
 #include <errno.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define HALF_PER_PAGE (NATIVE_SSD_PAGE_BYTES / 2)
@@ -23,6 +26,7 @@ struct native_ssd_slot {
     uint32_t capacity, length, hot_capacity;
     uint64_t age, read_bytes, write_bytes, hits;
     _Float16 *means;
+    double *radii;
     hot_page *hot;
     uint16_t scratch[HALF_PER_PAGE];
 };
@@ -42,6 +46,24 @@ static uint32_t blocks(uint32_t n) { return n / 8 + !!(n % 8); }
 static void *allocate(size_t count, size_t size) {
     if (count > SIZE_MAX / size) { errno = EOVERFLOW; return NULL; }
     return calloc(count ? count : 1, size);
+}
+int native_ssd_slot_set_hot_pages(native_ssd_slot *s,uint32_t pages) {
+    if (!s || pages>UINT32_MAX/NATIVE_SSD_PAGE_BYTES) return fail(EINVAL);
+    if (pages==s->hot_capacity) return 1;
+    hot_page *hot=allocate(pages,sizeof(*hot));
+    if (!hot) return 0;
+    for (uint32_t i=0;i<pages;++i) hot[i].key=UINT32_MAX;
+    free(s->hot); s->hot=hot; s->hot_capacity=pages;
+    return 1;
+}
+uint64_t native_ssd_slot_hot_allocated_bytes(const native_ssd_slot *s) {
+    return s?(uint64_t)s->hot_capacity*sizeof(hot_page):0;
+}
+int native_ssd_slot_clear_hot(native_ssd_slot *s) {
+    if (!s) return fail(EINVAL);
+    for (uint32_t i=0;i<s->hot_capacity;++i) s->hot[i].key=UINT32_MAX;
+    s->age=0;
+    return 1;
 }
 
 native_ssd_slot *native_ssd_slot_create(const char *directory, uint32_t max_positions,
@@ -95,6 +117,7 @@ void native_ssd_slot_destroy(native_ssd_slot *s) {
     if (!s) return;
     if (s->fd >= 0) close(s->fd);
     free(s->means);
+    free(s->radii);
     free(s->hot);
     free(s);
 }
@@ -152,9 +175,15 @@ static int read_page(native_ssd_slot *s, uint32_t key, uint16_t *data) {
 
 int native_ssd_slot_truncate(native_ssd_slot *s, uint32_t length) {
     if (!s || length > s->length) return fail(EINVAL);
+    uint32_t previous=s->length;
     for (uint32_t i = 0; i < s->hot_capacity; ++i)
         if (s->hot[i].key / 8 >= blocks(length)) s->hot[i].key = UINT32_MAX;
     s->length = length;
+    if (s->radii)
+        for (uint32_t b=length/8;b<blocks(previous);++b)
+            for (uint32_t h=0;h<8;++h)
+                s->radii[((size_t)b*8+h)*2]=
+                    s->radii[((size_t)b*8+h)*2+1]=INFINITY;
     return 1;
 }
 
@@ -191,11 +220,65 @@ int native_ssd_slot_append(native_ssd_slot *s, uint32_t start, uint32_t count, c
                     }
                     s->means[(size_t)key * 128 + d] = (_Float16)(sum / 8);
                 }
+                if (s->radii) {
+                    double maximum[2]={0,0};
+                    for (uint32_t r=0;r<8;++r) {
+                        double norm=0;
+                        for (uint32_t d=0;d<128;++d) {
+                            _Float16 value;
+                            memcpy(&value,&s->scratch[r*128+d],2);
+                            double delta=(double)value-(double)s->means[(size_t)key*128+d];
+                            norm=nextafter(norm+nextafter(delta*delta,INFINITY),INFINITY);
+                            if (d==63 && norm>maximum[0]) maximum[0]=norm;
+                        }
+                        if (norm>maximum[1]) maximum[1]=norm;
+                    }
+                    for (uint32_t j=0;j<2;++j)
+                        s->radii[(size_t)key*2+j]=
+                            nextafter(sqrt(maximum[j]),INFINITY);
+                }
             }
         }
         done += take;
         s->length = start + done;
     }
+    return 1;
+}
+
+int native_ssd_slot_bounds_enable(native_ssd_slot *s) {
+    if (!s) return fail(EINVAL);
+    if (s->radii) return 1;
+    if (s->length) return fail(EBUSY);
+    size_t count=(size_t)blocks(s->capacity)*8*2;
+    s->radii=allocate(count,sizeof(double));
+    if (!s->radii) return 0;
+    for (size_t i=0;i<count;++i) s->radii[i]=INFINITY;
+    return 1;
+}
+uint64_t native_ssd_slot_bounds_allocated_bytes(const native_ssd_slot *s) {
+    return s && s->radii?(uint64_t)blocks(s->capacity)*8*2*sizeof(double):0;
+}
+int native_ssd_slot_log_mass_upper(native_ssd_slot *s,uint32_t block,
+    uint32_t head,const float *q,uint32_t dim,double scale,double bias,double *out) {
+    if (!s || !q || !out || head>=8 || block>=blocks(s->length) ||
+        (dim!=64 && dim!=128) || !isfinite(scale) || scale<=0 ||
+        isnan(bias) || bias==-INFINITY) return fail(EINVAL);
+    for (uint32_t d=0;d<dim;++d) if (!isfinite(q[d])) return fail(EDOM);
+    size_t key=(size_t)block*8+head;
+    if (!s->radii || !isfinite(s->radii[key*2+(dim==128)]) || bias==INFINITY) {
+        *out=INFINITY; return 1;
+    }
+    double dot=0,norm=0;
+    for (uint32_t d=0;d<dim;++d) {
+        double mean=(double)s->means[key*128+d];
+        if (!isfinite(mean)) { *out=INFINITY; return 1; }
+        dot=nextafter(dot+(double)q[d]*mean,INFINITY);
+        norm=nextafter(norm+nextafter((double)q[d]*q[d],INFINITY),INFINITY);
+    }
+    double spread=nextafter(nextafter(sqrt(norm),INFINITY)*
+        s->radii[key*2+(dim==128)],INFINITY);
+    double score=nextafter(nextafter(dot+spread,INFINITY)*scale,INFINITY);
+    *out=nextafter(nextafter(score+bias,INFINITY)+nextafter(log(8.0),INFINITY),INFINITY);
     return 1;
 }
 
@@ -460,10 +543,28 @@ static int retrieve_pages(native_ssd_stage *s, native_ssd_slot *slot,
     return error ? fail(error) : 1;
 }
 
+int native_ssd_stage_read_chunk(native_ssd_stage *s,native_ssd_slot *slot,
+    const uint32_t *keys,uint32_t count,uint32_t dim,native_ssd_staged *out) {
+    if (out) memset(out,0,sizeof(*out));
+    if (!s || !slot || !out || (count && !keys) || (dim!=64 && dim!=128))
+        return fail(EINVAL);
+    if (count>s->max_pages || (uint64_t)count>(uint64_t)s->max_rows*s->max_width)
+        return fail(ENOSPC);
+    for (uint32_t i=0;i<count;++i) {
+        if (keys[i]/8>=blocks(slot->length)) return fail(EINVAL);
+        for (uint32_t j=0;j<i;++j) if (keys[j]==keys[i]) return fail(EINVAL);
+    }
+    if (count) memcpy(s->keys,keys,(size_t)count*sizeof(*keys));
+    if (!retrieve_pages(s,slot,count,dim)) return 0;
+    *out=(native_ssd_staged){count,0,s->pages,s->descriptors,NULL};
+    return 1;
+}
+
 static int stage_run(native_ssd_stage *s, native_ssd_slot *slot,
                          const float *queries, uint32_t tokens, uint32_t heads,
                          uint32_t dim, const native_ssd_visibility *visibility,
-                          uint32_t sink, uint32_t top, int prefix, native_ssd_staged *result) {
+                          uint32_t sink, uint32_t top, int prefix, int metadata_only,
+                          native_ssd_staged *result) {
     if (result) memset(result, 0, sizeof(*result));
     if (!s || !slot || !visibility || !result || !tokens || !heads || heads % 8 ||
         (dim != 64 && dim != 128) || (uint64_t)tokens * heads > s->max_rows ||
@@ -492,7 +593,13 @@ static int stage_run(native_ssd_stage *s, native_ssd_slot *slot,
     for (uint32_t i = 0; i < used; ++i)
         if (!unique || s->keys[i] != s->keys[unique - 1]) s->keys[unique++] = s->keys[i];
     if (unique > s->max_pages) return fail(ENOSPC);
-    if (!retrieve_pages(s, slot, unique, dim)) return 0;
+    if (metadata_only) {
+        for (uint32_t i=0;i<unique;++i) {
+            uint32_t position=s->keys[i]/8*8;
+            s->descriptors[i]=(native_ssd_page){position,
+                min_u32(8,slot->length-position),s->keys[i]%8};
+        }
+    } else if (!retrieve_pages(s, slot, unique, dim)) return 0;
     for (uint32_t row = 0; row < rows; ++row) {
         uint32_t *src = s->selection + (size_t)row * s->max_width;
         uint32_t *out = s->selection + (size_t)row * width;
@@ -502,7 +609,8 @@ static int stage_run(native_ssd_stage *s, native_ssd_slot *slot,
         }
         for (uint32_t j = s->counts[row]; j < width; ++j) out[j] = NATIVE_SSD_PAGE_END;
     }
-    *result = (native_ssd_staged){unique, width, s->pages, s->descriptors, s->selection};
+    *result = (native_ssd_staged){unique, width, metadata_only?NULL:s->pages,
+        s->descriptors, s->selection};
     return 1;
 }
 
@@ -514,14 +622,180 @@ int native_ssd_stage_run(native_ssd_stage *s, native_ssd_slot *slot,
         if (result) memset(result, 0, sizeof(*result));
         return fail(EINVAL);
     }
-    return stage_run(s, slot, queries, tokens, heads, dim, visibility, sink, top, 0, result);
+    return stage_run(s, slot, queries, tokens, heads, dim, visibility, sink, top, 0, 0, result);
+}
+
+struct native_ssd_async {
+    native_ssd_stage *stage;
+    float *queries;
+    native_ssd_visibility *visibility;
+    pthread_t worker;
+    pthread_mutex_t mutex;
+    pthread_cond_t changed;
+    int state, stop, error; /* 0 idle, 1 queued, 2 working, 3 ready */
+    native_ssd_slot *slot;
+    uint32_t tokens, heads, dim, sink, top;
+    native_ssd_staged result;
+    native_ssd_async_stats stats;
+};
+
+static uint64_t monotonic_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+static void *async_worker(void *context) {
+    native_ssd_async *a = context;
+    pthread_mutex_lock(&a->mutex);
+    for (;;) {
+        while (!a->stop && a->state != 1)
+            pthread_cond_wait(&a->changed, &a->mutex);
+        if (a->state != 1) break;
+        a->state = 2;
+        pthread_mutex_unlock(&a->mutex);
+        uint64_t start = monotonic_ns(), bytes = a->slot->read_bytes;
+        int ok = native_ssd_stage_run(a->stage, a->slot, a->queries,
+            a->tokens, a->heads, a->dim, a->visibility, a->sink, a->top, &a->result);
+        int error = ok ? 0 : errno;
+        uint64_t elapsed = monotonic_ns() - start;
+        pthread_mutex_lock(&a->mutex);
+        a->error = error;
+        ++a->stats.requests;
+        a->stats.read_bytes += a->slot->read_bytes - bytes;
+        a->stats.worker_ns += elapsed;
+        a->state = 3;
+        pthread_cond_broadcast(&a->changed);
+    }
+    pthread_mutex_unlock(&a->mutex);
+    return NULL;
+}
+
+native_ssd_async *native_ssd_async_create(uint32_t rows, uint32_t width, uint32_t pages) {
+    if (rows < 8 || (uint64_t)rows * 128 > UINT32_MAX) {
+        errno = EINVAL;
+        return NULL;
+    }
+    native_ssd_async *a = calloc(1, sizeof(*a));
+    if (!a) return NULL;
+    a->stage = native_ssd_stage_create(rows, width, pages);
+    a->queries = allocate((size_t)rows * 128, sizeof(float));
+    a->visibility = allocate(rows / 8, sizeof(native_ssd_visibility));
+    int error = errno;
+    if (!a->stage || !a->queries || !a->visibility) goto failed;
+    error = pthread_mutex_init(&a->mutex, NULL);
+    if (error) goto failed;
+    error = pthread_cond_init(&a->changed, NULL);
+    if (error) { pthread_mutex_destroy(&a->mutex); goto failed; }
+    error = pthread_create(&a->worker, NULL, async_worker, a);
+    if (!error) return a;
+    pthread_cond_destroy(&a->changed);
+    pthread_mutex_destroy(&a->mutex);
+failed:
+    native_ssd_stage_destroy(a->stage);
+    free(a->queries);
+    free(a->visibility);
+    free(a);
+    errno = error;
+    return NULL;
+}
+
+void native_ssd_async_destroy(native_ssd_async *a) {
+    if (!a) return;
+    pthread_mutex_lock(&a->mutex);
+    a->stop = 1;
+    pthread_cond_broadcast(&a->changed);
+    pthread_mutex_unlock(&a->mutex);
+    pthread_join(a->worker, NULL);
+    pthread_cond_destroy(&a->changed);
+    pthread_mutex_destroy(&a->mutex);
+    native_ssd_stage_destroy(a->stage);
+    free(a->queries);
+    free(a->visibility);
+    free(a);
+}
+
+uint64_t native_ssd_async_allocated_bytes(const native_ssd_async *a) {
+    if (!a) return 0;
+    return sizeof(*a) + native_ssd_stage_allocated_bytes(a->stage) +
+        (uint64_t)a->stage->max_rows * 128 * sizeof(float) +
+        (uint64_t)(a->stage->max_rows / 8) * sizeof(native_ssd_visibility);
+}
+
+int native_ssd_async_set_read_workers(native_ssd_async *a, uint32_t workers) {
+    if (!a) return fail(EINVAL);
+    pthread_mutex_lock(&a->mutex);
+    int ok = a->state ? fail(EBUSY) : native_ssd_stage_set_read_workers(a->stage, workers);
+    pthread_mutex_unlock(&a->mutex);
+    return ok;
+}
+
+int native_ssd_async_submit(native_ssd_async *a, native_ssd_slot *slot,
+    const float *queries, uint32_t tokens, uint32_t heads, uint32_t dim,
+    const native_ssd_visibility *visibility, uint32_t sink, uint32_t top) {
+    if (!a) return fail(EINVAL);
+    pthread_mutex_lock(&a->mutex);
+    int error = 0;
+    if (a->state) error = EBUSY;
+    else if (!slot || !queries || !visibility || !tokens || !heads || heads % 8 ||
+        (dim != 64 && dim != 128) || (uint64_t)tokens * heads > a->stage->max_rows)
+        error = EINVAL;
+    if (error) {
+        pthread_mutex_unlock(&a->mutex);
+        return fail(error);
+    }
+    memcpy(a->queries, queries, (size_t)tokens * heads * dim * sizeof(float));
+    memcpy(a->visibility, visibility, (size_t)tokens * sizeof(*visibility));
+    a->slot = slot;
+    a->tokens = tokens; a->heads = heads; a->dim = dim;
+    a->sink = sink; a->top = top;
+    a->state = 1;
+    pthread_cond_signal(&a->changed);
+    pthread_mutex_unlock(&a->mutex);
+    return 1;
+}
+
+int native_ssd_async_poll(native_ssd_async *a) {
+    if (!a) { errno = EINVAL; return -1; }
+    pthread_mutex_lock(&a->mutex);
+    int ready = a->state == 3, idle = !a->state;
+    pthread_mutex_unlock(&a->mutex);
+    if (idle) { errno = ENOENT; return -1; }
+    return ready;
+}
+
+int native_ssd_async_wait(native_ssd_async *a, native_ssd_staged *result,
+                           native_ssd_async_stats *stats) {
+    if (result) memset(result, 0, sizeof(*result));
+    if (!a || !result) return fail(EINVAL);
+    pthread_mutex_lock(&a->mutex);
+    if (!a->state) {
+        pthread_mutex_unlock(&a->mutex);
+        return fail(ENOENT);
+    }
+    uint64_t start = monotonic_ns();
+    while (a->state != 3) pthread_cond_wait(&a->changed, &a->mutex);
+    a->stats.wait_ns += monotonic_ns() - start;
+    int error = a->error;
+    if (!error) *result = a->result;
+    if (stats) *stats = a->stats;
+    a->state = 0;
+    a->slot = NULL;
+    pthread_mutex_unlock(&a->mutex);
+    return error ? fail(error) : 1;
 }
 
 int native_ssd_stage_prefetch(native_ssd_stage *s, native_ssd_slot *slot,
     uint32_t tokens, uint32_t heads, uint32_t dim,
     const native_ssd_visibility *visibility, uint32_t sink, uint32_t recent,
     native_ssd_staged *result) {
-    return stage_run(s, slot, NULL, tokens, heads, dim, visibility, sink, recent, 0, result);
+    return stage_run(s, slot, NULL, tokens, heads, dim, visibility, sink, recent, 0, 0, result);
+}
+int native_ssd_stage_select(native_ssd_stage *s,native_ssd_slot *slot,
+    const float *queries,uint32_t tokens,uint32_t heads,uint32_t dim,
+    const native_ssd_visibility *visibility,uint32_t sink,uint32_t top,
+    native_ssd_staged *result) {
+    return stage_run(s,slot,queries,tokens,heads,dim,visibility,sink,top,0,1,result);
 }
 
 int native_ssd_stage_sink(native_ssd_stage *s, native_ssd_slot *slot,
@@ -532,7 +806,7 @@ int native_ssd_stage_sink(native_ssd_stage *s, native_ssd_slot *slot,
     uint32_t end=blocks(sink)>=blocks(slot->length)?slot->length:blocks(sink)*8;
     native_ssd_visibility vis[8];
     for (uint32_t t=0;t<tokens;++t) vis[t]=(native_ssd_visibility){end,end,end};
-    return stage_run(s,slot,NULL,tokens,heads,dim,vis,sink,0,1,result);
+    return stage_run(s,slot,NULL,tokens,heads,dim,vis,sink,0,1,0,result);
 }
 
 int native_ssd_stage_sink_retained(native_ssd_stage *s, native_ssd_slot *slot,

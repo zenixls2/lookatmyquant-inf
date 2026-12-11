@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include "native_build_features.h"
 
 /* Named options use --name=value, preserving '=' inside the value. */
 static inline NSDictionary *native_cli_options(int argc, char **argv, NSArray *allowed) {
@@ -74,8 +75,10 @@ static inline BOOL native_kernel_configure(NSString *directory, NSString *overri
             return NO;
         }
     }
+#if !NATIVE_DISABLE_DEBUG
     fprintf(stderr, "Loaded %lu kernel settings from %s\n", (unsigned long)settings.count,
             (override ?: basePath).fileSystemRepresentation);
+#endif
     return YES;
 }
 

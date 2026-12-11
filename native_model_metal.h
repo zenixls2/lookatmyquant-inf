@@ -86,6 +86,33 @@ int native_model_metal_encode(const inference_cache *cache, size_t passes,
     id<MTLBuffer> initial, native_kv_transaction *kv,
     native_conv_transaction (*conv)[NLC_COUNT], native_model_metal_pending *pending);
 
+/* Explicit diagnostic executor, unlike the encode-only API above. At every
+ * nonresident SSD visit with prepared_q_capture, submits/waits through Q preparation, calls
+ * ready with COMPLETED actual Q, then continues on a fresh command from queue.
+ * ready must stage the final actual-Q demand set (with prediction only as
+ * advisory cache warming), never submit GPU work or alter transaction metadata.
+ * first/rows identify recurrent/rowwise spans in the current verification.
+ * No SSD history or capture => no split/callback/extra command allocation.
+ * No stage-counter/shared-encoder scope may be attached to the initial command.
+ *
+ * All submitted segments are drained on failure before cancellation. Committed
+ * prefix remains unchanged until finish. On success final_command is retained
+ * for the caller, unsubmitted, and equals pending.command; append target head
+ * and acceptance to THAT command, not necessarily the initial command.
+ * Caller discards the final command when cancelling an unsubmitted tail.
+ * Per-visit waits make this diagnostic, not production latency hiding. */
+typedef int (*native_model_split_ready_fn)(void *user, const native_model_event *event,
+    size_t first, uint32_t rows, const native_layer_metal_bindings *visit);
+int native_model_metal_encode_split(const inference_cache *cache, size_t passes,
+    const native_model_layer_schedule *flags, uint32_t rows,
+    const native_model_metal_pipelines *pipelines,
+    const native_model_metal_bindings *bindings,
+    const native_model_metal_workspace *workspace, id<MTLCommandBuffer> initial_command,
+    id<MTLCommandQueue> queue, id<MTLBuffer> initial, native_kv_transaction *kv,
+    native_conv_transaction (*conv)[NLC_COUNT], native_model_metal_pending *pending,
+    native_model_split_ready_fn ready, void *user,
+    id<MTLCommandBuffer> __strong *final_command);
+
 /* Return 1 when a completed command publishes accepted rows, or when zero
  * cancels an unsubmitted command (which must be discarded). GPU error cancels
  * all slots and returns 0. In-flight commands cannot be finished. */

@@ -1,6 +1,5 @@
 """Offline metadata and standalone linking checks; never creates a Metal device."""
 from pathlib import Path
-import os
 import subprocess
 import sys
 import tempfile
@@ -39,15 +38,17 @@ class NativeDecoderLayerMetalTests(unittest.TestCase):
             sources = ('native_model_metal.m', 'test_native_model_metal_wiring.m',
                        'native_metal_schedule.c', 'native_model_schedule.c',
                        'native_inference_cache.c', 'kv_slab.c', 'array_layout.c')
-            subprocess.run(['clang', '-fobjc-arc', '-fobjc-arc-exceptions',
-                            '-Wall', '-Wextra', '-Werror', *includes,
-                            *[str(ROOT/s) for s in sources], '-framework', 'Foundation',
-                            '-framework', 'Metal', '-o', str(exe)], check=True)
-            subprocess.run([str(exe)], check=True)
+            for disabled in (0, 1):
+                subprocess.run(['clang', '-fobjc-arc', '-fobjc-arc-exceptions',
+                                f'-DNATIVE_DISABLE_DEBUG={disabled}',
+                                '-Wall', '-Wextra', '-Werror', *includes,
+                                *[str(ROOT/s) for s in sources], '-framework', 'Foundation',
+                                '-framework', 'Metal', '-o', str(exe)], check=True)
+                subprocess.run([str(exe)], check=True)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'Metal requires macOS')
     def test_standalone_build(self):
-        upstream = Path(os.environ.get("INKLING_UPSTREAM", str(Path.home()/'src/lookatmyquant')))
+        upstream = Path.home()/'src/lookatmyquant'
         if not upstream.is_dir():
             self.skipTest('packed shader source checkout unavailable')
         with tempfile.TemporaryDirectory() as tmp:
@@ -55,6 +56,7 @@ class NativeDecoderLayerMetalTests(unittest.TestCase):
             build(output, upstream)
             symbols = subprocess.check_output(['nm', '-gU', str(output)], text=True)
             for name in ('native_decoder_layer_encode', 'native_dense_projection_encode',
+                         'native_decoder_layer_prepare_split', 'native_decoder_layer_resume_split',
                          'native_attention_prep_encode', 'native_kv_encode',
                          'native_conv_encode', 'packed_moe_region_encode',
                          'native_model_metal_encode', 'native_model_metal_finish'):

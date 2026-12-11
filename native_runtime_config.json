@@ -1,0 +1,12 @@
+{
+  "ssd_directory": "",
+  "ssd_policy": "sink_recent",
+  "ssd_prefetch": "none",
+  "ssd_sink_tokens": 32,
+  "ssd_recent_pages": 128,
+  "ssd_read_workers": 4,
+  "ssd_resident_recent": false,
+  "ssd_retain_sink": false,
+  "ssd_stream_chunk_pages": 32,
+  "draft_background": false
+}

@@ -1,15 +1,18 @@
 #import <Foundation/Foundation.h>
 #import "native_decoder_layer_metal.h"
 #include <assert.h>
+#include <stdio.h>
 
 /* Offline mock of the Metal protocol objects and leaf encoders. No GPU. */
 @interface FakeCommand : NSObject
 @property(nonatomic) unsigned encoders, ended;
+@property(nonatomic) MTLCommandBufferStatus commandStatus;
+@property(nonatomic,strong) FakeCommand *deviceOwner;
 @end
 @implementation FakeCommand
-- (MTLCommandBufferStatus)status { return MTLCommandBufferStatusNotEnqueued; }
+- (MTLCommandBufferStatus)status { return _commandStatus; }
 - (BOOL)retainedReferences { return YES; }
-- (id)device { return self; }
+- (id)device { return _deviceOwner?:self; }
 - (id)computeCommandEncoder { ++_encoders; return self; }
 - (void)endEncoding { ++_ended; }
 @end
@@ -18,6 +21,8 @@
 @end
 @implementation FakeBuffer
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
+- (MTLStorageMode)storageMode { return MTLStorageModeShared; }
+- (NSUInteger)length { return 8*24*128*sizeof(float); }
 @end
 static native_layer_metal_bindings b;
 static unsigned expect_conv_simd;
@@ -25,6 +30,7 @@ static id<MTLBuffer> q,k,v,h;
 static unsigned stage, fail;
 static unsigned tokens=2, grouped_calls, window_calls, o_calls, o_pair_calls, reuse_calls;
 static unsigned align, serial;
+static unsigned split_cases;
 static int tick(void) { return ++stage!=fail; }
 int native_dense_projection_encode(id<MTLComputeCommandEncoder> e,
     id<MTLComputePipelineState> r,id<MTLComputePipelineState> p,
@@ -109,7 +115,8 @@ int native_attention_prep_encode(id<MTLComputeCommandEncoder> e,id<MTLComputePip
 int native_kv_encode(id<MTLComputeCommandEncoder> e,id<MTLComputePipelineState> p,
     id<MTLComputePipelineState> a,native_kv_config c,int commit,id<MTLBuffer> const x[9]) {
     (void)e;(void)p;(void)a;
-    assert(stage==8 && c.tokens==tokens && c.align_rows==(align || (serial && tokens>1)) && commit && x[0]==b.attention[NAP_OUT_Q] &&
+    assert(stage==8 && c.tokens==tokens && c.align_rows==(align || (serial && tokens>1)) && commit &&
+           x[0]==(b.prepared_q_capture?:b.attention[NAP_OUT_Q]) &&
            x[3]==b.attention[NAP_OUT_K] && x[4]==b.attention[NAP_OUT_V] &&
            x[5]==b.attention[NAP_OUT_SINK] && x[6]==b.attention[NAP_OUT_REL]);
     return tick();
@@ -159,6 +166,8 @@ int packed_moe_region_encode_conv_t1(const packed_moe_region_layer *l,packed_moe
 int main(void) {
     @autoreleasepool {
         FakeCommand *cmd=[FakeCommand new];
+        FakeCommand *destination=[FakeCommand new]; destination.deviceOwner=cmd;
+        FakeBuffer *capture=[FakeBuffer new]; capture.device=cmd;
         NSMutableArray *owners=[NSMutableArray new];
 #define BUFFER(target) do { FakeBuffer *x=[FakeBuffer new]; x.device=cmd; [owners addObject:x]; target=(id<MTLBuffer>)x; } while(0)
         BUFFER(q); BUFFER(k); BUFFER(v); BUFFER(h); BUFFER(b.gated); BUFFER(b.moe_input); BUFFER(b.moe_raw);
@@ -197,8 +206,12 @@ int main(void) {
                 p.project_o_pair=pair?(id<MTLComputePipelineState>)cmd:nil;
                 p.moe_reduce_conv_t1=fuse;
                 unsigned last=fuse && tokens==1?14:15;
+                for (unsigned split=0;split<=1;++split)
                 for (fail=0;fail<=last;++fail) {
                     stage=0; cmd.encoders=cmd.ended=0;
+                    cmd.commandStatus=MTLCommandBufferStatusNotEnqueued;
+                    destination.encoders=destination.ended=0;
+                    b.prepared_q_capture=split?(id<MTLBuffer>)capture:nil;
                     grouped_calls=window_calls=o_calls=o_pair_calls=reuse_calls=0;
                     native_kv_transaction kv={.committed={.heads=24,.kv_heads=8,.dim=128,.capacity=8,.rel_extent=8,.rel_dim=8}};
                     if (tiered) {
@@ -218,7 +231,46 @@ int main(void) {
                         conv[i].committed.old=600;
                     }
                     assert(native_kv_group_begin(&kv,1,tokens) && native_conv_group_begin(conv,NLC_COUNT,tokens));
-                    int ok=native_decoder_layer_encode(&p,&b,(id<MTLCommandBuffer>)cmd,&kv,conv,tokens,1,q,k,v,h,mlp,NULL);
+                    int ok;
+                    if (!split)
+                        ok=native_decoder_layer_encode(&p,&b,(id<MTLCommandBuffer>)cmd,&kv,conv,tokens,1,q,k,v,h,mlp,NULL);
+                    else {
+                        ++split_cases;
+                        native_layer_metal_split ticket={0};
+                        ok=native_decoder_layer_prepare_split(&ticket,&p,&b,(id<MTLCommandBuffer>)cmd,
+                            &kv,conv,tokens,1,q,k,v,h);
+                        assert(kv.staged==0);
+                        for (unsigned i=0;i<NLC_COUNT;++i) assert(conv[i].staged==0);
+                        if (ok) {
+                            assert(stage==8 && ticket.active && cmd.encoders==cmd.ended);
+                            assert(!native_decoder_layer_prepare_split(&ticket,&p,&b,(id<MTLCommandBuffer>)cmd,
+                                &kv,conv,tokens,1,q,k,v,h));
+                            /* No read/attention is permitted while source Q is incomplete. */
+                            assert(!native_decoder_layer_resume_split(&ticket,(id<MTLCommandBuffer>)destination,mlp,NULL));
+                            assert(stage==8 && ticket.active);
+                            cmd.commandStatus=MTLCommandBufferStatusError;
+                            assert(!native_decoder_layer_resume_split(&ticket,(id<MTLCommandBuffer>)destination,mlp,NULL));
+                            cmd.commandStatus=MTLCommandBufferStatusCompleted;
+                            assert(!native_decoder_layer_resume_split(&ticket,(id<MTLCommandBuffer>)cmd,mlp,NULL));
+                            assert(!native_decoder_layer_resume_split(&ticket,(id<MTLCommandBuffer>)destination,NULL,NULL));
+                            destination.deviceOwner=nil;
+                            assert(!native_decoder_layer_resume_split(&ticket,(id<MTLCommandBuffer>)destination,mlp,NULL));
+                            destination.deviceOwner=cmd;
+                            kv.staged=1;
+                            assert(!native_decoder_layer_resume_split(&ticket,(id<MTLCommandBuffer>)destination,mlp,NULL));
+                            kv.staged=0;
+                            conv[0].staged=1;
+                            assert(!native_decoder_layer_resume_split(&ticket,(id<MTLCommandBuffer>)destination,mlp,NULL));
+                            conv[0].staged=0;
+                            destination.commandStatus=MTLCommandBufferStatusCommitted;
+                            assert(!native_decoder_layer_resume_split(&ticket,(id<MTLCommandBuffer>)destination,mlp,NULL));
+                            destination.commandStatus=MTLCommandBufferStatusNotEnqueued;
+                            assert(stage==8 && ticket.active);
+                            ok=native_decoder_layer_resume_split(&ticket,(id<MTLCommandBuffer>)destination,mlp,NULL);
+                            assert(!ticket.active && destination.encoders==destination.ended);
+                            assert(!native_decoder_layer_resume_split(&ticket,(id<MTLCommandBuffer>)destination,mlp,NULL));
+                        }
+                    }
                     assert(ok==!fail && stage==(fail?fail:last) && cmd.encoders==cmd.ended);
                     assert(grouped_calls==((tokens==1 || serial) && !align));
                     unsigned out_reuse=reuse && (tokens>1 || align) && !(serial && optimized);
@@ -234,6 +286,53 @@ int main(void) {
                 }
             }
         }
+        printf("PASS: %u split cases, widths 1-8, readiness rejection, single-use tickets, "
+            "unchanged metadata until resume, all dispatch failure positions\n",split_cases);
+        /* A completed streaming result bypasses only attention, not the
+         * remaining layer or transactional publication. Nonwriter visits
+         * exercise this without submitting a GPU append in the CPU mock. */
+        align=serial=expect_conv_simd=0;
+        assert(setenv("NATIVE_METAL_ALIGN_ATTENTION","0",1)==0);
+        assert(setenv("NATIVE_METAL_ALIGN_ATTENTION_SERIAL","0",1)==0);
+        memset(&b.tiers,0,sizeof(b.tiers));
+        p.project_reuse4=p.project_o_pair=p.dynamic_simd=nil;
+        p.moe_reduce_conv_t1=0;
+        native_layer_ssd_history streamed={.ring_capacity=8,.streamed_attention_ready=1};
+        b.ssd=&streamed; b.prepared_q_capture=(id<MTLBuffer>)capture;
+        unsigned stream_cases=0;
+        for (tokens=1;tokens<=8;++tokens)
+        for (unsigned failure=0;failure<=6;++failure) {
+            fail=failure?failure+9:0; stage=0;
+            cmd.commandStatus=MTLCommandBufferStatusNotEnqueued;
+            destination.commandStatus=MTLCommandBufferStatusNotEnqueued;
+            native_kv_transaction kv={.committed={.heads=24,.kv_heads=8,.dim=128,.capacity=8,.rel_extent=8,.rel_dim=8}};
+            native_conv_transaction conv[NLC_COUNT]={0};
+            for (unsigned i=0;i<NLC_COUNT;++i) {
+                conv[i].committed=(native_conv_config){.channels=i<=NLC_V?1024:2304,
+                    .kernel=3,.capacity=8,.residual=i>=NLC_ATTENTION};
+                if (i<=NLC_V) { conv[i].committed.heads=8; conv[i].committed.hidden=2304; }
+            }
+            assert(native_kv_group_begin(&kv,1,tokens) && native_conv_group_begin(conv,NLC_COUNT,tokens));
+            /* Stale readiness cannot bypass attention on the encode-only API. */
+            assert(!native_decoder_layer_encode(&p,&b,(id<MTLCommandBuffer>)cmd,
+                &kv,conv,tokens,0,q,k,v,h,mlp,NULL));
+            assert(stage==8 && kv.staged==0);
+            stage=0;
+            native_layer_metal_split ticket={0};
+            assert(native_decoder_layer_prepare_split(&ticket,&p,&b,(id<MTLCommandBuffer>)cmd,
+                &kv,conv,tokens,0,q,k,v,h));
+            assert(stage==8);
+            cmd.commandStatus=MTLCommandBufferStatusCompleted;
+            stage=9; /* Completed external attention is the skipped leaf. */
+            int ok=native_decoder_layer_resume_split(&ticket,(id<MTLCommandBuffer>)destination,mlp,NULL);
+            assert(ok==!failure && kv.staged==0 && !ticket.active);
+            for (unsigned i=0;i<NLC_COUNT;++i) assert(conv[i].staged==(ok?tokens:0));
+            assert(native_kv_finish(&kv,0) && native_conv_group_finish(conv,NLC_COUNT,0));
+            assert(!kv.active && !kv.committed.old);
+            for (unsigned i=0;i<NLC_COUNT;++i) assert(!conv[i].active && !conv[i].committed.old);
+            ++stream_cases;
+        }
+        printf("PASS: %u completed-stream continuation/cancellation cases, widths 1-8\n",stream_cases);
     }
     return 0;
 }

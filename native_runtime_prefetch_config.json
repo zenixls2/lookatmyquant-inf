@@ -1,0 +1,6 @@
+{
+  "ssd_directory": "/path/to/local/ssd-archive-directory",
+  "ssd_policy": "sink_recent",
+  "ssd_prefetch": "window",
+  "ssd_recent_pages": 8
+}

@@ -1,0 +1,7 @@
+{
+  "ssd_directory": "/path/to/local/ssd-archive-directory",
+  "ssd_policy": "stream_all",
+  "ssd_prefetch": "none",
+  "ssd_recent_pages": 8,
+  "ssd_stream_chunk_pages": 32
+}

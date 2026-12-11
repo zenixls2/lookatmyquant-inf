@@ -4,6 +4,7 @@
 #import <objc/runtime.h>
 #include <stdlib.h>
 #include <string.h>
+#include "native_build_features.h"
 
 /* Diagnostic state attached only to the benchmark's command buffer. The
  * selector provides one process-wide key across the model/target dylibs. */
@@ -12,7 +13,12 @@ static inline const void *native_stage_key(void) {
 }
 
 static inline NSDictionary *native_stage_state(id<MTLCommandBuffer> command) {
+#if NATIVE_DISABLE_DEBUG
+    (void)command;
+    return nil;
+#else
     return objc_getAssociatedObject(command,native_stage_key());
+#endif
 }
 
 static inline const void *native_stage_region_key(void) {
@@ -105,6 +111,15 @@ static inline void native_stage_end_ordered(id<MTLCommandBuffer> command,
 
 static inline id<MTLComputeCommandEncoder> native_stage_encoder(
     id<MTLCommandBuffer> command, NSString *stage) {
+#if NATIVE_DISABLE_DEBUG
+    (void)stage;
+    id<MTLComputeCommandEncoder> encoder=native_shared_encoder(command);
+    if (!encoder) {
+        encoder=[command computeCommandEncoder];
+        native_enable_resource_barriers(encoder);
+    }
+    return encoder;
+#else
     NSDictionary *state=native_stage_state(command);
     if (!state) {
         id<MTLComputeCommandEncoder> encoder=native_shared_encoder(command);
@@ -129,6 +144,7 @@ static inline id<MTLComputeCommandEncoder> native_stage_encoder(
     id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoderWithDescriptor:pass];
     if (encoder) [stages addObject:stage];
     return encoder;
+#endif
 }
 
 /* Split only the diagnostic path, while retaining the normal encoder and

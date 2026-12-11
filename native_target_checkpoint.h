@@ -51,6 +51,16 @@ int native_target_checkpoint_encode(native_target_checkpoint *owner,
 /* Prompt-only forward: append cache rows without projecting vocabulary logits. */
 int native_target_checkpoint_encode_prefill(native_target_checkpoint *owner,
     native_model_checkpoint *model, id<MTLCommandBuffer> command, uint32_t rows);
+/* Diagnostic full-model split execution, including target head/acceptance on
+ * the returned FINAL command. See model split contract. prefill!=0 skips the
+ * head and requires acceptance==NULL and full_logits==nil. Submitted prefixes
+ * are drained on failure, and zero acceptance cancels every transaction. */
+int native_target_checkpoint_encode_split(native_target_checkpoint *owner,
+    native_model_checkpoint *model, id<MTLCommandBuffer> initial_command,
+    id<MTLCommandQueue> queue, uint32_t rows,
+    const native_acceptance_config *acceptance, id<MTLBuffer> full_logits, int prefill,
+    native_model_split_ready_fn ready, void *user,
+    id<MTLCommandBuffer> __strong *final_command);
 /* Optional tracked, distinct caller-owned FP32 [rows,head.vocabulary] output.
  * All evaluated rows are exported (including any subsequently rejected rows).
  * Read only after successful command completion. NULL/nil preserves greedy path. */

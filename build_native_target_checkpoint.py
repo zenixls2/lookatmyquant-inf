@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import subprocess
 import shutil
+import json
+from native_build_config import compiler_flags, configuration
 
 from build_native_layer_checkpoint import build as build_model, DEFAULT_CHECKPOINT, ROOT
 from native_dspark_build import build as build_dspark
@@ -12,10 +14,12 @@ from native_dspark_build import build as build_dspark
 def build(directory, upstream, http=False):
     directory.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ROOT / "native_kernel_config.json", directory / "native_kernel_config.json")
+    shutil.copyfile(ROOT / "native_runtime_config.json", directory / "native_runtime_config.json")
+    (directory / "native_build_features.json").write_text(json.dumps(configuration(), indent=2) + "\n")
     model, _ = build_model(directory, upstream)
     prefix = Path(os.environ.get("LIBARCHIVE_PREFIX", "/opt/homebrew/opt/libarchive"))
     flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "json-c"], text=True).split()
-    common = ["clang", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DTENSOR_LIBRARY",
+    common = ["clang", *compiler_flags(), "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DTENSOR_LIBRARY",
               "-I" + str(prefix / "include")]
     link = ["-L" + str(prefix / "lib"), "-Wl,-rpath," + str(prefix / "lib"), "-larchive", *flags]
     library = directory / "libnative_target_checkpoint.dylib"
@@ -37,7 +41,7 @@ def build(directory, upstream, http=False):
                     str(library), str(model), *framework, *flags, "-o", str(fixture)], check=True)
     dspark, _ = build_dspark(directory)
     subprocess.run([*common, "-DACCELERATE_NEW_LAPACK", "-DDFLASH2_METAL", "-fobjc-arc", str(ROOT / "bench_native_target_checkpoint.m"),
-                    str(ROOT / "native_dflash2.c"), str(ROOT / "native_dflash2_metal.m"), str(ROOT / "native_dflash2_quant.c"), str(ROOT / "native_norm_reference.c"),
+                    str(ROOT / "native_dflash2.c"), str(ROOT / "native_dflash2_metal.m"), str(ROOT / "native_dflash2_quant.c"), str(ROOT / "native_norm_reference.c"), str(ROOT / "native_draft_worker.c"),
                     str(library), str(model), str(dspark), *framework, "-framework", "Accelerate", *flags,
                     "-o", str(directory / "bench-native-target-checkpoint")], check=True)
     if http:
@@ -58,7 +62,7 @@ def build(directory, upstream, http=False):
                     *link, *framework, "-framework", "Accelerate",
                     "-o", str(directory / "libnative_dflash2.dylib")], check=True)
     for name in ("native_acceptance", "native_decoder_metal", "native_attention_prep_metal",
-                 "native_ssd_attention_metal", "native_kv_metal", "native_conv_metal", "native_dflash2_metal"):
+                 "native_ssd_attention_metal", "native_ssd_stream_metal", "native_kv_metal", "native_conv_metal", "native_dflash2_metal"):
         air = directory / (name + ".air")
         subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-fno-fast-math", "-c",
                         str(ROOT / (name + ".metal")), "-o", str(air)], check=True)
@@ -75,7 +79,10 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--cpu", action="store_true")
     parser.add_argument("--http", action="store_true", help="also build the no-MLX HTTP/chat server")
+    parser.add_argument("--build-config", type=Path, help="compile-time features JSON (disable_debug defaults true)")
     args = parser.parse_args()
+    if args.build_config:
+        os.environ["NATIVE_BUILD_CONFIG"] = str(args.build_config.expanduser().resolve())
     _, cpu, _ = build(args.output.resolve(), args.upstream, http=args.http)
     if args.cpu:
         subprocess.run([str(cpu), str(args.checkpoint.expanduser())], check=True)

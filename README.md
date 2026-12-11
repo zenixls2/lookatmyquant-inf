@@ -20,6 +20,16 @@ It does not distribute model weights.
 - Experimental SSD-backed global KV history with bounded resident recent pages.
 - Teacher-forced numerical evaluation and GPU stage profiling.
 
+### Config-controlled SSD backport
+
+Native async SSD preloading, advisory DSpark/DFlash2 feature loading, and the
+experimental bounded streaming consumer are available behind explicit runtime
+configuration; existing inference defaults are unchanged. Build-time
+`disable_debug` is **enabled by default**, excluding stage-counter/visit-trace
+instrumentation without removing validation or error reporting.
+See [configuration, build switches, and qualification limits](docs/ssd-backport.md).
+Separate research notes: [Unsloth Qwen4 decode mechanisms and portability](docs/unsloth-qwen4-decode.md).
+
 ## Quick start
 
 Requirements: Apple Silicon macOS, Xcode with the Metal toolchain, Python 3.11+

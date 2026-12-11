@@ -39,11 +39,13 @@ class OwnedHTTPBackendTest(unittest.TestCase):
                             "-framework", "Foundation", "-o", str(exe)], check=True)
             base = Path(directory) / "native_kernel_config.json"
             shutil.copyfile(ROOT / base.name, base)
+            shutil.copyfile(ROOT / "native_runtime_config.json",
+                            Path(directory) / "native_runtime_config.json")
             override = Path(directory) / "override.json"
             command = [str(exe), "--context=8", "--checkpoint=unused",
                        "--model=mock", "--prefill-width=2", "--port=0"]
             for invalid in ("--unknown=1", "--context=9", "--kernel-config=",
-                            "--port", "--checkpoint=other"):
+                             "--port", "--checkpoint=other", "--runtime-config="):
                 result = subprocess.run([*command, invalid], capture_output=True,
                                         text=True, timeout=5)
                 self.assertEqual(result.returncode, 2, result.stderr)
@@ -56,8 +58,18 @@ class OwnedHTTPBackendTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertNotIn("Listening on", result.stderr)
             override.write_text('{"NATIVE_METAL_CONV_PROJECT_SIMD":"2"}')
+            runtime = Path(directory) / "runtime.json"
+            for invalid in ('{"typo":true}', '{"ssd_policy":"stream_all"}',
+                            '{"ssd_directory":"/archive","ssd_prefetch":"window"}'):
+                runtime.write_text(invalid)
+                result = subprocess.run([*command, f"--runtime-config={runtime}"],
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertNotIn("Listening on", result.stderr)
+            runtime.write_text('{"ssd_directory":""}')
             env = dict(os.environ, NATIVE_METAL_CONV_PROJECT_SIMD="0")
-            process = subprocess.Popen([*command, f"--kernel-config={override}"],
+            process = subprocess.Popen([*command, f"--kernel-config={override}",
+                                        f"--runtime-config={runtime}"],
                                        stderr=subprocess.PIPE, text=True, env=env)
             try:
                 for line in process.stderr:

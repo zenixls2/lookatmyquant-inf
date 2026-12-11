@@ -60,6 +60,9 @@ typedef struct {
     native_ssd_attention_config history;
     id<MTLBuffer> __unsafe_unretained pages, descriptors, selection;
     uint32_t ring_capacity, ring_count, ring_start;
+    /* Diagnostic split readiness may supply a completed streaming result in
+     * kv[8]. Only resume may consume it; append/metadata still run normally. */
+    int streamed_attention_ready;
 } native_layer_ssd_history;
 
 /* Borrowed, offset-zero tracked buffers. Arrays contain caller-provided
@@ -84,6 +87,16 @@ typedef struct {
     native_kv_tiers tiers;
     id<MTLBuffer> __unsafe_unretained cold[2];
     const native_layer_ssd_history *ssd;
+    /* Optional distinct tracked shared FP32 [tokens,heads,dim] destination.
+     * Prep writes directly here instead of reusable Q scratch; attention also
+     * reads this buffer. Allocate one per visit, not per shared KV slot.
+     * Read only after successful command completion; ingest accepted rows only.
+     * nil preserves the original path without extra dispatches or allocations. */
+    id<MTLBuffer> __unsafe_unretained prepared_q_capture;
+    /* Optional full-window archive populated by model_span's diagnostic copy
+     * after each visit using its explicit first-row offset. Required when
+     * recurrent spans reuse offset-zero capture scratch for several rows. */
+    id<MTLBuffer> __unsafe_unretained prepared_q_archive;
 } native_layer_metal_bindings;
 
 /* Encode block/message residual processing and normalization on command,
@@ -105,5 +118,51 @@ int native_decoder_layer_encode(const native_layer_metal_pipelines *pipelines,
     uint32_t tokens, int kv_commit, id<MTLBuffer> q, id<MTLBuffer> k,
     id<MTLBuffer> v, id<MTLBuffer> hidden, native_layer_mlp_input_fn mlp_input,
     void *user);
+
+/* Opt-in two-command readiness contract. Zero-initialize this caller-owned
+ * ticket. It borrows all objects: retain source command, pipelines, bindings,
+ * transactions and buffers until resume/cancel. No heap allocation, submission
+ * or waiting is performed by either API.
+ *
+ * prepare encodes through prepared Q/K/V only; no attention, no metadata
+ * publication. A distinct shared prepared_q_capture is REQUIRED. The caller
+ * must close any shared-encoder scope BEFORE prepare (both split APIs reject
+ * open shared scopes), end ALL other encoders, submit source, and wait for
+ * successful completion before reading Q or reusing it.
+ * After Q completion, rank/stage the required SSD pages and make their payload,
+ * descriptors and selection CPU writes ready before resume. Only the SSD
+ * history contents may change between calls; all other bindings stay fixed.
+ *
+ * resume rejects an incomplete/failed source, reused/foreign destination,
+ * changed transactions, or open shared encoders. It encodes attention and the
+ * remainder into a fresh retained command, then publishes staged metadata.
+ * A successful resume consumes the ticket; an encoding failure also consumes
+ * it and requires discarding the destination and cancelling ALL transactions.
+ * Invalid readiness checks leave the ticket live for retry. Cancellation must
+ * first drain any submitted command before releasing ticket resources or
+ * scratch, then cancel all active group transactions with accepted=0.
+ * Prepared K/V convolution writes remain uncommitted until whole-model finish.
+ * This is a building block, not a complete split model/target executor. */
+typedef struct {
+    const native_layer_metal_pipelines *pipelines;
+    const native_layer_metal_bindings *bindings;
+    id<MTLCommandBuffer> __unsafe_unretained source;
+    id<MTLBuffer> __unsafe_unretained q, k, v, hidden;
+    native_kv_transaction *kv;
+    native_conv_transaction *conv;
+    native_kv_transaction before_kv;
+    native_conv_transaction before_conv[NLC_COUNT];
+    uint32_t tokens;
+    int kv_commit, active;
+} native_layer_metal_split;
+
+int native_decoder_layer_prepare_split(native_layer_metal_split *ticket,
+    const native_layer_metal_pipelines *pipelines,
+    const native_layer_metal_bindings *bindings, id<MTLCommandBuffer> source,
+    native_kv_transaction *kv, native_conv_transaction conv[NLC_COUNT],
+    uint32_t tokens, int kv_commit, id<MTLBuffer> q, id<MTLBuffer> k,
+    id<MTLBuffer> v, id<MTLBuffer> hidden);
+int native_decoder_layer_resume_split(native_layer_metal_split *ticket,
+    id<MTLCommandBuffer> destination, native_layer_mlp_input_fn mlp_input, void *user);
 #endif
 #endif

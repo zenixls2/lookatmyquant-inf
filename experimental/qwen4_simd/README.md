@@ -188,3 +188,37 @@ averaged 11.9242 and 11.8786 tok/s (−0.38%). Both orders reduced
 latency. All 1,024 generated IDs and first logits matched the native
 reference. Model startup was excluded and the page cache was unflushed.
 Full-corpus quality and Unsloth speed parity remain open.
+
+## Four-row expert and vocabulary dispatch
+
+Build the optional `tiles` variant in a fresh directory. Its control
+uses the same bulk prefill. The four-row kernels select each expert
+directly, cooperatively load the lookup tables with vectors and limit
+the vocabulary grid to groups with work. The compact grid is enabled
+only for the matching four-row entry point on the 16-lane path.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_tiles.py --out "$TILES_BUILD" --pair
+rtk proxy python3 -B experimental/qwen4_simd/run_port.py --build "$TILES_BUILD" --arm tiles --prompt "$PROMPT" --tokens 16 --out "$TILES_OUTPUT" --gpu
+```
+
+Use the same 64-ID prompt and a new output directory for each run.
+Both arms require four normal readings at 55% free or above. The CLI
+reports decode speed after prefill. Corpus validation is ongoing.
+
+In an independent run on a 24 GiB M3 on AC, eight fresh loopback HTTP
+requests used ABBA then BAAB order with 64 input IDs, 128 greedy outputs,
+no prompt reuse, unflushed filesystem cache and startup excluded.
+The measured pair used bulk prefill in both arms.
+
+| Variant | Delivered tok/s | First token (s) | Request (s) |
+|---|---:|---:|---:|
+| Bulk | 12.3552 | 3.9870 | 14.2665 |
+| Tiles | 12.6622 | 4.0623 | 14.0926 |
+
+Decode improved 2.48% (+2.95% ABBA and +2.02% BAAB). Requests took
+1.22% less time overall, while first-token latency rose 1.89%. All
+1,024 generated IDs and all first logit rows matched the native archive.
+Peak sampled footprint was 2,491,746,800 bytes with at least 48% free.
+The series used raw logits. Full perplexity and speed parity with
+Unsloth remain open.

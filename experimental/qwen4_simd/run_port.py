@@ -28,7 +28,7 @@ def run(root, arm, prompt, tokens, out):
     model, bundle = check_build(root, arm)
     variants = json.loads((root/'build.json').read_bytes())['variants']
     minimum_free = 54 if {'layer_cache', 'hclanes', 'attlanes', 'staged'}.intersection(variants) else 52
-    if 'bulk' in variants:
+    if {'bulk','tiles'}.intersection(variants):
         minimum_free = 55
     ids = struct.unpack('<64I', prompt.read_bytes())
     if max(ids) >= 248320:
@@ -61,7 +61,7 @@ def run(root, arm, prompt, tokens, out):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build',type=Path,required=True)
-    parser.add_argument('--arm', choices=('simd_pair','layer_cache','hclanes','attlanes','staged','bulk','control'),default='simd_pair')
+    parser.add_argument('--arm', choices=('simd_pair','layer_cache','hclanes','attlanes','staged','bulk','tiles','control'),default='simd_pair')
     parser.add_argument('--prompt',type=Path,required=True)
     parser.add_argument('--tokens',type=int,choices=(16,128),default=16)
     parser.add_argument('--out',type=Path,required=True)

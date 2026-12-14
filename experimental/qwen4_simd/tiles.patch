@@ -1,0 +1,267 @@
+--- a/project_gu.metal
++++ b/project_gu.metal
+@@ -22,7 +22,7 @@
+         x0[3] = *(const device half4*)(xp0 + col0 + 12u);
+         #pragma unroll
+         for (uint r = 0; r < RPS; r++) {
+-            const uint row = min(r0 + r, m_rows - 1u);
++            const uint row = (r0 + r);
+             const uint B = (2048u - 16u * (c + 1u)) * 2u, w0 = B >> 5;
+             const device uint* p = ecodes + (ulong)row * 128u + w0;
+             const uint w0v = p[0], w1v = (w0 + 1u < 128u) ? p[1] : 0u;
+@@ -56,13 +56,13 @@
+     }
+     #pragma unroll
+     for (uint r = 0; r < RPS; r++) {
+-        const float sc = (float)escales[min(r0 + r, m_rows - 1u)];
++        const float sc = (float)escales[(r0 + r)];
+         float sv0 = acc0[r];
+         sv0 += simd_shuffle_xor(sv0, 8u);
+         sv0 += simd_shuffle_xor(sv0, 4u);
+         sv0 += simd_shuffle_xor(sv0, 2u);
+         sv0 += simd_shuffle_xor(sv0, 1u);
+-        if (hl == 0u && r0 + r < m_rows) y[(ulong)s0 * y_stride + r0 + r] = sv0 * sc;
++        if (hl == 0u) y[(ulong)s0 * y_stride + r0 + r] = sv0 * sc;
+     }
+ }
+ inline void umoe_f5_c1(const device half* x, const device uint* ecodes, const device half* escales, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const threadgroup half* stage, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint y_stride, uint x_div, uint s0, uint hl) {
+@@ -78,7 +78,7 @@
+         x0[3] = *(const device half4*)(xp0 + col0 + 12u);
+         #pragma unroll
+         for (uint r = 0; r < RPS; r++) {
+-            const uint row = min(r0 + r, m_rows - 1u);
++            const uint row = (r0 + r);
+             const uint B = (2048u - 16u * (c + 1u)) * 3u, w0 = B >> 5;
+             const uint o = B & 31u;
+             const device uint* p = ecodes + (ulong)row * 192u + w0;
+@@ -114,13 +114,13 @@
+     }
+     #pragma unroll
+     for (uint r = 0; r < RPS; r++) {
+-        const float sc = (float)escales[min(r0 + r, m_rows - 1u)];
++        const float sc = (float)escales[(r0 + r)];
+         float sv0 = acc0[r];
+         sv0 += simd_shuffle_xor(sv0, 8u);
+         sv0 += simd_shuffle_xor(sv0, 4u);
+         sv0 += simd_shuffle_xor(sv0, 2u);
+         sv0 += simd_shuffle_xor(sv0, 1u);
+-        if (hl == 0u && r0 + r < m_rows) y[(ulong)s0 * y_stride + r0 + r] = sv0 * sc;
++        if (hl == 0u) y[(ulong)s0 * y_stride + r0 + r] = sv0 * sc;
+     }
+ }
+ kernel void qwen4_project(device const half *x [[buffer(0)]],
+@@ -153,27 +153,24 @@
+ const device half4* tv_rtr1 = (const device half4*)lut_rtr1;
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
+-threadgroup half staged[4096];
+-threadgroup uint tg_valid[8], tg_nv;
+-if (tid == 0u) { uint nv = 0u; for (uint s = 0u; s < n_slots; s++) { if (expert_ids[s] != 0xFFFFFFFFu) tg_valid[nv++] = s; } tg_nv = nv; }
+-threadgroup_barrier(mem_flags::mem_threadgroup);
+-const uint blocks_per_u = (m_rows + RPS - 1u) / RPS;
+-const uint total_blocks = tg_nv * blocks_per_u;
+-const uint blocks_per_tg = SG * 2u;
+-for (uint rb = tg; rb * blocks_per_tg < total_blocks; rb += ntg) {
+-    const uint gb = rb * blocks_per_tg + simd * 2u + hw;
+-    if (gb >= total_blocks) continue;
+-    const uint ui = gb / blocks_per_u;
+-    const uint u = tg_valid[ui];
+-    const uint r0 = (gb - ui * blocks_per_u) * RPS;
++threadgroup half4 vectors[1024];
++threadgroup half *staged = (threadgroup half *)vectors;
++// The host validates the row count before dispatch. A complete
++// threadgroup works on one route, including when the grid is reused.
++constexpr uint tiles = 1024u / (SG * 2u * RPS);
++const uint total = tiles * n_slots;
++for (uint rb = tg; rb < total; rb += ntg) {
++    const uint u = rb / tiles;
+     const uint eid = expert_ids[u];
++    if (eid == 0xFFFFFFFFu) continue;
++    const uint r0 = ((rb % tiles) * (SG * 2u) + simd * 2u + hw) * RPS;
+     const uint r_loc = r0, m_grp = m_rows;
+     const uint fid = exp_fid[eid];
+-    // 16 half-warps * 4 rows per block. Both supported row counts
+-    // are multiples of 64, so the entire group processes one expert.
+-    // The second member of pair i is the scalar entry for i < 4096.
+     const device half2 *source=(fid==4u ? tv_rtr2 : tv_rtr3);
+-    for (uint i=tid;i<4096u;i+=SG*32u) staged[i]=source[i].y;
++    // Pair i stores scalar i in its second component for i < 4096.
++    const device half4 *pairs=(const device half4 *)source;
++    for (uint i=tid;i<1024u;i+=SG*32u)
++        vectors[i]=half4(pairs[2*i].yw,pairs[2*i+1].yw);
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     const device uint* ecodes = codes + exp_code_off[eid];
+     const device half* escales = scales + exp_scale_off[eid];
+@@ -182,6 +179,6 @@
+         case 4u: umoe_f4_c1(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, staged, scalar_luts, y_ptr, r_loc, m_grp, m_rows, x_div, u, hl); break;
+         case 5u: umoe_f5_c1(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, staged, scalar_luts, y_ptr, r_loc, m_grp, m_rows, x_div, u, hl); break;
+     }
+-    if ((rb+ntg)*blocks_per_tg < total_blocks) threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (rb+ntg < total) threadgroup_barrier(mem_flags::mem_threadgroup);
+ }
+ }
+--- a/project_dn.metal
++++ b/project_dn.metal
+@@ -22,7 +22,7 @@
+         x0[3] = *(const device half4*)(xp0 + col0 + 12u);
+         #pragma unroll
+         for (uint r = 0; r < RPS; r++) {
+-            const uint row = min(r0 + r, m_rows - 1u);
++            const uint row = (r0 + r);
+             const uint B = (512u - 16u * (c + 1u)) * 2u, w0 = B >> 5;
+             const device uint* p = ecodes + (ulong)row * 32u + w0;
+             const uint w0v = p[0], w1v = (w0 + 1u < 32u) ? p[1] : 0u;
+@@ -56,13 +56,13 @@
+     }
+     #pragma unroll
+     for (uint r = 0; r < RPS; r++) {
+-        const float sc = (float)escales[min(r0 + r, m_rows - 1u)];
++        const float sc = (float)escales[(r0 + r)];
+         float sv0 = acc0[r];
+         sv0 += simd_shuffle_xor(sv0, 8u);
+         sv0 += simd_shuffle_xor(sv0, 4u);
+         sv0 += simd_shuffle_xor(sv0, 2u);
+         sv0 += simd_shuffle_xor(sv0, 1u);
+-        if (hl == 0u && r0 + r < m_rows) y[(ulong)s0 * y_stride + r0 + r] = sv0 * sc;
++        if (hl == 0u) y[(ulong)s0 * y_stride + r0 + r] = sv0 * sc;
+     }
+ }
+ inline void umoe_f5_c1(const device half* x, const device uint* ecodes, const device half* escales, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const threadgroup half* stage, device float* y, uint r0, uint m_rows, uint y_stride, uint x_div, uint s0, uint hl) {
+@@ -78,7 +78,7 @@
+         x0[3] = *(const device half4*)(xp0 + col0 + 12u);
+         #pragma unroll
+         for (uint r = 0; r < RPS; r++) {
+-            const uint row = min(r0 + r, m_rows - 1u);
++            const uint row = (r0 + r);
+             const uint B = (512u - 16u * (c + 1u)) * 3u, w0 = B >> 5;
+             const uint o = B & 31u;
+             const device uint* p = ecodes + (ulong)row * 48u + w0;
+@@ -114,13 +114,13 @@
+     }
+     #pragma unroll
+     for (uint r = 0; r < RPS; r++) {
+-        const float sc = (float)escales[min(r0 + r, m_rows - 1u)];
++        const float sc = (float)escales[(r0 + r)];
+         float sv0 = acc0[r];
+         sv0 += simd_shuffle_xor(sv0, 8u);
+         sv0 += simd_shuffle_xor(sv0, 4u);
+         sv0 += simd_shuffle_xor(sv0, 2u);
+         sv0 += simd_shuffle_xor(sv0, 1u);
+-        if (hl == 0u && r0 + r < m_rows) y[(ulong)s0 * y_stride + r0 + r] = sv0 * sc;
++        if (hl == 0u) y[(ulong)s0 * y_stride + r0 + r] = sv0 * sc;
+     }
+ }
+ inline void umoe_f6_c1(const device half* x, const device uint* ecodes, const device half* escales, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const threadgroup half* stage, device float* y, uint r0, uint m_rows, uint y_stride, uint x_div, uint s0, uint hl) {
+@@ -136,7 +136,7 @@
+         x0[3] = *(const device half4*)(xp0 + col0 + 12u);
+         #pragma unroll
+         for (uint r = 0; r < RPS; r++) {
+-            const uint row = min(r0 + r, m_rows - 1u);
++            const uint row = (r0 + r);
+             const uint B = (512u - 16u * (c + 1u)) * 4u, w0 = B >> 5;
+             const device uint* p = ecodes + (ulong)row * 64u + w0;
+             const uint w0v = p[0], w1v = p[1], w2v = (w0 + 2u < 64u) ? p[2] : 0u;
+@@ -178,13 +178,13 @@
+     }
+     #pragma unroll
+     for (uint r = 0; r < RPS; r++) {
+-        const float sc = (float)escales[min(r0 + r, m_rows - 1u)];
++        const float sc = (float)escales[(r0 + r)];
+         float sv0 = acc0[r];
+         sv0 += simd_shuffle_xor(sv0, 8u);
+         sv0 += simd_shuffle_xor(sv0, 4u);
+         sv0 += simd_shuffle_xor(sv0, 2u);
+         sv0 += simd_shuffle_xor(sv0, 1u);
+-        if (hl == 0u && r0 + r < m_rows) y[(ulong)s0 * y_stride + r0 + r] = sv0 * sc;
++        if (hl == 0u) y[(ulong)s0 * y_stride + r0 + r] = sv0 * sc;
+     }
+ }
+ kernel void qwen4_project(device const half *x [[buffer(0)]],
+@@ -217,29 +217,27 @@
+ const device half4* tv_rtr1 = (const device half4*)lut_rtr1;
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
+-threadgroup half staged[4096];
+-threadgroup uint tg_valid[8], tg_nv;
+-if (tid == 0u) { uint nv = 0u; for (uint s = 0u; s < n_slots; s++) { if (expert_ids[s] != 0xFFFFFFFFu) tg_valid[nv++] = s; } tg_nv = nv; }
+-threadgroup_barrier(mem_flags::mem_threadgroup);
+-const uint blocks_per_u = (m_rows + RPS - 1u) / RPS;
+-const uint total_blocks = tg_nv * blocks_per_u;
+-const uint blocks_per_tg = SG * 2u;
+-for (uint rb = tg; rb * blocks_per_tg < total_blocks; rb += ntg) {
+-    const uint gb = rb * blocks_per_tg + simd * 2u + hw;
+-    if (gb >= total_blocks) continue;
+-    const uint ui = gb / blocks_per_u;
+-    const uint u = tg_valid[ui];
+-    const uint r0 = (gb - ui * blocks_per_u) * RPS;
++threadgroup half4 vectors[1024];
++threadgroup half *staged = (threadgroup half *)vectors;
++// The host validates the row count before dispatch. A complete
++// threadgroup works on one route, including when the grid is reused.
++constexpr uint tiles = 2048u / (SG * 2u * RPS);
++const uint total = tiles * n_slots;
++for (uint rb = tg; rb < total; rb += ntg) {
++    const uint u = rb / tiles;
+     const uint eid = expert_ids[u];
++    if (eid == 0xFFFFFFFFu) continue;
++    const uint r0 = ((rb % tiles) * (SG * 2u) + simd * 2u + hw) * RPS;
+     const uint r_loc = r0, m_grp = m_rows;
+     const uint fid = exp_fid[eid];
+-    // Each block is 64 of this expert's 2048 rows. All threads use
+-    // the same format, including in a partially occupied routing batch.
+     if (fid==6u) {
+-        for (uint i=tid;i<4096u;i+=SG*32u) staged[i]=scalar_luts[i];
++        for (uint i=tid;i<1024u;i+=SG*32u) vectors[i]=((const device half4 *)scalar_luts)[i];
+     } else {
+         const device half2 *source=(fid==4u ? tv_rtr2 : tv_rtr3);
+-        for (uint i=tid;i<4096u;i+=SG*32u) staged[i]=source[i].y;
++        // Pair i stores scalar i in its second component for i < 4096.
++        const device half4 *pairs=(const device half4 *)source;
++        for (uint i=tid;i<1024u;i+=SG*32u)
++            vectors[i]=half4(pairs[2*i].yw,pairs[2*i+1].yw);
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     const device uint* ecodes = codes + exp_code_off[eid];
+@@ -250,6 +248,6 @@
+         case 5u: umoe_f5_c1(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, staged, y_ptr, r_loc, m_grp, m_rows, x_div, u, hl); break;
+         case 6u: umoe_f6_c1(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, staged, y_ptr, r_loc, m_grp, m_rows, x_div, u, hl); break;
+     }
+-    if ((rb+ntg)*blocks_per_tg < total_blocks) threadgroup_barrier(mem_flags::mem_threadgroup);
+-}
+-}
++    if (rb+ntg < total) threadgroup_barrier(mem_flags::mem_threadgroup);
++}
++}
+--- a/qwen4_head.metal
++++ b/qwen4_head.metal
+@@ -141,14 +141,18 @@
+     }
+ }
+ 
+-kernel void qwen4_head(device const uchar *packed [[buffer(0)]],
++#if HEAD_ROWS != 4
++#error "The compact dispatch requires four rows per half-warp"
++#endif
++kernel void qwen4_head_four(device const uchar *packed [[buffer(0)]],
+                        device const uchar *tables [[buffer(1)]],
+                        device const half *rot [[buffer(2)]],
+                        device float *out [[buffer(4)]],
+                        constant uint &lanes [[buffer(5)]],
+                        uint tid [[thread_position_in_grid]]) {
+     uint dst=33+tid/lanes, sub=tid%lanes;
+-    threadgroup half staged[4096];
++    threadgroup half2 vectors[2048];
++    threadgroup half *staged=(threadgroup half *)vectors;
+     if (lanes==16 && dst>=16417u) {
+         dst=16417u+(dst-16417u)*HEAD_ROWS;
+         // All 256 threads belong to the same bucket. Even the last
+@@ -158,7 +162,8 @@
+         uint g=dst<32801u ? 7u : dst<65569u ? 8u : dst<131105u ? 9u : 10u;
+         HeadBucket d=buckets[g];
+         device const float *src=(device const float *)(tables+520+d.lut);
+-        for (uint i=tid&255u;i<4096u;i+=256u) staged[i]=half(src[i]);
++        device const float2 *pairs=(device const float2 *)src;
++        for (uint i=tid&255u;i<2048u;i+=256u) vectors[i]=half2(pairs[i]);
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+         if (dst>=248320u) return;
+         uint row=dst-d.first;

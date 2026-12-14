@@ -153,3 +153,38 @@ time from 17.3902 to 16.7524 s. Throughput rose in each order.
 All 1,024 IDs and first logits matched the native reference.
 Loading is excluded and file caches were unflushed. Compare arms
 within this series. Corpus quality and Unsloth parity remain open.
+
+## Process known prompt tokens by layer
+
+The optional `bulk` build groups up to eight known positions at a time
+inside each layer. The router can request shared expert records once for
+the group. An 84,410,368-byte temporary read pool is released before
+ordinary decoding. Recurrent history and attention advance in position
+order within each layer. Layer one fences each token for PLE history.
+The final layer writes its KV cache and skips the unused expert output.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_bulk.py --out "$BULK_BUILD" --pair
+rtk proxy python3 -B experimental/qwen4_simd/run_port.py --build "$BULK_BUILD" --arm bulk --prompt "$PROMPT" --tokens 16 --out "$BULK_OUTPUT" --gpu
+```
+
+Use fresh directories and the same 64-ID binary prompt as above.
+The CLI batches the first 63 inputs. The last input produces the first
+prediction with the regular decoder. Select `--arm control` for the
+staged decoder. Both arms require four normal readings with at least
+55% free before loading. The reported CLI decode rate excludes prefill.
+
+The opt-in library exports
+`int native_qwen4_model_prefill(native_qwen4_model *, const uint32_t *, unsigned)`.
+Call once on a fresh window with 1–64 known IDs and leave enough capacity
+for the next input. On success, call `native_qwen4_model_step` at the
+position equal to the count passed to prefill. On failure close the model.
+
+On a 24 GiB M3 with the 64-ID prompt, 128 greedy outputs and loopback
+HTTP, eight fresh processes ran in ABBA then BAAB order. The paired
+control and bulk decoders averaged 6.0739 and 4.5054 s to first token
+(−25.82%) and 16.7251 and 15.2001 s per request (−9.12%). Decode
+averaged 11.9242 and 11.8786 tok/s (−0.38%). Both orders reduced
+latency. All 1,024 generated IDs and first logits matched the native
+reference. Model startup was excluded and the page cache was unflushed.
+Full-corpus quality and Unsloth speed parity remain open.

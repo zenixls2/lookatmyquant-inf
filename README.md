@@ -51,10 +51,12 @@ separate validation.
 
 | Model | Hugging Face download | Native support |
 |---|---|---|
-| Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB | [Download](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB) | Not supported by the Inkling-specific runtime |
+| Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB | [Download](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB) | [Experimental Qwen4 decoder](experimental/qwen4_simd/README.md) |
 
 This Qwen checkpoint uses a different model architecture and a split
-weight format. It is listed for reference; use its upstream runtime.
+weight format. Its opt-in Apple Silicon decoder accepts fixed-length
+token ID prompts and runs separately from the Inkling runtime. Corpus
+quality validation is incomplete.
 
 ### Reference model and optional drafters
 

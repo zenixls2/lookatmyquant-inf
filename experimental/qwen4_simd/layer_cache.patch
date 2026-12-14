@@ -1,0 +1,152 @@
+--- a/native_qwen4_cold.h
++++ b/native_qwen4_cold.h
+@@ -38,6 +38,9 @@
+ native_qwen4_cold *native_qwen4_cold_create_inplace(const int *fds, size_t files,
+     const native_qwen4_cold_record *records, size_t count,
+     void *storage, size_t storage_bytes, unsigned workers);
++/* Gathered layout only. Select once before the first submit. */
++#define NATIVE_QWEN4_LAYER_BUDGET (320u * 1318912u)
++int native_qwen4_cold_partition(native_qwen4_cold *store);
+ void native_qwen4_cold_destroy(native_qwen4_cold *store);
+ 
+ /* Metadata only for an active batch of up to eight pinned records. No
+--- a/native_qwen4_cold.c
++++ b/native_qwen4_cold.c
+@@ -5,6 +5,7 @@
+ #include <limits.h>
+ #include <pthread.h>
+ #include <stdlib.h>
++#include <stdio.h>
+ #include <string.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -26,7 +27,7 @@
+     unsigned started;
+     pthread_mutex_t mutex;
+     pthread_cond_t work, done;
+-    int stop, active, error, owns_slab;
++    int stop, active, error, owns_slab, layered;
+     uint64_t age, hits, misses, read_bytes;
+ };
+ 
+@@ -170,6 +171,18 @@
+     return create(fds,files,records,count,bytes,workers,storage);
+ }
+ 
++enum { layer_count=40, per_layer=8 };
++int native_qwen4_cold_partition(native_qwen4_cold *s) {
++    if (!s || s->files!=2*layer_count || s->records!=256*layer_count ||
++        s->slots!=layer_count*per_layer) { errno=EINVAL; return 0; }
++    pthread_mutex_lock(&s->mutex);
++    int ok=!s->active && !s->age && !s->layered;
++    if (ok) s->layered=1;
++    pthread_mutex_unlock(&s->mutex);
++    if (!ok) errno=EBUSY;
++    return ok;
++}
++
+ void native_qwen4_cold_destroy(native_qwen4_cold *s) {
+     if (!s) return;
+     pthread_mutex_lock(&s->mutex);
+@@ -179,6 +192,10 @@
+     for (unsigned i=0;i<s->started;++i) pthread_join(s->threads[i],NULL);
+     if (s->fds) for (size_t i=0;i<s->files;++i)
+         if (s->fds[i]>=0) close(s->fds[i]);
++    if (s->layered)
++        fprintf(stderr,"qwen4_layer_cache slots=%zu stride=%zu hits=%llu misses=%llu bytes=%llu\n",
++            s->slots,s->stride,(unsigned long long)s->hits,
++            (unsigned long long)s->misses,(unsigned long long)s->read_bytes);
+     free(s->fds); free(s->index);
+     if (s->owns_slab) free(s->slab);
+     free(s->cache);
+@@ -191,13 +208,21 @@
+     if (!s || !keys || !count || count>SIZE_MAX/sizeof(size_t)) { errno=EINVAL; return 0; }
+     pthread_mutex_lock(&s->mutex);
+     if (s->active) { errno=EBUSY; goto fail; }
+-    size_t unique=0;
++    size_t unique=0, begin=0, end=s->slots;
+     for (size_t i=0;i<count;++i) {
+         if (keys[i]>=s->records) { errno=EINVAL; goto fail; }
++        if (s->layered) {
++            /* Cold descriptors precede the gathered hot descriptors, each
++               group in layer order. Both share the same eight cache slots. */
++            size_t base=(s->index[keys[i]].file % layer_count)*per_layer;
++            if (i && base!=begin) { errno=EINVAL; goto fail; }
++            begin=base;
++            end=base+per_layer;
++        }
+         size_t j=0; for (;j<i;++j) if (keys[j]==keys[i]) break;
+         if (j==i) ++unique;
+     }
+-    if (unique>s->slots) { errno=ENOSPC; goto fail; }
++    if (unique>end-begin) { errno=ENOSPC; goto fail; }
+     /* Ordinary routed batches fit the preallocated slot count. Duplicate-heavy
+        callers may request more views than slots; grow only at a new high-water
+        mark, before changing cache state, and retain storage for subsequent use. */
+@@ -207,20 +232,20 @@
+         free(s->order); s->order=order; s->order_capacity=count;
+     }
+     s->jobs_count=s->next=s->pending=0; s->error=0;
+-    for (size_t i=0;i<s->slots;++i) s->cache[i].pinned=0;
++    for (size_t i=begin;i<end;++i) s->cache[i].pinned=0;
+     /* Pin every requested hit before choosing victims for misses. */
+     for (size_t i=0;i<count;++i)
+-        for (size_t j=0;j<s->slots;++j)
++        for (size_t j=begin;j<end;++j)
+             if (s->cache[j].valid && s->cache[j].key==keys[i])
+                 s->cache[j].pinned=1;
+     for (size_t i=0;i<count;++i) {
+         size_t slot=s->slots;
+-        for (size_t j=0;j<s->slots;++j)
++        for (size_t j=begin;j<end;++j)
+             if ((s->cache[j].valid || s->cache[j].pinned) &&
+                 s->cache[j].key==keys[i]) { slot=j; break; }
+         if (slot<s->slots) ++s->hits;
+         else {
+-            for (size_t j=0;j<s->slots;++j)
++            for (size_t j=begin;j<end;++j)
+                 if (!s->cache[j].pinned && (slot==s->slots ||
+                     (!s->cache[j].valid && s->cache[slot].valid) ||
+                     (s->cache[j].valid==s->cache[slot].valid &&
+@@ -232,7 +257,7 @@
+         s->order[i]=slot;
+     }
+     s->pending=s->jobs_count; s->batch_count=count; s->active=1;
+-    pthread_cond_broadcast(&s->work);
++    if (s->pending) pthread_cond_broadcast(&s->work);
+     pthread_mutex_unlock(&s->mutex); return 1;
+ fail:
+     pthread_mutex_unlock(&s->mutex); return 0;
+--- a/native_qwen4_stage.m
++++ b/native_qwen4_stage.m
+@@ -50,6 +50,11 @@
+     s->store=native_qwen4_cold_create_inplace(fds,files,records,count,
+         contents,length,workers);
+     if (!s->store) { free(s); return NULL; }
++    if (budget==NATIVE_QWEN4_LAYER_BUDGET && !native_qwen4_cold_partition(s->store)) {
++        native_qwen4_cold_destroy(s->store);
++        free(s);
++        return NULL;
++    }
+     s->buffer=(__bridge_retained void *)buffer;
+     s->base=(uintptr_t)contents;
+     s->length=length;
+--- a/native_qwen4_moe_init.m
++++ b/native_qwen4_moe_init.m
+@@ -1,6 +1,7 @@
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #include "native_qwen4_moe_init.h"
++#include "native_qwen4_cold.h"
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <math.h>
+@@ -200,7 +201,7 @@
+                                                   Layers*NATIVE_QWEN4_GATE_BYTES);
+         if (!s->gates) goto fail;
+         failure="cannot create routed MoE cold stage";
+-        s->moe=native_qwen4_routed_moe_create(queue,s->router,s->index,s->hot,16u<<20,4);
++        s->moe=native_qwen4_routed_moe_create(queue,s->router,s->index,s->hot,NATIVE_QWEN4_LAYER_BUDGET,4);
+         if (!s->moe) goto fail;
+         const native_qwen4_archive *a=native_qwen4_index_archive(s->index);
+         fprintf(stderr,"qwen4_gather contiguous=%zu gathered=%zu files=%zu\n",

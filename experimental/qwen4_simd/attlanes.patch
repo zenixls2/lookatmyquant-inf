@@ -1,0 +1,181 @@
+--- /dev/null
++++ b/native_qwen4_att_lanes.h
+@@ -0,0 +1,39 @@
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++/* For each 8 by 32 tile, give each Apple matrix lane four consecutive
++ * 10-bit pairs in K order. Scatter the low words and high bytes into
++ * separate planes for two contiguous GPU reads. Never modify the file. */
++static inline int q4_att_pack(void *dst,size_t bytes,unsigned rows,unsigned cols) {
++    if (!dst || !((cols==2048 && (rows==8192 || rows==4096)) ||
++                  (cols==4096 && rows==2048)) ||
++        bytes!=(size_t)rows*cols/8*5) return 0;
++    unsigned char *base=(unsigned char *)dst;
++    unsigned char input[8*4096/8*5];
++    const unsigned stride=cols/8*5;
++    for (unsigned r=0;r<rows;r+=8) {
++        unsigned char *block=base+(size_t)r*stride;
++        memcpy(input,block,8*stride);
++        for (unsigned tile=0;tile<cols/32;tile++) {
++            unsigned char *out=block+tile*160;
++            for (unsigned lane=0;lane<32;lane++) {
++                const unsigned row=((lane>>2)&4u)+((lane>>1)&3u);
++                const unsigned pair=((lane&8u)>>2)+(lane&1u);
++                const unsigned char *p=input+row*stride+20*tile;
++                uint64_t packed=0;
++                for (unsigned k=0;k<4;k++) {
++                    const unsigned bit=10*(4*k+pair);
++                    const unsigned byte=bit>>3;
++                    unsigned v=p[byte]|((unsigned)p[byte+1]<<8);
++                    packed|=(uint64_t)((v>>(bit&7))&1023u)<<(10*k);
++                }
++                uint32_t lo=(uint32_t)packed;
++                memcpy(out+lane*4,&lo,sizeof(lo));
++                out[128+lane]=(unsigned char)(packed>>32);
++            }
++        }
++    }
++    return 1;
++}
+--- a/native_qwen4_attn_store.m
++++ b/native_qwen4_attn_store.m
+@@ -1,3 +1,4 @@
++#include "native_qwen4_att_lanes.h"
+ #import <Metal/Metal.h>
+ #include "native_qwen4_attn_store.h"
+ #include <errno.h>
+@@ -73,6 +74,10 @@
+     v->format=p->format; v->m=p->m; v->n=p->n; v->lora_rank=p->lora_rank;
+     size_t pad=t->padded && f!=NATIVE_QWEN4_SHARED_LM5 ? 16 : 0;
+     int rc=load_buffer(t,l->fd,p->codes,&v->codes,&s->packed_bytes,pad);
++    if (!rc && t->store->owner && f==NATIVE_QWEN4_SHARED_LM5) {
++        id<MTLBuffer> b=(__bridge id<MTLBuffer>)v->codes;
++        if (!q4_att_pack(b.contents,b.length,p->m,p->n)) return EINVAL;
++    }
+     if (!rc) rc=buffer(t,l->fd,p->scales,&v->scales,&s->packed_bytes);
+     if (!rc) rc=buffer(t,l->fd,p->s_in,&v->s_in,&s->packed_bytes);
+     if (!rc && p->lora_rank) rc=buffer(t,l->steering_fd,p->lora_a,&v->lora_a,&s->steering_bytes);
+--- a/native_qwen4_attn_lm5.m
++++ b/native_qwen4_attn_lm5.m
+@@ -17,7 +17,7 @@
+     @autoreleasepool {
+         id<MTLLibrary> lib=(__bridge id<MTLLibrary>)library;
+         NSError *failure=nil;
+-        id<MTLFunction> fn=[lib newFunctionWithName:@"qwen4_attn_lm5"];
++        id<MTLFunction> fn=[lib newFunctionWithName:@"qwen4_attn_lm5_lanes"];
+         id<MTLComputePipelineState> pipeline=fn ?
+             [lib.device newComputePipelineStateWithFunction:fn error:&failure] : nil;
+         if (!pipeline || pipeline.device!=lib.device || pipeline.threadExecutionWidth!=32 ||
+--- a/qwen4_attn_lm5.metal
++++ b/qwen4_attn_lm5.metal
+@@ -2,62 +2,55 @@
+ // Compile with -std=metal3.1 -fno-fast-math.
+ #include <metal_stdlib>
+ using namespace metal;
+-kernel void qwen4_attn_lm5(device const half *x [[buffer(0)]],
+-                           device const uint *codes [[buffer(1)]],
+-                           device const float *levels [[buffer(2)]],
+-                           device const half *scales [[buffer(3)]],
+-                           device float *y [[buffer(4)]],
+-                           constant uint &tiles [[buffer(5)]],
+-                           uint lane [[thread_index_in_simdgroup]],
+-                           uint split [[simdgroup_index_in_threadgroup]],
+-                           uint splits [[simdgroups_per_threadgroup]],
+-                           uint3 group [[threadgroup_position_in_grid]]) {
+-    threadgroup float xs[3 * 256], wt[3 * 256];
+-    threadgroup float *activations = xs + split * 256;
+-    threadgroup float *weights = wt + split * 256;
+-    // Floor each boundary independently: 128 tiles split at 42 and 85.
+-    const uint begin = split * tiles / splits;
+-    const uint end = (split + 1) * tiles / splits;
+-    const uint base = group.x * 8;
+-    const uint row = base + lane / 4;
+-    const uint col = (lane % 4) * 8;
+-    const float scale = float(scales[row]);
+-    for (uint i = 32 + lane; i < 256; i += 32) activations[i] = 0;
+-    simdgroup_float8x8 sum = simdgroup_float8x8(0.0f);
+-    for (uint tile = begin; tile < end; ++tile) {
+-        simdgroup_barrier(mem_flags::mem_threadgroup);
+-        activations[lane] = float(x[tile * 32 + lane]);
+-        // Eight consecutive 5-bit indices occupy 40 bits. Each lane
+-        // reads two words, including the last lane (words 3 and 4).
+-        const uint pos = row * tiles * 5 + tile * 5 + (lane % 4);
+-        const uint lo = codes[pos], hi = codes[pos + 1];
+-        const uint shift = (lane % 4) * 8;
++inline uint att_row(uint lane) {
++    return ((lane>>2)&4u)+((lane>>1)&3u);
++}
++inline uint att_col(uint lane) {
++    return ((lane&8u)>>1)+((lane&1u)<<1);
++}
++inline uint att_pair(uint lo,uint hi,uint k) {
++    return k==3 ? (lo>>30)|(hi<<2) : (lo>>(10*k))&1023u;
++}
++
++kernel void qwen4_attn_lm5_lanes(device const half *x [[buffer(0)]],
++                                device const uint *codes [[buffer(1)]],
++                                device const float *levels [[buffer(2)]],
++                                device const half *scales [[buffer(3)]],
++                                device float *y [[buffer(4)]],
++                                constant uint &tiles [[buffer(5)]],
++                                uint lane [[thread_index_in_simdgroup]],
++                                uint split [[simdgroup_index_in_threadgroup]],
++                                uint splits [[simdgroups_per_threadgroup]],
++                                uint3 group [[threadgroup_position_in_grid]]) {
++    threadgroup float xs[3*8];
++    const uint begin=split*tiles/splits, end=(split+1)*tiles/splits;
++    const uint fm=att_row(lane), fn=att_col(lane);
++    const uint base=group.x*8;
++    const float scale=float(scales[base+fm]);
++    simdgroup_float8x8 sum=simdgroup_float8x8(0.0f);
++    // Four FP32 matrix products per tile, with x in column zero.
++    for (uint tile=begin;tile<end;++tile) {
++        device const uint *p=codes+(group.x*tiles+tile)*40;
++        uint lo=p[lane], hi=((device const uchar *)(p+32))[lane];
+         #pragma unroll
+-        for (uint j = 0; j < 8; ++j) {
+-            const uint bit = shift + j * 5;
+-            uint idx = bit >= 32 ? hi >> (bit - 32) : lo >> bit;
+-            if (bit > 27 && bit < 32) idx |= hi << (32 - bit);
+-            weights[(lane / 4) * 32 + col + j] = float(levels[idx & 31]) * scale;
+-        }
+-        simdgroup_barrier(mem_flags::mem_threadgroup);
+-        #pragma unroll
+-        for (uint k = 0; k < 32; k += 8) {
+-            simdgroup_float8x8 a, b;
+-            simdgroup_load(a, activations + k, 32);
+-            simdgroup_load(b, weights + k, 32, ulong2(0), true);
+-            simdgroup_multiply_accumulate(sum, a, b, sum);
++        for (uint k=0;k<4;k++) {
++            uint pair=att_pair(lo,hi,k);
++            simdgroup_float8x8 lhs,rhs;
++            lhs.thread_elements()[0]=levels[pair&31u]*scale;
++            lhs.thread_elements()[1]=levels[pair>>5]*scale;
++            rhs.thread_elements()[0]=fn==0 ? float(x[tile*32+8*k+fm]) : 0.0f;
++            rhs.thread_elements()[1]=0.0f;
++            simdgroup_multiply_accumulate(sum,lhs,rhs,sum);
+         }
+     }
+-    simdgroup_barrier(mem_flags::mem_threadgroup);
+-    simdgroup_store(sum, activations, 8);
++    if (!fn) xs[split*8+fm]=sum.thread_elements()[0];
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+-    if (split == 0 && lane < 8) {
+-        float total = xs[lane];
+-        if (splits > 1) {
+-            total += 0.0f;
+-            for (uint i = 1; i < splits; ++i)
+-                total = (xs[i * 256 + lane] + 0.0f) + total;
++    if (split==0 && lane<8) {
++        float total=xs[lane];
++        if (splits>1) {
++            total+=0.0f;
++            for (uint i=1;i<splits;i++) total=(xs[i*8+lane]+0.0f)+total;
+         }
+-        y[base + lane] = total;
++        y[base+lane]=total;
+     }
+ }

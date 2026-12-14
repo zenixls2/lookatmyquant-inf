@@ -76,3 +76,80 @@ in ABBA and BAAB order. Each candidate avoided 28,794 of 61,120 expert
 record loads. Average first-token latency was 6.29 seconds for both.
 Peak sampled process footprint was 2,483,751,360 bytes. Full-corpus
 perplexity and parity with Unsloth's delivery speed remain open.
+
+## Pack hyperconnection weights by SIMD lane
+
+The optional `hclanes` build uses the eight-slot cache in both arms.
+It changes the in-memory order of 256 consecutive LM4, LM5, LM6 or
+LM8 codes at load time. Each of 32 GPU lanes reads eight codes in
+the original accumulation order. The checkpoint and total packed
+size are unchanged. Other hyperconnection formats use the original
+layout. The new shader has a separate entry point.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_variants.py hclanes --out "$LANE_BUILD" --pair
+rtk proxy python3 -B experimental/qwen4_simd/run_port.py --build "$LANE_BUILD" --arm hclanes --prompt "$PROMPT" --tokens 16 --out "$LANE_OUTPUT" --gpu
+```
+
+Use `--arm control` with a fresh output directory to run the same
+cache with the original weight layout. Both require at least 54%
+free memory before loading. Request timing excludes model startup
+and the one-time conversion.
+
+On a 24 GiB M3, eight fresh processes in ABBA then BAAB order
+delivered 12.1782 vs 11.7368 tok/s (+3.76%) over loopback HTTP,
+with a fixed 64-ID prompt and 128 greedy outputs. Average request
+time fell from 16.4088 to 15.8969 seconds. The IDs and first logits
+matched the control. Full-corpus quality remains unverified.
+
+## Pack attention weights for matrix operations
+
+The optional `attlanes` build also arranges LM5 attention weights for
+the M3 matrix registers. It preserves the packed size, scales and K
+partitions. Each 160-byte tile contains eight rows of 32 weights. The
+C loader transforms a private copy at startup. Its companion shader
+uses four FP32 matrix products per tile. Keep the library and shaders
+together. This path has only been tested on the M3.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_stack.py attlanes --out "$ATTN_BUILD" --pair
+rtk proxy python3 -B experimental/qwen4_simd/run_port.py --build "$ATTN_BUILD" --arm attlanes --prompt "$PROMPT" --tokens 16 --out "$ATTN_OUTPUT" --gpu
+```
+
+In this pair, `--arm control` is the preceding `hclanes` decoder.
+Use a fresh output path per run. Both arms use the eight-slot cache
+and require at least 54% free memory before launch.
+
+On the same M3 HTTP protocol, `attlanes` averaged 12.3266 vs 12.1118
+tok/s (+1.77%). Full requests took 15.7073 vs 15.8710 seconds (−1.03%).
+The first token arrived 19 ms later on average. All 1,024 output IDs
+and the first logits matched the native reference. Startup and packing
+are excluded. Perplexity qualification remains open.
+
+## Shared trellis tables
+
+The opt-in `staged` build starts with `attlanes` and changes only the
+vocabulary, expert gate/up and expert down shaders. Each threadgroup
+stages 4,096 half values in 8 KiB of shared memory. The vocabulary
+projection reuses an activation across four rows at a time on the M3.
+The patches apply after the existing shader export. All model files
+and the default build stay unchanged.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_staged.py --out "$TABLE_BUILD" --pair
+rtk proxy python3 -B experimental/qwen4_simd/run_port.py --build "$TABLE_BUILD" --arm staged --prompt "$PROMPT" --tokens 16 --out "$TABLE_OUTPUT" --gpu
+```
+
+Use fresh directories. With `--pair`, `--arm control` selects the
+unaltered attention decoder. Both require four normal samples at
+54% free memory or above. The manifest records the pre-export source
+hashes, the three patches and the final shader and host hashes.
+
+With 64 input IDs and 128 greedy outputs over loopback HTTP on a
+24 GiB M3, the staged decoder averaged 11.8712 vs 11.2997 tok/s
+(+5.06%). Eight fresh processes ran in ABBA then BAAB order. Mean
+first-token latency fell from 6.1488 to 6.0524 s and full request
+time from 17.3902 to 16.7524 s. Throughput rose in each order.
+All 1,024 IDs and first logits matched the native reference.
+Loading is excluded and file caches were unflushed. Compare arms
+within this series. Corpus quality and Unsloth parity remain open.

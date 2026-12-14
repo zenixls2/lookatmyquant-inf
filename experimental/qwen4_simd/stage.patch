@@ -1,0 +1,148 @@
+--- a/qwen4_head.metal
++++ b/qwen4_head.metal
+@@ -80,48 +80,65 @@
+     return v&4095;
+ }
+ 
+-// One lane consumes 16 columns. Cache the 32-bit words once and extract
+-// eight overlapping trellis pairs in the original half-dot accumulation order.
++// One 16-lane subgroup owns several complete rows of one bucket.
++// Consecutive buckets start on multiples of 16384 relative to row 16417.
++#ifndef HEAD_ROWS
++#define HEAD_ROWS 4
++#endif
+ template<uint Bits>
+-inline float head_pairs(device const uint *p,device const half2 *table,
+-                        device const half4 *x,uint sub) {
+-    float acc=0.0f;
++inline void head_rows(device const uint *codes, device const half *scales,
++                      threadgroup const half *table, device const half4 *x,
++                      device float *out, uint base, uint sub, uint count) {
++    float sums[HEAD_ROWS] = {};
+     for (uint c=sub;c<128u;c+=16u) {
++        half4 act[4];
++        #pragma unroll
++        for (uint j=0;j<4;++j) act[j]=x[c*4+j];
+         const uint pos=(127u-c)*(16u*Bits);
+         const uint word=pos>>5;
+-        const uint a=p[word];
+-        const uint b=word+1<64*Bits ? p[word+1] : 0u;
+-        const uint d=Bits>2 && word+2<64*Bits ? p[word+2] : 0u;
+-        // Three-bit blocks alternate between 0 and 16 bits of offset.
+-        uint lo=a, hi=b;
+-        if (Bits==3 && (pos&16u)) {
+-            lo=(a>>16)|(b<<16);
+-            hi=(b>>16)|(d<<16);
+-        }
+-        half hs=0.0h;
+         #pragma unroll
+-        for (uint j=0;j<4;++j) {
+-            half2 pair[2];
++        for (uint r=0;r<HEAD_ROWS;++r) {
++            // Clamp to the last valid row in the partial final tile.
++            device const uint *p=codes+min(r,count-1u)*(64u*Bits);
++            uint lo=p[word];
++            uint hi=word+1<64*Bits ? p[word+1] : 0u;
++            const uint d=Bits>2 && word+2<64*Bits ? p[word+2] : 0u;
++            if (Bits==3 && (pos&16u)) {
++                lo=(lo>>16)|(hi<<16);
++                hi=(hi>>16)|(d<<16);
++            }
++            half hs=0.0h;
+             #pragma unroll
+-            for (uint k=0;k<2;++k) {
+-                const uint shift=(14u-4u*j-2u*k)*Bits;
+-                const uint u=shift<32u ? lo : hi;
+-                const uint v=shift<32u ? hi : d;
+-                const uint offset=shift&31u;
+-                uint bits=u>>offset;
+-                if (offset+(12u+Bits)>32u) bits|=v<<(32u-offset);
+-                pair[k]=table[bits&((4096u<<Bits)-1u)];
++            for (uint j=0;j<4;++j) {
++                half2 pair[2];
++                #pragma unroll
++                for (uint k=0;k<2;++k) {
++                    const uint shift=(14u-4u*j-2u*k)*Bits;
++                    const uint u=shift<32u ? lo : hi;
++                    const uint v=shift<32u ? hi : d;
++                    const uint offset=shift&31u;
++                    uint bits=u>>offset;
++                    if (offset+(12u+Bits)>32u) bits|=v<<(32u-offset);
++                    pair[k]=half2(table[(bits>>Bits)&4095u],table[bits&4095u]);
++                }
++                if (Bits==4) hs+=dot(half4(pair[0],pair[1]),act[j]);
++                else {
++                    hs+=dot(pair[0],act[j].xy);
++                    hs+=dot(pair[1],act[j].zw);
++                }
+             }
+-            half4 act=x[c*4+j];
+-            if (Bits==4) hs+=dot(half4(pair[0],pair[1]),act);
+-            else {
+-                hs+=dot(pair[0],act.xy);
+-                hs+=dot(pair[1],act.zw);
+-            }
+-        }
+-        acc+=float(hs);
+-    }
+-    return acc;
++            sums[r]+=float(hs);
++        }
++    }
++    #pragma unroll
++    for (uint r=0;r<HEAD_ROWS;++r) {
++        float v=sums[r];
++        v+=simd_shuffle_xor(v,8u);
++        v+=simd_shuffle_xor(v,4u);
++        v+=simd_shuffle_xor(v,2u);
++        v+=simd_shuffle_xor(v,1u);
++        if (!sub && r<count) out[base+r]=v*float(scales[r]);
++    }
+ }
+ 
+ kernel void qwen4_head(device const uchar *packed [[buffer(0)]],
+@@ -131,6 +148,30 @@
+                        constant uint &lanes [[buffer(5)]],
+                        uint tid [[thread_position_in_grid]]) {
+     uint dst=33+tid/lanes, sub=tid%lanes;
++    threadgroup half staged[4096];
++    if (lanes==16 && dst>=16417u) {
++        dst=16417u+(dst-16417u)*HEAD_ROWS;
++        // All 256 threads belong to the same bucket. Even the last
++        // partial tile must load all of its lookup table before exiting.
++        const uint start=16417u+(((tid&~255u)>>4)-16384u)*HEAD_ROWS;
++        if (start>=248320u) return;
++        uint g=dst<32801u ? 7u : dst<65569u ? 8u : dst<131105u ? 9u : 10u;
++        HeadBucket d=buckets[g];
++        device const float *src=(device const float *)(tables+520+d.lut);
++        for (uint i=tid&255u;i<4096u;i+=256u) staged[i]=half(src[i]);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (dst>=248320u) return;
++        uint row=dst-d.first;
++        device const uchar *data=packed+3816;
++        device const uint *codes=(device const uint *)(data+d.codes)+row*d.bits*64u;
++        device const half *scales=(device const half *)(data+d.scales)+row;
++        device const half4 *x=(device const half4 *)(rot+2048*g);
++        uint count=248320u-dst;
++        if (g==10) head_rows<2>(codes,scales,staged,x,out,dst,sub,count);
++        else if (g==9) head_rows<3>(codes,scales,staged,x,out,dst,sub,count);
++        else head_rows<4>(codes,scales,staged,x,out,dst,sub,count);
++        return;
++    }
+     if (dst>=248320) return;
+     uint g=0;
+     while (g<10 && dst>=buckets[g+1].first) ++g;
+@@ -143,12 +184,7 @@
+     // M5 specevolve_kernels._ds_vector vs fast_kernels._emit_decode_ch16.
+     float4 acc=0;
+     float v=0;
+-    device const half2 *pairs=(device const half2 *)(tables+67528);
+-    device const uint *words=(device const uint *)p;
+-    if (lanes==16 && d.bits==2) v=head_pairs<2>(words,pairs,x,sub);
+-    else if (lanes==16 && d.bits==3) v=head_pairs<3>(words,pairs+16384,x,sub);
+-    else if (lanes==16 && d.bits==4) v=head_pairs<4>(words,pairs+49152,x,sub);
+-    else for (uint c=sub;c<128;c+=lanes) {
++    for (uint c=sub;c<128;c+=lanes) {
+         half hs=0;
+         #pragma unroll
+         for (uint j=0;j<4;++j) {

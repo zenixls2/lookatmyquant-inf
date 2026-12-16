@@ -69,6 +69,25 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(report['timing_scope'], 'synchronous-in-process-token-availability-not-http')
         self.assertEqual(report, json.loads((self.directory / 'report.json').read_text()))
 
+    def test_fast_requires_matching_reference(self):
+        with self.assertRaisesRegex(ValueError, 'fast-reference'):
+            bench.run(*self.args, parity_dir=self.parity, router_mode='fast')
+        with self.assertRaisesRegex(ValueError, 'Reference router'):
+            bench.run(*self.args, parity_dir=self.parity, router_mode='fast', fast_reference=bench.REFERENCE)
+        self.launch.assert_not_called()
+
+    def test_fast_reference(self):
+        ref = self.directory.parent / 'fast.json'
+        ref.write_text(json.dumps(dict(router_mode='fast', prompt_ids=self.prompt, output_ids=self.expected)))
+        def simulate(command, report):
+            self.assertEqual(command[1:3], ['--router-mode', 'fast'])
+            report.write_text(json.dumps(self.watchdog))
+            command[-1].write_text(json.dumps(dict(self.result, router_mode='fast')))
+        self.launch.side_effect = simulate
+        report = bench.run(*self.args, parity_dir=self.parity, router_mode='fast', fast_reference=ref)
+        self.assertEqual(report['router_mode'], 'fast')
+        self.assertEqual(report['reference'], str(ref))
+
     def tail_setup(self, fault=None):
         root, model, shaders = self.directory.parent, self.args[1], self.args[2]
         for name in ('native_qwen4', 'native_qwen4_control'):

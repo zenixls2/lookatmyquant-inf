@@ -17,10 +17,13 @@ static Fn symbol(void *lib,const char *key) {
 extern "C" int begin_request(const char *,uint32_t *);
 extern "C" int send_verified(uint32_t);
 int main(int argc,char **argv) {
-    assert(argc==8 && guarded());
+    assert((argc==8 || argc==9) && guarded());
+    const char *mode=argc==9 ? argv[8] : "stock";
+    if(strcmp(mode,"stock") && strcmp(mode,"fast")) return 2;
     auto lib=verified_library(argv[1],argv[2]);
     assert(lib);
-    auto start=symbol<decltype(&native_qwen4_model_open)>(lib,"native_qwen4_model_open");
+    auto start=symbol<decltype(&native_qwen4_model_open_with_router)>(
+        lib,"native_qwen4_model_open_with_router");
     auto step=symbol<decltype(&native_qwen4_model_step)>(lib,"native_qwen4_model_step");
     auto close_model=symbol<decltype(&native_qwen4_model_close)>(lib,"native_qwen4_model_close");
     auto wide=symbol<int(*)(Model*,float*)>(lib,"q4_wide");
@@ -35,8 +38,9 @@ int main(int argc,char **argv) {
     auto group=symbol<Verify>(lib,"q4_verify_group");
     std::unique_ptr<mtp::Predictor> draft;
     if(depth) draft=std::make_unique<mtp::Predictor>(argv[5]);
-    auto model=start(argv[3],argv[4],Capacity);
+    auto model=start(argv[3],argv[4],Capacity,mode);
     assert(model);
+    fprintf(stderr,"q4router %s\n",mode);
     F h(8192),emb(2048),scores(4*Vocab);
     std::vector<uint16_t> raw(4*8192);
     uint32_t token=0;

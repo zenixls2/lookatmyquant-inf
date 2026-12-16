@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
+#include "lamq_quant.metalh"
 
 // Offsets relative to the verified safetensors payloads. Bits = 0: dense
 // BF16, 8: byte LM, 5: packed LM, 2..4: reverse trellis with 12-bit states.
@@ -24,9 +25,7 @@ inline uint embed_index(device const uchar *codes, uint bits, uint i) {
     uint pos = (bits == 5 ? i : 2047 - i) * bits;
     uint w = pos >> 5, shift = pos & 31;
     device const uint *words = (device const uint *)codes;
-    uint state = words[w] >> shift;
-    // The final word is followed by implicit zeros, never the next row.
-    if (shift && w + 1 < bits * 64) state |= words[w + 1] << (32 - shift);
+    uint state = lamq_window(words,bits*64,w,shift,bits==5 ? 5u : 12u);
     return state & (bits == 5 ? 31u : 4095u);
 }
 

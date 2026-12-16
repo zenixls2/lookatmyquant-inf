@@ -15,7 +15,7 @@
     "#pragma unroll\n" \
     "for(uint r=0;r<4u;++r){if(r0+r>=m) continue;\n" \
     "const device uint* p=(const device uint*)codes+(ulong)(r0+r)*wpr;\n" \
-    "uint v=p[b]>>off;if(off>20u&&b+1u<wpr)v|=p[b+1u]<<(32u-off);\n" \
+    "uint v=lamq_window(p,wpr,b,off,12u);\n" \
     "uint idx=" INDEX ";\n" \
     "#pragma unroll\n" \
     "for(uint j=0;j<G;++j) acc[r]+=float(staged[idx*G+j])*xr[j];\n" \

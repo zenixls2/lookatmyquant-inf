@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "lamq_metal.h"
 
 #if !__has_feature(objc_arc)
 #error "Compile native_qwen4_ple_project.m with -fobjc-arc"
@@ -98,16 +99,8 @@ native_qwen4_ple_project *native_qwen4_ple_project_create(void *device,const cha
         }
         NSString *text=[NSString stringWithUTF8String:source];
         if (!text.length) { errno=EINVAL; return NULL; }
-        MTLCompileOptions *opts=[MTLCompileOptions new];
-        if (@available(macOS 14.0,*)) opts.languageVersion=MTLLanguageVersion3_1;
-        else { errno=ENOTSUP; return NULL; }
-        if (@available(macOS 15.0,*)) opts.mathMode=MTLMathModeSafe;
-        else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled=NO;
-#pragma clang diagnostic pop
-        }
+        MTLCompileOptions *opts=lamq_safe_options(YES);
+        if (!opts) { errno=ENOTSUP; return NULL; }
         NSError *failure=nil;
         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
         id<MTLFunction> fn=[lib newFunctionWithName:@"qwen4_ple_project_prepare"];

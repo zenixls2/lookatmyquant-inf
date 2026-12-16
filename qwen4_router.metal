@@ -1,6 +1,7 @@
 #ifndef QWEN4_ROUTER_HOST_TEST
 #include <metal_stdlib>
 using namespace metal;
+#include "lamq_router.metalh"
 
 // One SIMD group per expert. Widen before multiplication; match the
 // four adjacent columns per lane and reduction tree of MLX decode GEMV.
@@ -12,19 +13,11 @@ kernel void qwen4_router_dot(
     uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     uint expert = group * 4 + simd;
-    float dot = 0;
-    for (uint base = lane * 4; base < 2048; base += 128) {
-        for (uint j = 0; j < 4; ++j) {
-            uint k = base + j;
-            dot += float(gate[expert * 2048 + k]) * float(x[k]);
-        }
-    }
-    for (ushort step = 16; step; step >>= 1)
-        dot += simd_shuffle_down(dot, step);
-    if (!lane) logits[expert] = dot;
+    lamq_gate_dot<2048,1,4,false,bfloat>(x,gate+expert*2048,logits+expert,lane);
 }
 #endif
 
+#if defined(QWEN4_ROUTER_HOST_TEST) || defined(LAMQ_ROUTER_SERIAL)
 // Scan in expert order; equal rounded probabilities never displace earlier
 // experts. MLX Metal argpartition(-probs, 8) uses a full stable merge sort.
 static inline void qwen4_router_select(threadgroup const float *p,
@@ -48,6 +41,8 @@ static inline void qwen4_router_select(threadgroup const float *p,
         weights[i] = normalize ? value / sum : value;
     }
 }
+
+#endif
 
 #ifndef QWEN4_ROUTER_HOST_TEST
 kernel void qwen4_router_softmax(
@@ -85,6 +80,19 @@ kernel void qwen4_router_softmax(
         probs[e] = rounded[e];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef LAMQ_ROUTER_SERIAL
     if (!tid) qwen4_router_select(rounded, ids, weights, normalize);
+#else
+    if (!simd) {
+        uint keys[8];
+        float scores[8];
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            scores[j] = rounded[32*j+lane];
+            keys[j] = lamq_rank_key(scores[j]);
+        }
+        lamq_route_topk<256,8>(keys,scores,ids,weights,lane,normalize!=0,0.0f,1.0f);
+    }
+#endif
 }
 #endif

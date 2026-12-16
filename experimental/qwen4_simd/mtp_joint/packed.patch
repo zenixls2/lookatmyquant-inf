@@ -1,0 +1,184 @@
+--- a/native_qwen4_cold.h
++++ b/native_qwen4_cold.h
+@@ -48,6 +48,13 @@
+ #if Q4_BANK_SLOTS != 8 && Q4_BANK_SLOTS != 9
+ #error "Expected eight or nine expert slots"
+ #endif
++/* Use the per-layer maximum instead of the global maximum for MTP.
++ * The verifier never grows its original uniform allocation. */
++#define Q4_VERIFY_BUDGET (40u * 24u * 1318912u)
++#define Q4_VERIFY_SLOTS 28u
++int q4_verify_plan(const native_qwen4_cold_record *,size_t,size_t,size_t [41]);
++native_qwen4_cold *q4_verify_create(const int *,size_t,
++    const native_qwen4_cold_record *,size_t,void *,size_t,unsigned);
+ /* The gathered decoder uses the largest record of each layer. */
+ int native_qwen4_bank_plan(const native_qwen4_cold_record *records,
+     size_t count,size_t files,size_t banks[41]);
+--- a/native_qwen4_cold.c
++++ b/native_qwen4_cold.c
+@@ -96,7 +96,7 @@
+     return NULL;
+ }
+ 
+-int native_qwen4_bank_plan(const native_qwen4_cold_record *records,
++static int plan(size_t budget,size_t slots,const native_qwen4_cold_record *records,
+     size_t count,size_t files,size_t banks[41]) {
+     if (!records || !banks || count!=40*256 || files!=80) { errno=EINVAL; return 0; }
+     size_t widths[40]={0},counts[40]={0},ends[41]={0};
+@@ -109,13 +109,20 @@
+         if (width>widths[layer]) widths[layer]=width;
+     }
+     for (size_t i=0;i<40;++i) {
+-        if (widths[i]>(NATIVE_QWEN4_LAYER_BUDGET-ends[i])/Q4_BANK_SLOTS) {
++        if (widths[i]>(budget-ends[i])/slots) {
+             errno=ENOSPC; return 0;
+         }
+-        ends[i+1]=ends[i]+widths[i]*Q4_BANK_SLOTS;
++        ends[i+1]=ends[i]+widths[i]*slots;
+     }
+     memcpy(banks,ends,sizeof(ends));
+     return 1;
++}
++
++int native_qwen4_bank_plan(const native_qwen4_cold_record *r,size_t n,size_t f,size_t banks[41]) {
++    return plan(NATIVE_QWEN4_LAYER_BUDGET,Q4_BANK_SLOTS,r,n,f,banks);
++}
++int q4_verify_plan(const native_qwen4_cold_record *r,size_t n,size_t f,size_t banks[41]) {
++    return plan(Q4_VERIFY_BUDGET,Q4_VERIFY_SLOTS,r,n,f,banks);
+ }
+ 
+ static native_qwen4_cold *create(const int *fds,size_t files,
+@@ -141,10 +148,11 @@
+     if (maximum>SIZE_MAX-4095) { errno=EOVERFLOW; return NULL; }
+     size_t stride=(maximum+4095)&~(size_t)4095, slots=budget/stride;
+     size_t banks[41]={0};
++    size_t per=packed==2 ? Q4_VERIFY_SLOTS : Q4_BANK_SLOTS;
+     if (packed) {
+-        if (!native_qwen4_bank_plan(records,count,files,banks)) return NULL;
++        if (!(packed==2?q4_verify_plan:native_qwen4_bank_plan)(records,count,files,banks)) return NULL;
+         if (budget<banks[40]) { errno=ENOSPC; return NULL; }
+-        slots=40*Q4_BANK_SLOTS;
++        slots=40*per;
+     }
+     if (slots>count) slots=count;
+     if (!slots) { errno=ENOSPC; return NULL; }
+@@ -173,14 +181,14 @@
+         errno=e?e:ENOMEM; goto fail;
+     }
+     memcpy(s->banks,banks,sizeof(banks));
+-    s->layered=packed;
++    s->layered=!!packed;
+     // This is the only unbanked allocation of this exact size in this lab build.
+     if (!packed && slots==40*24 && count==40*256 && files==80) s->layered=1;
+     for (size_t i=0;i<slots;++i) {
+-        size_t layer=i/Q4_BANK_SLOTS;
+-        size_t width=packed ? (banks[layer+1]-banks[layer])/Q4_BANK_SLOTS : stride;
++        size_t layer=i/per;
++        size_t width=packed ? (banks[layer+1]-banks[layer])/per : stride;
+         s->cache[i].capacity=width;
+-        s->cache[i].offset=packed ? banks[layer]+(i%Q4_BANK_SLOTS)*width : i*stride;
++        s->cache[i].offset=packed ? banks[layer]+(i%per)*width : i*stride;
+     }
+     memcpy(s->index,records,count*sizeof(*records));
+     for (size_t i=0;i<files;++i) {
+@@ -218,6 +226,13 @@
+     return create(fds,files,records,count,bytes,workers,storage,1);
+ }
+ 
++native_qwen4_cold *q4_verify_create(const int *fds,size_t files,
++    const native_qwen4_cold_record *records,size_t count,void *storage,
++    size_t bytes,unsigned workers) {
++    if (!storage || (uintptr_t)storage%4096 || bytes>Q4_VERIFY_BUDGET) { errno=EINVAL; return NULL; }
++    return create(fds,files,records,count,bytes,workers,storage,2);
++}
++
+ enum { layer_count=40, per_layer=8 };
+ int native_qwen4_cold_partition(native_qwen4_cold *s) {
+     if (!s || s->files!=2*layer_count || s->records!=256*layer_count ||
+@@ -240,7 +255,7 @@
+     if (s->fds) for (size_t i=0;i<s->files;++i)
+         if (s->fds[i]>=0) close(s->fds[i]);
+     if (s->banks[40])
+-        fprintf(stderr,"q4banks slots=%u slab=%zu\n",Q4_BANK_SLOTS,s->banks[40]);
++        fprintf(stderr,"q4banks slots=%zu slab=%zu\n",s->slots/40,s->banks[40]);
+     if (s->layered)
+         fprintf(stderr,"qwen4_layer_cache slots=%zu stride=%zu hits=%llu misses=%llu bytes=%llu\n",
+             s->slots,s->stride,(unsigned long long)s->hits,
+@@ -263,7 +278,7 @@
+         if (s->layered) {
+             /* Cold descriptors precede the gathered hot descriptors, each
+                group in layer order. Both share a layer bank. */
+-            size_t width=s->banks[40]?Q4_BANK_SLOTS:s->slots/layer_count;
++            size_t width=s->slots/layer_count;
+             size_t base=(s->index[keys[i]].file % layer_count)*width;
+             if (i && base!=begin) { errno=EINVAL; goto fail; }
+             begin=base;
+--- a/native_qwen4_stage.m
++++ b/native_qwen4_stage.m
+@@ -41,9 +41,10 @@
+     id<MTLDevice> dev=(__bridge id<MTLDevice>)device;
+     size_t length=slots*stride; /* bounded by budget via integer division */
+     int packed=budget==NATIVE_QWEN4_LAYER_BUDGET;
+-    if (packed) {
++    int verify=budget==Q4_VERIFY_BUDGET;
++    if (packed || verify) {
+         size_t banks[41];
+-        if (!native_qwen4_bank_plan(records,count,files,banks)) return NULL;
++        if (!(verify?q4_verify_plan:native_qwen4_bank_plan)(records,count,files,banks)) return NULL;
+         length=banks[40];
+     }
+     if (length>dev.maxBufferLength) { errno=ENOSPC; return NULL; }
+@@ -53,7 +54,7 @@
+     if (!contents || buffer.length<length) { errno=ENOMEM; return NULL; }
+     native_qwen4_stage *s=calloc(1,sizeof(*s));
+     if (!s) return NULL;
+-    s->store=(packed?native_qwen4_bank_create:native_qwen4_cold_create_inplace)(fds,files,records,count,
++    s->store=(verify?q4_verify_create:packed?native_qwen4_bank_create:native_qwen4_cold_create_inplace)(fds,files,records,count,
+         contents,length,workers);
+     if (!s->store) { free(s); return NULL; }
+     s->buffer=(__bridge_retained void *)buffer;
+--- a/native_qwen4_route_layout.c
++++ b/native_qwen4_route_layout.c
+@@ -15,16 +15,19 @@
+     l.limit=l.slab_bytes;
+     l.stride=l.slot_bytes;
+     if (stats->banks[40]) {
+-        if (layer>=40 || stats->slots!=40*Q4_BANK_SLOTS || stats->banks[0] ||
++        size_t per=stats->slots/40;
++        if (layer>=40 || stats->slots%40 || stats->banks[0] ||
++            (per!=Q4_BANK_SLOTS && per!=Q4_VERIFY_SLOTS) ||
++            l.slab_bytes>(per==Q4_VERIFY_SLOTS?Q4_VERIFY_BUDGET:NATIVE_QWEN4_LAYER_BUDGET) ||
+             stats->banks[40]!=l.slab_bytes) return EINVAL;
+         for (size_t i=0;i<40;++i) {
+             size_t lo=stats->banks[i], hi=stats->banks[i+1];
+-            if (hi<=lo || (hi-lo)%(4096*Q4_BANK_SLOTS) ||
+-                (hi-lo)/Q4_BANK_SLOTS>l.slot_bytes) return EINVAL;
++            if (hi<=lo || (hi-lo)%(4096*per) ||
++                (hi-lo)/per>l.slot_bytes) return EINVAL;
+         }
+         l.base=stats->banks[layer];
+         l.limit=stats->banks[layer+1];
+-        l.stride=(l.limit-l.base)/Q4_BANK_SLOTS;
++        l.stride=(l.limit-l.base)/per;
+     } else if (l.slab_bytes!=stats->slots*l.slot_bytes) return EINVAL;
+     for (size_t i = 0; i < count; ++i) {
+         if (experts[i] >= 256 || hot[i] > 1) return EINVAL;
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -630,6 +630,7 @@
+                            (unsigned long)keep.count,q4_clock()-alloc_begin);
+     size_t slots=s->picks && getenv("Q4_BANK24") ? 40*24 : BulkWidth*8;
+     if (slots==40*24 && n>3) return 0;
++    size_t expected_slots=slots==40*24 ? 40*Q4_VERIFY_SLOTS : slots;
+     native_qwen4_stage *stage=s->reuse ? s->reuse : native_qwen4_stage_create((__bridge void *)dev,a->fds,
+         a->files,a->records,a->count,slots*1318912u,4);
+     if (!stage) return 0;
+@@ -647,7 +648,7 @@
+         }
+     }
+     native_qwen4_cold_stats stats;
+-    ok=ok && native_qwen4_stage_stats(stage,&stats) && stats.slots==slots &&
++    ok=ok && native_qwen4_stage_stats(stage,&stats) && stats.slots==expected_slots &&
+         stats.hits+stats.misses-initial.hits-initial.misses==((s->picks || s->warm)?40u:39u)*8*n &&
+         (s->picks || native_qwen4_token_prefill_finish(s->b.prefix->cache));
+     if (!s->reuse) native_qwen4_stage_destroy(stage);

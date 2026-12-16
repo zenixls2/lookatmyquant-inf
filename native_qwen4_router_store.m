@@ -44,7 +44,8 @@ static int by_start(const void *a,const void *b) {
     return (x>y)-(x<y);
 }
 
-static BOOL directory(NSData *data,size_t bytes,off_t offsets[Layers]) {
+static BOOL directory(NSData *data,size_t bytes,const char *mode,off_t offsets[Layers]) {
+    NSString *prefix=[NSString stringWithFormat:@"split.routers.%s.",mode];
     // Like hot_index, reject duplicate keys before trusting decoded offsets.
     const uint8_t *p=data.bytes;
     if (*p!='{') return NO;
@@ -59,7 +60,7 @@ static BOOL directory(NSData *data,size_t bytes,off_t offsets[Layers]) {
     NSDictionary *h=[NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
     if (![h isKindOfClass:NSDictionary.class] || h.count>MaxEntries) return NO;
     NSDictionary *widths=@{@"BF16":@2,@"F16":@2,@"I64":@8,@"U8":@1,@"F32":@4};
-    size_t count=0,stock=0,decoded=h.count;
+    size_t count=0,selected=0,decoded=h.count;
     span spans[MaxEntries];
     for (NSString *name in h) {
         NSDictionary *t=h[name];
@@ -85,12 +86,12 @@ static BOOL directory(NSData *data,size_t bytes,off_t offsets[Layers]) {
         }
         if (size!=end-start) return NO;
         spans[count++]=(span){start,end};
-        if ([name hasPrefix:@"split.routers.stock."]) {
+        if ([name hasPrefix:prefix]) {
             if (![dtype isEqual:@"BF16"] || ![shape isEqual:@[@256,@2048]]) return NO;
-            ++stock;
+            ++selected;
         }
     }
-    if (members!=decoded || stock!=Layers) return NO;
+    if (members!=decoded || selected!=Layers) return NO;
     qsort(spans,count,sizeof(span),by_start);
     size_t cursor=0;
     for (size_t i=0;i<count;++i) {
@@ -99,7 +100,7 @@ static BOOL directory(NSData *data,size_t bytes,off_t offsets[Layers]) {
     }
     if (cursor!=bytes) return NO;
     for (unsigned i=0;i<Layers;++i) {
-        NSString *name=[NSString stringWithFormat:@"split.routers.stock.layer_%02u",i];
+        NSString *name=[NSString stringWithFormat:@"%@layer_%02u",prefix,i];
         NSArray *range=h[name][@"data_offsets"];
         if (!range) return NO;
         // Both endpoints already bounded by st_size - header - 8.
@@ -108,7 +109,7 @@ static BOOL directory(NSData *data,size_t bytes,off_t offsets[Layers]) {
     return YES;
 }
 
-static int header(int fd,off_t offsets[Layers]) {
+static int header(int fd,const char *mode,off_t offsets[Layers]) {
     struct stat st;
     if (fstat(fd,&st)) return errno;
     if (!S_ISREG(st.st_mode) || st.st_size<8) return EINVAL;
@@ -119,11 +120,11 @@ static int header(int fd,off_t offsets[Layers]) {
     NSMutableData *data=[NSMutableData dataWithLength:length];
     rc=read_exact(fd,data.mutableBytes,length,8);
     if (rc) return rc;
-    return directory(data,st.st_size-8-length,offsets) ? 0 : EINVAL;
+    return directory(data,st.st_size-8-length,mode,offsets) ? 0 : EINVAL;
 }
 
-static int load(const char *root,native_qwen4_router_store *s,id<MTLDevice> dev,uint64_t mask) {
-    if (!root || !*root) return EINVAL;
+static int load(const char *root,const char *mode,native_qwen4_router_store *s,id<MTLDevice> dev,uint64_t mask) {
+    if (!root || !*root || !native_qwen4_router_mode_valid(mode)) return EINVAL;
     int dir=open(root,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     if (dir<0) return errno;
     int fd=openat(dir,"steering.safetensors",O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
@@ -131,7 +132,7 @@ static int load(const char *root,native_qwen4_router_store *s,id<MTLDevice> dev,
     close(dir);
     if (rc) return rc;
     off_t offsets[Layers];
-    rc=header(fd,offsets);
+    rc=header(fd,mode,offsets);
     for (unsigned i=0;!rc && i<Layers;++i) {
         if (!(mask & (UINT64_C(1)<<i))) continue;
         id<MTLBuffer> b=[dev newBufferWithLength:NATIVE_QWEN4_GATE_BYTES
@@ -148,8 +149,12 @@ static int load(const char *root,native_qwen4_router_store *s,id<MTLDevice> dev,
 }
 
 int native_qwen4_router_store_check(const char *root) {
+    return native_qwen4_router_store_check_mode(root,"stock");
+}
+
+int native_qwen4_router_store_check_mode(const char *root,const char *mode) {
     int rc;
-    @autoreleasepool { rc=load(root,NULL,nil,0); }
+    @autoreleasepool { rc=load(root,mode,NULL,nil,0); }
     if (rc) errno=rc;
     return !rc;
 }
@@ -162,14 +167,19 @@ void native_qwen4_router_store_destroy(native_qwen4_router_store *s) {
 
 native_qwen4_router_store *native_qwen4_router_store_create(void *device,
     const char *root,uint64_t mask,size_t budget) {
-    if (!device || !mask || mask>>Layers) { errno=EINVAL; return NULL; }
+    return native_qwen4_router_store_create_mode(device,root,"stock",mask,budget);
+}
+
+native_qwen4_router_store *native_qwen4_router_store_create_mode(void *device,
+    const char *root,const char *mode,uint64_t mask,size_t budget) {
+    if (!device || !mask || mask>>Layers || !native_qwen4_router_mode_valid(mode)) { errno=EINVAL; return NULL; }
     id<MTLDevice> dev=(__bridge id<MTLDevice>)device;
     if ((size_t)__builtin_popcountll(mask)>budget/NATIVE_QWEN4_GATE_BYTES ||
         dev.maxBufferLength<NATIVE_QWEN4_GATE_BYTES) { errno=EFBIG; return NULL; }
     native_qwen4_router_store *s=calloc(1,sizeof(*s));
     if (!s) return NULL;
     int rc;
-    @autoreleasepool { rc=load(root,s,dev,mask); }
+    @autoreleasepool { rc=load(root,mode,s,dev,mask); }
     if (rc) {
         native_qwen4_router_store_destroy(s);
         errno=rc;

@@ -1029,9 +1029,8 @@ diff --git a/qwen4_hc_project.metal b/qwen4_hc_project.metal
  #include <metal_stdlib>
  using namespace metal;
  
-@@ -16,7 +17,7 @@
-     return v;
- }
+@@ -10,6 +11,6 @@
+ #include "lamq_rotation.metalh"
  
 -kernel void qwen4_hc_project_rotate(device const bfloat *x [[buffer(0)]],
 +kernel void qwen4_hc_project_rotate_1024(device const bfloat *x [[buffer(0)]],
@@ -1039,12 +1038,12 @@ diff --git a/qwen4_hc_project.metal b/qwen4_hc_project.metal
      constant uint2 &config [[buffer(3)]],uint tid [[thread_index_in_threadgroup]]) {
      threadgroup float buf[8192];
 @@ -26,7 +27,7 @@
-             rot[i]=hc_simd_fwht<16>(float(x[i])*float(signs[i&15u]),lane)*rsqrt(16.0f);
+             rot[i]=lamq_hadamard(float(x[i])*float(signs[i&15u]),lane,16u)*rsqrt(16.0f);
          return;
      }
 -    for (uint i=tid; i<n; i+=256) {
 +    for (uint i=tid; i<n; i+=HC_WIDTH) {
-         float v=hc_simd_fwht<32>(float(x[i])*float(signs[i]),lane);
+         float v=lamq_hadamard(float(x[i])*float(signs[i]),lane,32u);
          buf[hc_slot(i)]=v;
      }
 @@ -38,28 +39,29 @@
@@ -1056,7 +1055,7 @@ diff --git a/qwen4_hc_project.metal b/qwen4_hc_project.metal
 -    for (uint col=tid>>5; col<256; col+=8) {
 -        uint i=(col>>5)*1024u+lane*32u+(col&31u);
 -        uint slot=hc_slot(i);
--        buf[slot]=hc_simd_fwht<32>(buf[slot],lane);
+-        buf[slot]=lamq_hadamard(buf[slot],lane,32u);
 -    }
 -    threadgroup_barrier(mem_flags::mem_threadgroup);
 -    // The last three stages combine matching coordinates across tiles.
@@ -1073,7 +1072,7 @@ diff --git a/qwen4_hc_project.metal b/qwen4_hc_project.metal
 -                for (uint k=j; k<j+h; ++k) {
 +        #pragma unroll
 +        for (uint j=0;j<8;j++)
-+            v[j]=hc_simd_fwht<32>(buf[hc_slot(i)+1024u*j],lane);
++            v[j]=lamq_hadamard(buf[hc_slot(i)+1024u*j],lane,32u);
 +        #pragma unroll
 +        for (uint h=1;h<8;h<<=1) {
 +            #pragma unroll
@@ -1120,13 +1119,13 @@ diff --git a/qwen4_rotate.metal b/qwen4_rotate.metal
 +    // Store each 32-wide row cyclically shifted by whole float4s.
 +    // The same permutation on read spreads column accesses across banks.
 +    for (uint i=tid;i<2048;i+=256)
-+        buf[i^((i>>3)&28u)]=expert_hadamard32(in[i],tid);
++        buf[i^((i>>3)&28u)]=lamq_hadamard(in[i],tid,32u);
 +    threadgroup_barrier(mem_flags::mem_threadgroup);
 +    // The SIMD lane now represents row bits 5..9 instead of 0..4.
 +    uint col=(tid>>5)*4, base=(tid&31)*32+col;
 +    uint index=base^((base>>3)&28u);
-+    float4 a=expert_hadamard32(*(threadgroup float4 *)(buf+index),tid);
-+    float4 b=expert_hadamard32(*(threadgroup float4 *)(buf+index+1024),tid);
++    float4 a=lamq_hadamard(*(threadgroup float4 *)(buf+index),tid,32u);
++    float4 b=lamq_hadamard(*(threadgroup float4 *)(buf+index+1024),tid,32u);
 +    device const uchar *bits=slab+offsets[job];
 +    float4 low=(0.0f+(a+b))*rsqrt(2048.0f);
 +    float4 high=(0.0f+(a-b))*rsqrt(2048.0f);

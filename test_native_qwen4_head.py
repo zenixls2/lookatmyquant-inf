@@ -130,7 +130,7 @@ class HeadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, packed.open("rb") as f, \
                 mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
             exe = Path(tmp)/"serialized"
-            subprocess.run(["clang++", "-std=c++17", "-x", "c++", "-", "-o", exe],
+            subprocess.run(["clang++", "-std=c++17", "-DLAMQ_HOST_TEST", "-I", ROOT, "-x", "c++", "-", "-o", exe],
                            input=SHIM+src+MAIN, text=True, check=True)
             got = subprocess.check_output([exe, packed, lut])
             self.assertEqual(struct.unpack("22f", got), tuple(reference(data, lut.read_bytes(), meta)))

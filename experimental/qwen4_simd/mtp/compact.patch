@@ -1,0 +1,104 @@
+--- a/predict.hpp
++++ b/predict.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ #include "pack.hpp"
++#include "lamq_compact_gemv.hpp"
++#include <sys/sysctl.h>
+ #include <arm_neon.h>
+ #include <Accelerate/Accelerate.h>
+ #include <dispatch/dispatch.h>
+@@ -23,11 +25,34 @@
+     float r=1/std::sqrt(float(n));
+     for(float &x:v) x=halfround(x*r);
+ }
++// The compact worker can be moved to an older arm64 Mac. Probe the
++// CPU once before selecting any instructions that require BF16 or FHM.
++inline bool compact_supported(){
++    static const bool supported=[](){
++        for(const char *key:{"hw.optional.arm.FEAT_BF16","hw.optional.arm.FEAT_FHM"}){
++            int value=0;
++            size_t size=sizeof value;
++            if(sysctlbyname(key,&value,&size,nullptr,0) || size!=sizeof value || !value) return false;
++        }
++        return true;
++    }();
++    return supported;
++}
++
+ struct Matrix {
+     int m,n;
+     F w;
++    unsigned jobs=0;
++    std::vector<uint16_t> small;
+     const int8_t *signs=nullptr;
+-    Matrix(const Pack &p,S key,int rows,int cols,bool lm=false):m(rows),n(cols),w(m*n){
++    Matrix(const Pack &p,S key,int rows,int cols,bool lm=false):m(rows),n(cols){
++        if(compact_supported() && !getenv("Q4_FULL_DRAFT")) {
++            if(key=="self_attn.q_proj") jobs=32;
++            if(key=="self_attn.o_proj") jobs=8;
++            if(key=="fc_hidden" || key=="fc_embedding") jobs=4;
++        }
++        if(jobs) small.resize(m*n);
++        else w.resize(m*n);
+         if(lm){
+             S name="lin."+key+".";
+             auto codes=p.dense.get<uint8_t>(name+"codes","U8",{m,n});
+@@ -35,16 +60,22 @@
+             auto levels=p.lut.get<float>("lm8","F32",{256});
+             signs=p.dense.get<int8_t>(name+"s_in","I8",{n});
+             for(int i=0;i<m;i++) for(int j=0;j<n;j++)
+-                w[i*n+j]=levels[codes[i*n+j]]*float(scale[i]);
++            {
++                float value=levels[codes[i*n+j]]*float(scale[i]);
++                if(jobs) small[i*n+j]=lamq_compact::pack(value,false);
++                else w[i*n+j]=value;
++            }
+         } else {
+             auto raw=p.steer.get<uint16_t>("mtp."+key+".weight","BF16",{m,n});
+-            for(int i=0;i<m*n;i++) w[i]=unpack(raw[i]);
++            if(jobs) std::copy(raw,raw+m*n,small.begin());
++            else for(int i=0;i<m*n;i++) w[i]=unpack(raw[i]);
+         }
+     }
+     void mul(const float *v,float *out,bool round=true)const{
+         F tmp;
+         if(signs){tmp.assign(v,v+n);rotate(tmp,signs);v=tmp.data();}
+-        cblas_sgemv(CblasRowMajor,CblasNoTrans,m,n,1,w.data(),n,v,1,0,out,1);
++        if(jobs) lamq_compact::gemv(small.data(),v,out,m,n,!signs,jobs);
++        else cblas_sgemv(CblasRowMajor,CblasNoTrans,m,n,1,w.data(),n,v,1,0,out,1);
+         if(round) for(int i=0;i<m;i++) out[i]=bf(out[i]);
+     }
+     F operator()(const F &v,bool round=true)const{
+@@ -252,11 +283,16 @@
+         assert(embedding.size()==2048 && h.size()==8192 && keys.size()+1==pos);
+         rms(embedding.data(),en.data(),2048);
+         F e=fe(embedding),next(8192);
+-        for(int j=0;j<8192;j+=2048){
++        for(int j=0;j<8192;j+=2048)
+             rms(&h[j],&hn[j],2048);
+-            fh.mul(&h[j],&next[j]);
++        if(fh.jobs){
++            lamq_compact::four(fh.small.data(),h.data(),next.data(),2048,2048,8);
++            for(float &v:next) v=bf(v);
++        } else {
++            for(int j=0;j<8192;j+=2048) fh.mul(&h[j],&next[j]);
++        }
++        for(int j=0;j<8192;j+=2048)
+             for(int i=0;i<2048;i++) next[j+i]=bf(next[j+i]+e[i]);
+-        }
+         F inj;
+         auto x=att.mix(next,&inj);
+         if(!features){
+--- a/decode.cpp
++++ b/decode.cpp
+@@ -38,6 +38,9 @@
+     auto group=symbol<Verify>(lib,"q4_verify_group");
+     std::unique_ptr<mtp::Predictor> draft;
+     if(depth) draft=std::make_unique<mtp::Predictor>(argv[5]);
++    if(draft) fprintf(stderr,"q4compact %zu\n",2*(draft->fe.small.size()+
++                draft->fh.small.size()+draft->q.small.size()+draft->o.small.size()));
++
+     auto model=start(argv[3],argv[4],Capacity,mode);
+     assert(model);
+     fprintf(stderr,"q4router %s\n",mode);

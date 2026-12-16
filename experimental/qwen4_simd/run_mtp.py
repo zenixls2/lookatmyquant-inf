@@ -11,7 +11,7 @@ import time
 
 from build_mtp import ARM, TOKENIZER, inputs
 from build_port import inventory, digest
-from run_port import guard, wait_for_native_memory
+from run_port import add_router_option, guard, validate_router, wait_for_native_memory
 
 FLAGS = dict(NATIVE_QWEN4_LM5_T1='1', Q4_NEON='1', Q4_RECORD_EARLY='1',
              Q4_HC3='1', Q4_BANK24='1', Q4_DRAFT_ROWS='248320', Q4_POOL='1',
@@ -99,8 +99,9 @@ def client(port_file, prompt, done):
         connection.close()
 
 
-def run(root, weights, prompt, out):
+def run(root, weights, prompt, out, router_mode='stock'):
     import hashlib
+    validate_router(router_mode)
     raw = prompt.read_bytes()
     ids = prompt_ids(raw)
     model, bundle = check(root)
@@ -127,7 +128,7 @@ def run(root, weights, prompt, out):
             try:
                 os.dup2(log.fileno(),2)
                 guard.supervise([root/'stream',lib,digest(lib),model,bundle/'shaders',weights,
-                                 port,logits], out/'guard.json')
+                                 port,logits,router_mode], out/'guard.json')
             finally:
                 os.dup2(saved,2)
                 os.close(saved)
@@ -135,6 +136,8 @@ def run(root, weights, prompt, out):
         result = pending.result()
     check(root)
     lines = (out/'worker.log').read_text().splitlines()
+    if [line for line in lines if line.startswith('q4router ')] != [f'q4router {router_mode}']:
+        raise ValueError('Worker router mode mismatch')
     counts, = [l.split()[1:] for l in lines if l.startswith('q4served ')]
     rounds, accepted, offered = map(int,counts)
     if (rounds+accepted != 127 or not 0 <= accepted <= offered <= 2*rounds
@@ -142,10 +145,10 @@ def run(root, weights, prompt, out):
             or sum(l.startswith('q4warm ') for l in lines) != 64
             or sum(l.startswith('q4bulk n=63 ') for l in lines) != 1):
         raise ValueError('Invalid verifier counters or incomplete first row')
-    result.update(rounds=rounds, accepted=accepted, offered=offered)
+    result.update(router_mode=router_mode, rounds=rounds, accepted=accepted, offered=offered)
     with (out/'result.json').open('x') as f:
         json.dump(result, f, allow_nan=False, indent=2)
-    print({k:v for k,v in result.items() if k.startswith('client_') or k in ('accepted','offered')})
+    print({k:v for k,v in result.items() if k.startswith('client_') or k in ('router_mode','accepted','offered')})
 
 
 if __name__ == '__main__':
@@ -153,6 +156,7 @@ if __name__ == '__main__':
     for name in ('build','weights','prompt','out'):
         parser.add_argument('--'+name, type=Path, required=True)
     parser.add_argument('--gpu', action='store_true', required=True)
+    add_router_option(parser)
     args = parser.parse_args()
     run(args.build.resolve(strict=True), args.weights.resolve(strict=True),
-        args.prompt.resolve(strict=True), args.out.resolve())
+        args.prompt.resolve(strict=True), args.out.resolve(), args.router_mode)

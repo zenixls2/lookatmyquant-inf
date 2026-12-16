@@ -1,3 +1,4 @@
+#include "lamq_metal.h"
 #import "native_target_roots_metal.h"
 #include "native_dense_projection_metal.h"
 #include "native_dense_dot_shader.h"
@@ -6,6 +7,8 @@
 
 static NSString *const source = @
     "#include <metal_stdlib>\nusing namespace metal;\n"
+#include "lamq_greedy.metalh"
+#include "lamq_quant.metalh"
     "struct Embed { uint tokens,V,buckets; float eps; };\n"
     "kernel void native_target_embedding("
     "device const int *ids [[buffer(0)]],device const uint *inverse [[buffer(1)]],"
@@ -25,7 +28,7 @@ static NSString *const source = @
     "threadgroup float row[2304],rotated[2304],sums[8];\n"
     "for(uint j=lane;j<2304u;j+=256u) {\n"
     " uint bit=(lm?j:2303u-j)*k,w=bit/32u,off=bit%32u;\n"
-    " uint v=codes[co+w]>>off; if(off+width>32u && w+1u<wpr) v|=codes[co+w+1u]<<(32u-off);\n"
+    " uint v=lamq_window(codes+co,wpr,w,off,width);\n"
     " v&=(1u<<width)-1u; row[j]=float(lm?levels[level+v]:luts[(fid-3u)*4096u+v])*float(scales[so]); }\n"
     "threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "for(uint step=1u;step<32u;step*=2u) { uint stride=step*72u;\n"
@@ -56,7 +59,7 @@ static NSString *const source = @
     "else { uint wpr=n*k/32u;\n"
     "for(uint col=hl;col<n;col+=16u) { uint bit=(n-1u-col)*k,w=bit/32u,off=bit%32u;\n"
     "for(uint r=0;r<4u && r0+r<m;++r) { const device uint *row=(const device uint*)codes+(ulong)(r0+r)*wpr;\n"
-    "uint v=row[w]>>off; if(off>20u && w+1u<wpr) v|=row[w+1u]<<(32u-off);\n"
+    "uint v=lamq_window(row,wpr,w,off,12u);\n"
     "acc[r]+=float(table[v&4095u])*xs[col]; } } }\n"
     "#pragma unroll\n"
     "for(uint r=0;r<4u;++r){float s=acc[r];\n"
@@ -117,7 +120,7 @@ static NSString *const source = @
     "for(uint i=0;i<3u;++i)words[i]=(words[i]>>16u)|(words[i+1u]<<16u); }\n"
     "#pragma unroll\n"
     "for(uint j=0;j<16u;++j) { const uint shift=(15u-j)*K,wi=shift/32u,off=shift%32u;\n"
-    "uint idx=words[wi]>>off;if(off>20u)idx|=words[wi+1u]<<(32u-off);\n"
+    "uint idx=lamq_window(words,4u,wi,off,12u);\n"
     "float w=table[idx&4095u];v+=w*a[j/4u][j%4u];if(Pair)v2+=w*a2[j/4u][j%4u]; } } acc[r]+=v;if(Pair)acc2[r]+=v2; } }\n"
     "#pragma unroll\n"
     "for(uint r=0;r<R;++r){float s=acc[r];\n"
@@ -184,29 +187,16 @@ static NSString *const source = @
     "device const int *order [[buffer(1)]],device float *scores [[buffer(2)]],"
     "device int *ids [[buffer(3)]],constant Head &p [[buffer(4)]],"
     "uint t [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {\n"
-    "float best=-INFINITY; uint idx=0xffffffffu;\n"
+    "LamqWinner best={-INFINITY,UINT_MAX};\n"
     "for(uint j=lane;j<p.m;j+=256u) { float s=logits[(ulong)t*p.m+j];"
-    "float v=head_softcap(s,p.cap);"
-    "if((as_type<uint>(v)&0x7f800000u)==0x7f800000u)v=INFINITY;"
-    "uint i=uint(order[p.offset+j]); if(v>best || (v==best && i<idx)){best=v;idx=i;} }\n"
-    "threadgroup float vals[8]; threadgroup uint pos[8];\n"
-    "float m=simd_max(best); uint i=simd_min(best==m?idx:0xffffffffu);\n"
-    "if((lane&31u)==0u){vals[lane/32u]=m;pos[lane/32u]=i;}\n"
-    "threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "if(lane<32u){m=lane<8u?vals[lane]:-INFINITY;i=lane<8u?pos[lane]:0xffffffffu;\n"
-    "float maximum=simd_max(m);uint index=simd_min(m==maximum?i:0xffffffffu);\n"
-    "if(lane==0u){if(p.offset && (scores[t]>maximum || (scores[t]==maximum && uint(ids[t])<index))) return;\n"
-    "scores[t]=maximum;ids[t]=(as_type<uint>(maximum)&0x7f800000u)==0x7f800000u?-1:int(index);}} }\n";
+    "best=lamq_best(best,lamq_candidate(head_softcap(s,p.cap),uint(order[p.offset+j]))); }\n"
+    "threadgroup LamqWinner partial[8];\n"
+    "best=lamq_reduce_winner<256>(best,partial,lane);\n"
+    "if(!lane){if(p.offset)best=lamq_best(best,LamqWinner{scores[t],uint(ids[t])});"
+    "scores[t]=best.score;ids[t]=int(best.token);} }\n";
 
 id<MTLLibrary> native_target_roots_library(id<MTLDevice> device, NSError **error) {
-    MTLCompileOptions *options=[MTLCompileOptions new];
-    if (@available(macOS 15.0,*)) options.mathMode=MTLMathModeSafe;
-    else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        options.fastMathEnabled=NO;
-#pragma clang diagnostic pop
-    }
+    MTLCompileOptions *options=lamq_safe_options(NO);
     return [device newLibraryWithSource:source options:options error:error];
 }
 

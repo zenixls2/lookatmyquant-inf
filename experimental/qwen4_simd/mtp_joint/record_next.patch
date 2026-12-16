@@ -1,0 +1,106 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -314,7 +314,7 @@
+ // On any failure, drain submitted commands and reject the whole group.
+ static int q4_submit_pair(id<MTLCommandQueue> queue,id<MTLCommandBuffer> shared,
+                           id<MTLCommandBuffer> routed,int submitted,int valid,
+-                          int chain,uint64_t *start,unsigned *ahead) {
++                          int chain,uint64_t *start,unsigned *ahead,int (^prepare)(void)) {
+     if (!submitted || !valid || !shared || !routed || shared==routed ||
+         shared.commandQueue!=queue || routed.commandQueue!=queue) {
+         if (submitted) [shared waitUntilCompleted];
+@@ -328,7 +328,12 @@
+     }
+     *start=q4_clock();
+     *ahead=shared.status!=MTLCommandBufferStatusCompleted;
+-    int ok=bulk_fence(routed);
++    [routed commit];
++    // Record addresses only. No GPU work on the next layer can be
++    // submitted before both status checks and route validation succeed.
++    int prepared=!prepare || prepare();
++    [routed waitUntilCompleted];
++    int ok=prepared && routed.status==MTLCommandBufferStatusCompleted;
+     [shared waitUntilCompleted];
+     return ok && shared.status==MTLCommandBufferStatusCompleted;
+ }
+@@ -374,7 +379,12 @@
+     return 1;
+ }
+ 
++typedef struct {
++    id<MTLCommandBuffer> __strong pending;
++    unsigned layer, consumed;
++} q4_record;
+ static int bulk_group(native_qwen4_decode *s,const uint32_t *tokens,unsigned first,
++    q4_record *record,
+     unsigned width,unsigned layer,bulk_carry *state,bulk_row *r,
+     bulk_inputs inputs[2][BulkWidth],unsigned n,unsigned *advanced,native_qwen4_stage *stage,
+     const native_qwen4_index *index,const native_qwen4_hot_store *store,native_qwen4_router *router) {
+@@ -414,10 +424,17 @@
+     // No GPU reader touches the stage until every read has joined.
+     uint64_t begin=q4_clock();
+     if (!native_qwen4_stage_submit(stage,keys,8*width)) return 0;
+-    cmd=[queue commandBuffer];
++    int reuse=record && record->pending;
++    cmd=reuse ? record->pending : [queue commandBuffer];
+     cb=(__bridge void *)cmd;
+     int ready=cmd!=nil;
+-    for (unsigned i=0;ready && i<width;i++)
++    if (reuse) {
++        ready=ready && record->layer==layer && cmd.commandQueue==queue &&
++            cmd.status==MTLCommandBufferStatusNotEnqueued && width==3 && !first;
++        record->pending=nil;
++        ++record->consumed;
++    }
++    for (unsigned i=0;!reuse && ready && i<width;i++)
+         ready=native_qwen4_shared_runtime_encode(d->shared,cb,layer,current[i].x,r[i].shared);
+     // Positions of this layer depend on earlier KV/GDN updates, but only
+     // the next layer uses this group's MoE outputs. Record the next
+@@ -477,7 +494,21 @@
+         int joined=native_qwen4_stage_wait(stage,actual,8*width);
+         joined_at=q4_clock();
+         int valid=ready && joined && encoded && !memcmp(ranges,actual,8*width*sizeof(*actual));
+-        if (!q4_submit_pair(queue,shared,cmd,submitted,valid,warm_pipe || s->chain,&go,&ahead)) return 0;
++        int (^prepare)(void)=nil;
++        if (record && layer>=2 && layer<39) {
++            prepare=^int(void) {
++                if (record->pending || width!=3 || first || n!=width) return 0;
++                id<MTLCommandBuffer> nextShared=[queue commandBuffer];
++                if (!nextShared) return 0;
++                for (unsigned i=0;i<width;i++)
++                    if (!native_qwen4_shared_runtime_encode(d->shared,(__bridge void *)nextShared,
++                            layer+1,current[i].x,r[i].shared)) return 0;
++                record->pending=nextShared;
++                record->layer=layer+1;
++                return 1;
++            };
++        }
++        if (!q4_submit_pair(queue,shared,cmd,submitted,valid,warm_pipe || s->chain,&go,&ahead,prepare)) return 0;
+         if (warm_pipe) ++current[0].work->pipelined;
+     } else {
+         go=q4_clock();
+@@ -637,17 +668,23 @@
+     if (s->picks) s->reuse=stage;
+     native_qwen4_cold_stats initial={0};
+     int ok=native_qwen4_stage_stats(stage,&initial) && native_qwen4_token_prefill_begin(s->b.prefix->cache,n);
++    q4_record pending={0};
++    q4_record *record=s->picks && s->chain && n==3 && getenv("Q4_RECORD_NEXT") ? &pending : NULL;
+     unsigned groups=0,advanced=0;
+     for (unsigned l=0;ok && l<40;l++) {
+         unsigned width=l==1?1:BulkWidth;
+         for (unsigned j=0;ok && j<n;j+=width) @autoreleasepool {
+             unsigned count=n-j<width ? n-j : width;
+-            ok=bulk_group(s,tokens,j,count,l,carry+j,rows,inputs,n,&advanced,stage,index,store,router);
++            ok=bulk_group(s,tokens,j,record,count,l,carry+j,rows,inputs,n,&advanced,stage,index,store,router);
+             if (!ok) fprintf(stderr,"q4bulk failure layer=%u position=%u\n",l,j);
+             ++groups;
+         }
+     }
+     native_qwen4_cold_stats stats;
++    if (record) {
++        ok=ok && !pending.pending && pending.consumed==37;
++        fprintf(stderr,"q4record_next %u %u\n",s->position,pending.consumed);
++    }
+     ok=ok && native_qwen4_stage_stats(stage,&stats) && stats.slots==expected_slots &&
+         stats.hits+stats.misses-initial.hits-initial.misses==((s->picks || s->warm)?40u:39u)*8*n &&
+         (s->picks || native_qwen4_token_prefill_finish(s->b.prefix->cache));

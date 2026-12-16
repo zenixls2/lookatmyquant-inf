@@ -1,3 +1,4 @@
+#include "lamq_metal.h"
 #import "native_stage_counters.h"
 #import "native_dense_projection_metal.h"
 #include "native_rotation_shader.h"
@@ -72,6 +73,8 @@
 
 static NSString *const source = @
     "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n"
+#include "lamq_quant.metalh"
+#include "lamq_rotation.metalh"
     "struct Rotation { uint n,p,inverse,chi[71]; };\n"
     "kernel void native_dense_rotate(device const float *raw [[buffer(0)]],"
     " device const float *signs [[buffer(1)]], device float *out [[buffer(2)]],"
@@ -234,16 +237,9 @@ static NSString *const source = @
 typedef struct { uint32_t n,p,inverse,chi[71]; } rotation_config;
 
 id<MTLLibrary> native_dense_projection_library(id<MTLDevice> device, NSError **error) {
-    MTLCompileOptions *options=[MTLCompileOptions new];
+    MTLCompileOptions *options=lamq_safe_options(NO);
     const char *fixed=getenv("NATIVE_METAL_T1_DENSE_FIXED_TRELLIS");
     if (fixed && !strcmp(fixed,"1")) options.preprocessorMacros=@{@"NDP_FIXED_TRELLIS": @1};
-    if (@available(macOS 15.0, *)) options.mathMode=MTLMathModeSafe;
-    else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        options.fastMathEnabled=NO;
-#pragma clang diagnostic pop
-    }
     return [device newLibraryWithSource:source options:options error:error];
 }
 

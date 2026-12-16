@@ -27,7 +27,8 @@ int test_clock(clockid_t id,struct timespec *t) {
     return 0;
 }
 struct native_qwen4_model { unsigned pos; };
-native_qwen4_model *native_qwen4_model_open(const char *r,const char *s,unsigned n) {
+native_qwen4_model *native_qwen4_model_open_with_router(const char *r,const char *s,unsigned n,const char *mode) {
+    if (strcmp(mode,getenv("FAST")?"fast":"stock")) return NULL;
     expected=getenv("LONG_RUN")?191:79;
     return n==expected+1 && !strcmp(r,"model") && !strcmp(s,"shaders")
         ? calloc(1,sizeof(native_qwen4_model)) : NULL;
@@ -96,6 +97,22 @@ int native_qwen4_model_close(native_qwen4_model *m) {
                     self.assertEqual(record['measured_decode_tokens'], count-1)
                     self.assertEqual(record['decode_seconds'], count-1)
                     self.assertEqual(logits.exists(), binary == self.tail)
+
+    def test_router_mode(self):
+        data = struct.pack('<64I', *range(64))
+        for i, options in enumerate([(), ('--router-mode', 'stock'),
+                                     ('--router-mode=fast', '--tokens', '16'),
+                                     ('--tokens', '16', '--router-mode', 'fast')]):
+            mode = 'stock' if i < 2 else 'fast'
+            env = {} if i < 2 else {'FAST': '1'}
+            status, report, _ = self.invoke(f'router{i}', data, *options, **env)
+            self.assertEqual(status, 0)
+            self.assertEqual(json.loads(report.read_text())['router_mode'], mode)
+        for options in [('--router-mode',), ('--router-mode=',), ('--router-mode', 'FAST'),
+                        ('--router-mode', 'auto'), ('--router-mode=fast', '--router-mode=stock')]:
+            status, report, logits = self.invoke('bad_router', data, *options)
+            self.assertEqual(status, 2)
+            self.assertFalse(report.exists() or logits.exists())
 
     def test_invalid_tokens(self):
         data = struct.pack('<64I', *range(64))

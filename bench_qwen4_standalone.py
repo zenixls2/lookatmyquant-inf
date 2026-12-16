@@ -38,7 +38,7 @@ def validate(result, expected, tokens=16):
     if not isinstance(result, dict) or result.get('standalone_native') is not True:
         raise ValueError('Expected standalone native output')
     if tokens not in (16, 128) or ids(result.get('output_ids'), tokens) != expected:
-        raise ValueError('Output differs from candidate0 token IDs')
+        raise ValueError('Output differs from reference token IDs')
     count = result.get('measured_decode_tokens')
     seconds = result.get('decode_seconds')
     if (type(count) is not int or count != tokens-1 or type(seconds) not in (int, float)
@@ -92,11 +92,16 @@ def validate_parity(directory, model):
 
 
 def run(executable, model, shaders, directory, *, parity_dir, first_logits=False,
-        tokens=16, reduce_tail=True, profile=False):
+        tokens=16, reduce_tail=True, profile=False, router_mode='stock', fast_reference=None):
     if tokens not in (16, 128) or (profile and tokens != 16):
         raise ValueError('Unsupported screen length')
     validate_parity(parity_dir, model)
-    reference = parity.load(REFERENCE)
+    if router_mode not in ('stock', 'fast') or (router_mode == 'fast') != (fast_reference is not None):
+        raise ValueError('Only fast routing requires --fast-reference with matching native IDs')
+    reference_path = fast_reference if router_mode == 'fast' else REFERENCE
+    reference = parity.load(reference_path)
+    if reference.get('router_mode', reference.get('router', 'stock')) != router_mode:
+        raise ValueError('Reference router mode mismatch')
     prompt = ids(reference['prompt_ids'], 64)
     expected = ids(reference['output_ids'][:tokens], tokens)
     # check_lane rejects qwen4_full_quality.py and qwen4_corpus_worker.py;
@@ -113,6 +118,8 @@ def run(executable, model, shaders, directory, *, parity_dir, first_logits=False
     command = [executable.absolute(), model, shaders, prompt_bin, output]
     if tokens == 128:
         command[1:1] = ['--tokens', '128']
+    if router_mode == 'fast':
+        command[1:1] = ['--router-mode', router_mode]
     if first_logits:
         command.append(logits)
     guard.supervise(command, directory / 'guard.json')
@@ -123,6 +130,8 @@ def run(executable, model, shaders, directory, *, parity_dir, first_logits=False
     memory_guard = parity.load(directory / 'guard.json')
     parity.validate_guard(memory_guard)
     result = parity.load(output)
+    if result.get('router_mode', 'stock') != router_mode:
+        raise ValueError('Decoder router mode mismatch')
     if result.get('reduce_tail') is not reduce_tail or result.get('profile_enabled') is not profile:
         raise ValueError('Unexpected compiled benchmark variant')
     tps = validate(result, expected, tokens)
@@ -130,7 +139,7 @@ def run(executable, model, shaders, directory, *, parity_dir, first_logits=False
         if (logits.stat().st_size != VOCAB * 4
                 or any(not math.isfinite(x) for x, in struct.iter_unpack('<f', logits.read_bytes()))):
             raise ValueError('Invalid first logits')
-    report = dict(reference=str(REFERENCE), prompt_ids=prompt, output_ids=expected,
+    report = dict(reference=str(reference_path), router_mode=router_mode, prompt_ids=prompt, output_ids=expected,
                   parity_dir=str(parity_dir.absolute()), model=str(model.resolve()),
                   diagnostic_only=tokens==16, memory_guard=memory_guard,
                   reduce_tail=reduce_tail, profile_enabled=profile, library_sha256=identity,
@@ -147,6 +156,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('executable', 'model', 'shaders', 'directory'):
         parser.add_argument(name, type=Path)
+    parser.add_argument('--router-mode', choices=('stock', 'fast'), default='stock')
+    parser.add_argument('--fast-reference', type=Path,
+                        help='Native fast-router JSON with router_mode, prompt_ids and output_ids')
     parser.add_argument('--first-logits', action='store_true')
     parser.add_argument('--profile', action='store_true', help='Instrumented diagnostic, no throughput credit')
     parser.add_argument('--parity-dir', required=True, type=Path,

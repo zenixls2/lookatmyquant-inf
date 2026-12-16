@@ -1,0 +1,18 @@
+// Decode aligned words in device memory or a register-resident tile.
+// Only the low 'width' bits of the result are defined. The tail of a
+// row is zero extended and never borrows bits from the next row.
+#if defined(__METAL_VERSION__) || defined(LAMQ_HOST_TEST)
+#define LAMQ_MSL(...) __VA_ARGS__
+#else
+#define LAMQ_MSL(...) #__VA_ARGS__ "\n"
+#endif
+LAMQ_MSL(
+template<typename Words>
+inline uint lamq_window(Words row, uint words, uint word, uint shift, uint width) {
+    uint value = row[word] >> shift;
+    if (shift + width > 32 && word + 1 < words)
+        value |= row[word+1] << (32-shift);
+    return value;
+}
+)
+#undef LAMQ_MSL

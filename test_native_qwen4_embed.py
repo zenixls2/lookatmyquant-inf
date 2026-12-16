@@ -116,7 +116,7 @@ class EmbeddingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, packed.open("rb") as f, \
                 mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
             exe = Path(tmp) / "serialized"
-            subprocess.run(["clang++", "-std=c++17", "-ffp-contract=off", "-x", "c++",
+            subprocess.run(["clang++", "-std=c++17", "-DLAMQ_HOST_TEST", "-I", ROOT, "-ffp-contract=off", "-x", "c++",
                             "-", "-o", exe], input=SHIM + source + MAIN, text=True, check=True)
             offsets = tensors(data)
             ids, expected = [], bytearray()

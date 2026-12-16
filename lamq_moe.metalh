@@ -1,0 +1,40 @@
+// Round every intermediate to the activation type. The caller selects
+// clipped or unclipped gate and up values independently of the sigmoid.
+#if defined(__METAL_VERSION__) || defined(LAMQ_HOST_TEST)
+#define LAMQ_MSL(...) __VA_ARGS__
+#else
+#define LAMQ_MSL(...) #__VA_ARGS__ "\n"
+#endif
+#ifndef LAMQ_HOST_TEST
+LAMQ_MSL(
+template<typename T>
+inline T lamq_sigmoid(T x) {
+    const T magnitude = T(metal::abs(float(x)));
+    const T e = T(metal::precise::exp(float(magnitude)));
+    const T y = 1 / (1 + e);
+    return x < 0 ? y : 1 - y;
+}
+
+template<typename T>
+inline T lamq_swiglu(T x, T gate, T up) {
+    const T silu = gate * lamq_sigmoid(x);
+    return silu * up;
+}
+)
+#endif
+
+// Start at the requested column of the first routed row. Each product
+// rounds before the ordered sum. The model owns the residual and output cast.
+LAMQ_MSL(
+template<uint Hidden>
+inline float lamq_mix_experts(device const float *rows, device const float *weights, uint count) {
+    _Pragma("clang fp contract(off)")
+    float total = rows[0]*weights[0] + 0.0f;
+    for (uint j = 1; j < count; ++j) {
+        float part = rows[j*Hidden]*weights[j] + 0.0f;
+        total = part + total;
+    }
+    return total;
+}
+)
+#undef LAMQ_MSL

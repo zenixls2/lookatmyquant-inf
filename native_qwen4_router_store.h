@@ -2,12 +2,23 @@
 #define NATIVE_QWEN4_ROUTER_STORE_H
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 typedef struct native_qwen4_router_store native_qwen4_router_store;
 enum { NATIVE_QWEN4_GATE_BYTES = 256 * 2048 * 2 };
+
+static inline int native_qwen4_router_mode_valid(const char *mode) {
+    return mode && (!strcmp(mode,"stock") || !strcmp(mode,"fast"));
+}
+
+/* The legacy entry points select stock. Explicit mode validates all 40
+ * gates for that mode and never substitutes another set of weights. */
+int native_qwen4_router_store_check_mode(const char *model_dir,const char *mode);
+native_qwen4_router_store *native_qwen4_router_store_create_mode(void *device,
+    const char *model_dir,const char *mode,uint64_t layer_mask,size_t budget);
 
 /* Experimental. Validate model_dir/steering.safetensors, including all 40
  * stock entries, using only its header and file size. 1 success, 0 + errno. */

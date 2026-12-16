@@ -98,7 +98,8 @@ int native_qwen4_model_reset(native_qwen4_model *m) {
     }
 }
 
-static int setup(native_qwen4_model *m,const char *root,const char *shaders,unsigned capacity) {
+static int setup(native_qwen4_model *m,const char *root,const char *shaders,unsigned capacity,
+                 const char *mode) {
     char err[1024]={0};
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr,"Qwen4 setup failed: %s: %s\n",#expr,err); return 0; } } while (0)
     m->device=MTLCreateSystemDefaultDevice();
@@ -136,7 +137,7 @@ static int setup(native_qwen4_model *m,const char *root,const char *shaders,unsi
     CHECK((m->bank=native_qwen4_hc_bank_create(m->project,root,256<<20)));
     CHECK(native_qwen4_hc_bank_bind(m->bank,w,w->tail.mix));
     CHECK((m->layers=native_qwen4_layers_init_create(device,queue,root,shaders,w,err,sizeof err)));
-    CHECK((m->experts=native_qwen4_moe_init_create(device,queue,root,shaders,w,err,sizeof err)));
+    CHECK((m->experts=native_qwen4_moe_init_create_mode(device,queue,root,shaders,mode,w,err,sizeof err)));
     CHECK(start_window(m));
     return 1;
 #undef SRC
@@ -144,6 +145,12 @@ static int setup(native_qwen4_model *m,const char *root,const char *shaders,unsi
 }
 
 native_qwen4_model *native_qwen4_model_open(const char *root,const char *shaders,unsigned capacity) {
+    return native_qwen4_model_open_with_router(root,shaders,capacity,"stock");
+}
+
+native_qwen4_model *native_qwen4_model_open_with_router(const char *root,const char *shaders,
+    unsigned capacity,const char *mode) {
+    if (!native_qwen4_router_mode_valid(mode)) return NULL;
     @autoreleasepool {
         char parent[32];
         snprintf(parent,sizeof parent,"%d",getppid());
@@ -151,7 +158,7 @@ native_qwen4_model *native_qwen4_model_open(const char *root,const char *shaders
         if (!guard || strcmp(guard,parent) || !root || !shaders || !capacity || capacity>2048)
             return NULL;
         native_qwen4_model *m=calloc(1,sizeof(*m));
-        if (m && !setup(m,root,shaders,capacity)) {
+        if (m && !setup(m,root,shaders,capacity,mode)) {
             native_qwen4_model_close(m);
             return NULL;
         }

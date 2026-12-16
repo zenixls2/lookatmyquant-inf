@@ -10,6 +10,11 @@ This is an independent experimental companion to
 [lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant).
 It does not distribute model weights.
 
+The [shared Metal operators](docs/architecture.md#shared-metal-operators)
+serve both Inkling and the experimental Qwen4 decoder. They cover gate
+projection, expert selection, activation, expert mixing, packed weight reads
+and greedy token selection.
+
 ## Features
 
 - Native packed projections, mixture-of-experts, convolution, attention, and
@@ -62,6 +67,10 @@ separate validation.
 | Model | Hugging Face download | Native support |
 |---|---|---|
 | Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB | [Download](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB) | [Experimental Qwen4 decoder](experimental/qwen4_simd/README.md) |
+
+The native Qwen4 decoder supports [stock and fast routing](experimental/qwen4_simd/README.md#router-selection).
+Stock is the default. Use `--router-mode fast` to opt into different expert
+selection, which can change the output.
 
 This Qwen checkpoint uses a different model architecture and a split
 weight format. Its opt-in Apple Silicon decoder accepts fixed-length

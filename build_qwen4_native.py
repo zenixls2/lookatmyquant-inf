@@ -75,6 +75,9 @@ def build(out, model, upstream, shaders_only, compare_tail=False, diagnostic_dum
     shaders = out / "shaders"
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         stage = Path(tmp)
+        # Keep exported .metal files independently recompilable by downstream builds.
+        for header in sorted(ROOT.glob("lamq_*.metalh")):
+            (stage / header.name).write_bytes(header.read_bytes())
         for name, text in sources(model, upstream):
             src = stage / f"{name}.metal"
             src.write_text(text)

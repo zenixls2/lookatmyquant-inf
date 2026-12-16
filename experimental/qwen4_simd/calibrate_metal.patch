@@ -1,7 +1,7 @@
 --- a/qwen4_vocab.metal
 +++ b/qwen4_vocab.metal
 @@ -16,9 +16,33 @@
-     return {best,token};
+     return lamq_reduce_winner<256>(w,partial,tid);
  }
  
 +struct Partition { Winner top; float2 mass; };
@@ -37,7 +37,7 @@
      float score=packed[inverse[token]];
 @@ -27,17 +51,43 @@
      // nonfinite. The sentinel wins both passes without a host logits scan.
-     Winner candidate=isfinite(score) ? Winner{score,token} : Winner{INFINITY,UINT_MAX};
+     Winner candidate=lamq_candidate(score,token);
      Winner w=reduce_winner(candidate,partial,tid);
 -    if (tid==0) groups[group]=w;
 +    threadgroup float2 sums[8];
@@ -54,7 +54,7 @@
      for (uint i=tid+256;i<970;i+=256) {
 -        Winner x=groups[i];
 +        Winner x=groups[i].top;
-         if (x.score>w.score || (x.score==w.score && x.token<w.token)) w=x;
+         w=lamq_best(w,x);
      }
      w=reduce_winner(w,partial,tid);
 -    if (tid==0) token[0]=int(w.token);

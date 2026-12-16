@@ -1528,7 +1528,7 @@
      if (!s || !ranges || !count || count!=s->pending) { errno=EINVAL; return 0; }
 --- a/qwen4_hc_project.metal
 +++ b/qwen4_hc_project.metal
-@@ -3,25 +3,63 @@
+@@ -3,25 +3,56 @@
  
  // runtime_mlx/qwen4/model.py @ 0abf32d8: _packed_matvec_mx, _post.
  // Format is LM bit width, 12 for RTR4, or 0 for NVFP4R.
@@ -1536,14 +1536,7 @@
 +// keeps both row writes and column reads distributed over the 32 banks.
 +inline uint hc_slot(uint i) { return i ^ ((i >> 5) & 31u); }
 +
-+template<uint Width>
-+inline float hc_simd_fwht(float v, uint lane) {
-+    for (uint h=1; h<Width; h<<=1) {
-+        float other=simd_shuffle_xor(v,h);
-+        v=(lane&h) ? other-v : v+other;
-+    }
-+    return v;
-+}
++#include "lamq_rotation.metalh"
 +
  kernel void qwen4_hc_project_rotate(device const bfloat *x [[buffer(0)]],
      device const char *signs [[buffer(1)]],device float *rot [[buffer(2)]],
@@ -1554,11 +1547,11 @@
 +    uint n=config.x, lane=tid&31u;
 +    if (!config.y) {
 +        for (uint i=tid; i<n; i+=256)
-+            rot[i]=hc_simd_fwht<16>(float(x[i])*float(signs[i&15u]),lane)*rsqrt(16.0f);
++            rot[i]=lamq_hadamard(float(x[i])*float(signs[i&15u]),lane,16u)*rsqrt(16.0f);
 +        return;
 +    }
 +    for (uint i=tid; i<n; i+=256) {
-+        float v=hc_simd_fwht<32>(float(x[i])*float(signs[i]),lane);
++        float v=lamq_hadamard(float(x[i])*float(signs[i]),lane,32u);
 +        buf[hc_slot(i)]=v;
 +    }
      threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1571,7 +1564,7 @@
 +    if (n==256) {
 +        // Four columns per SIMD group, eight entries per column.
 +        uint i=(tid>>3)+32u*(tid&7u);
-+        float v=hc_simd_fwht<8>(buf[hc_slot(i)],lane);
++        float v=lamq_hadamard(buf[hc_slot(i)],lane,8u);
 +        rot[i]=float(half(v*rsqrt(float(n))));
 +        return;
 +    }
@@ -1580,7 +1573,7 @@
 +    for (uint col=tid>>5; col<256; col+=8) {
 +        uint i=(col>>5)*1024u+lane*32u+(col&31u);
 +        uint slot=hc_slot(i);
-+        buf[slot]=hc_simd_fwht<32>(buf[slot],lane);
++        buf[slot]=lamq_hadamard(buf[slot],lane,32u);
 +    }
 +    threadgroup_barrier(mem_flags::mem_threadgroup);
 +    // The last three stages combine matching coordinates across tiles.
@@ -1716,22 +1709,13 @@
          for (uint j=0;j<4;++j) {
 --- a/qwen4_rotate.metal
 +++ b/qwen4_rotate.metal
-@@ -4,6 +4,69 @@
+@@ -4,6 +4,60 @@
  // 0abf32d8cfdf runtime_cuda/qwen4/codec.py:unpack_signs_np.
  inline float packed_sign(device const uchar *bits, uint i) {
      return (bits[i >> 3] & (1u << (i & 7))) ? 1.0f : -1.0f;
 +}
 +
-+// A thread owns positions tid and tid+256. The low five butterfly
-+// stages stay within a SIMD group. Preserve the low-minus-high order.
-+template<typename T>
-+inline T expert_hadamard32(T x, uint tid) {
-+    for (ushort h=1; h<32; h<<=1) {
-+        T other=simd_shuffle_xor(x,h);
-+        x=(tid & h) ? other-x : x+other;
-+    }
-+    return x;
-+}
++#include "lamq_rotation.metalh"
 +
 +template<typename T>
 +inline void expert_hadamard512(threadgroup T *buf, uint tid) {
@@ -1760,7 +1744,7 @@
 +    device const uchar *dn_signs=slab+dn_offsets[row];
 +    if (rotate) {
 +        for (uint i=tid; i<512; i+=256)
-+            gu[i]=expert_hadamard32(float2(input[i],input[i+512]),tid);
++            gu[i]=lamq_hadamard(float2(input[i],input[i+512]),tid,32u);
 +        expert_hadamard512(gu,tid);
 +    }
 +    for (uint i=tid; i<512; i+=256) {
@@ -1778,7 +1762,7 @@
 +        const bfloat sigmoid=x<0 ? y : 1-y;
 +        const bfloat silu=x*sigmoid;
 +        const bfloat activated=silu*bfloat(up);
-+        mid[i]=expert_hadamard32(float(activated)*packed_sign(dn_signs,i),tid);
++        mid[i]=lamq_hadamard(float(activated)*packed_sign(dn_signs,i),tid,32u);
 +    }
 +    expert_hadamard512(mid,tid);
 +    for (uint i=tid; i<512; i+=256)

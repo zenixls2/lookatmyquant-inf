@@ -1,0 +1,282 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -374,6 +374,8 @@
+     return 1;
+ }
+ 
++extern int q4_ple_start(void *,void *,unsigned);
++extern int q4_ple_record(void *,unsigned,unsigned);
+ static int bulk_group(native_qwen4_decode *s,const uint32_t *tokens,unsigned first,
+     unsigned width,unsigned layer,bulk_carry *state,bulk_row *r,
+     bulk_inputs inputs[2][BulkWidth],unsigned n,unsigned *advanced,native_qwen4_stage *stage,
+@@ -386,12 +388,13 @@
+     int overlap=layer!=1 && layer!=39;
+     unsigned bank=overlap ? (first/BulkWidth)&1u : 0;
+     bulk_inputs *current=inputs[bank];
+-    if ((!first || !overlap) && !(s->picks && layer>=3)) {
++    const int batch=s->picks && n==3 && getenv("Q4_PLE_RING");
++    if ((!first || !overlap) && !(s->picks && layer>=(batch?1:3))) {
+         id<MTLCommandBuffer> prefix=[queue commandBuffer];
+         if (!bulk_prefix(s,(__bridge void *)prefix,tokens,first,width,layer,state,current,router) ||
+             !bulk_fence(prefix) || (layer==1 && !d->finish(d->ple,1))) return 0;
+     }
+-    if (layer==1 && s->picks && !q4_checkpoint(d->ple,s->position+first+1,first,0)) return 0;
++    if (!batch && layer==1 && s->picks && !q4_checkpoint(d->ple,s->position+first+1,first,0)) return 0;
+     if (layer==39 && !s->picks && !s->warm) return 1;
+     id<MTLCommandBuffer> cmd;
+     void *cb;
+@@ -467,7 +470,14 @@
+                                            &b->scratch,b->routes,gu,dn) &&
+                 native_qwen4_reduce_encode(b->reduce,cb,b->routes,current[0].top,r[0].shared,state[0].out,1);
+         }
+-        if (encoded && s->picks && layer>=2 && layer<39)
++        if (encoded && batch && layer==0) {
++            encoded=!first && width==3 && q4_ple_start(d->ple,cb,s->position);
++            for (unsigned i=0;encoded && i<3;i++) {
++                inputs[0][i].work=inputs[0][0].work;
++                encoded=bulk_prefix(s,cb,tokens,i,1,1,state+i,inputs[0]+i,router) &&
++                        q4_ple_record(d->ple,s->position+i,i);
++            }
++        } else if (encoded && s->picks && layer>=(batch?1:2) && layer<39)
+             encoded=!first && n==width && bulk_prefix(s,cb,tokens,0,n,layer+1,state,inputs[0],router);
+     }
+     end_encode=q4_clock();
+@@ -637,15 +647,24 @@
+     if (s->picks) s->reuse=stage;
+     native_qwen4_cold_stats initial={0};
+     int ok=native_qwen4_stage_stats(stage,&initial) && native_qwen4_token_prefill_begin(s->b.prefix->cache,n);
++    extern int q4_ple_plan(void *,unsigned,const uint32_t *,unsigned);
++    extern int q4_ple_release(void *);
++    int batch=ok && s->picks && n==3 && getenv("Q4_PLE_GROUP")!=NULL;
++    if (batch && !q4_ple_plan(s->b.ple,s->position,tokens,n)) { ok=0; batch=0; }
+     unsigned groups=0,advanced=0;
+     for (unsigned l=0;ok && l<40;l++) {
+-        unsigned width=l==1?1:BulkWidth;
++        unsigned width=l==1 && !(s->picks && n==3 && getenv("Q4_PLE_RING")) ? 1 : BulkWidth;
+         for (unsigned j=0;ok && j<n;j+=width) @autoreleasepool {
+             unsigned count=n-j<width ? n-j : width;
+             ok=bulk_group(s,tokens,j,count,l,carry+j,rows,inputs,n,&advanced,stage,index,store,router);
+             if (!ok) fprintf(stderr,"q4bulk failure layer=%u position=%u\n",l,j);
+             ++groups;
+         }
++    }
++    if (batch) {
++        int consumed=q4_ple_release(s->b.ple);
++        fprintf(stderr,"q4pleread %u %u %d\n",s->position,n,consumed);
++        ok=ok && consumed;
+     }
+     native_qwen4_cold_stats stats;
+     ok=ok && native_qwen4_stage_stats(stage,&stats) && stats.slots==expected_slots &&
+--- a/native_qwen4_ple_lookup.m
++++ b/native_qwen4_ple_lookup.m
+@@ -35,6 +35,7 @@
+     __strong id<MTLBuffer> tables;
+     int index,table;
+     off_t offsets[Buckets];
++    struct Q4Fetch *batch;
+ };
+ 
+ static int open_exact(int dir,const char *name,off_t bytes) {
+@@ -104,6 +105,8 @@
+ 
+ void native_qwen4_ple_lookup_destroy(native_qwen4_ple_lookup *s) {
+     if (!s) return;
++    extern int q4_group_release(native_qwen4_ple_lookup *);
++    if (s->batch) q4_group_release(s);
+     if (s->index>=0) close(s->index);
+     if (s->table>=0) close(s->table);
+     s->tables=nil;
+@@ -167,6 +170,69 @@
+     return 0;
+ }
+ 
++// Pre-read only the logical row data. History and convolution are still
++// committed by the normal path and rolled back by the existing verifier.
++struct Q4Fetch {
++    unsigned count,next;
++    uint32_t ids[63][16];
++    PackedRow ready[63][16];
++    int status[63][16];
++    __strong dispatch_group_t pending;
++};
++
++static void q4_fetch_join(struct Q4Fetch *f) {
++    if (f && f->pending) {
++        dispatch_group_wait(f->pending,DISPATCH_TIME_FOREVER);
++        f->pending=nil;
++    }
++}
++int q4_group_release(native_qwen4_ple_lookup *s) {
++    if (!s || !s->batch) return 0;
++    struct Q4Fetch *f=s->batch;
++    q4_fetch_join(f);
++    int ok=f->next==f->count;
++    s->batch=NULL;
++    free(f);
++    return ok;
++}
++int q4_group_read(native_qwen4_ple_lookup *s,const uint32_t ids[][16],unsigned n) {
++    if (!s || s->batch || !ids || !n || n>63) return 0;
++    struct Q4Fetch *f=calloc(1,sizeof(*f));
++    if (!f) return 0;
++    f->count=n;
++    memcpy(f->ids,ids,n*sizeof(f->ids[0]));
++    f->pending=dispatch_group_create();
++    if (!f->pending) { free(f); return 0; }
++    s->batch=f;
++    dispatch_queue_t queue=dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0);
++    // Each reader owns one head across every token. Up to 16 concurrent
++    // reads and no dependency on a live token history or mutable command.
++    for (unsigned j=0;j<16;j++) {
++        dispatch_group_async(f->pending,queue,^{
++            for (unsigned i=0;i<n;i++)
++                f->status[i][j]=stage(s,f->ids[i][j],&f->ready[i][j]);
++        });
++    }
++    return 1;
++}
++static int q4_take_rows(native_qwen4_ple_lookup *s,const uint32_t ids[16],PackedRow rows[16]) {
++    struct Q4Fetch *f=s->batch;
++    if (!f) {
++        for (unsigned i=0;i<16;i++) {
++            int rc=stage(s,ids[i],&rows[i]);
++            if (rc) return rc;
++        }
++        return 0;
++    }
++    q4_fetch_join(f);
++    unsigned index=f->next;
++    if (index>=f->count || memcmp(ids,f->ids[index],sizeof(f->ids[index]))) return EINVAL;
++    for (unsigned j=0;j<16;j++) if (f->status[index][j]) return f->status[index][j];
++    memcpy(rows,f->ready[index],sizeof(f->ready[index]));
++    ++f->next;
++    return 0;
++}
++
+ int native_qwen4_ple_lookup_encode(native_qwen4_ple_lookup *s,void *command,
+     const uint32_t ids[16],void *output) {
+     if (!s || !command || !ids || !output) return 0;
+@@ -179,10 +245,8 @@
+         (out.storageMode!=MTLStorageModePrivate &&
+          (out.storageMode!=MTLStorageModeShared || !out.contents))) return 0;
+     PackedRow rows[16]={0};
+-    for (unsigned i=0;i<16;i++) {
+-        int rc=stage(s,ids[i],&rows[i]);
+-        if (rc) { errno=rc; return 0; }
+-    }
++    int rc=q4_take_rows(s,ids,rows);
++    if (rc) { errno=rc; return 0; }
+     id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+     if (!e) return 0;
+     [e setComputePipelineState:s->pipeline];
+--- a/native_qwen4_ple_runtime.m
++++ b/native_qwen4_ple_runtime.m
+@@ -2,7 +2,11 @@
+ #include "native_qwen4_ple_runtime.h"
+ #include "native_qwen4_ple_ids.h"
+ 
++#include "undo.h"
+ struct native_qwen4_ple_runtime {
++    q4_undo undo;
++    unsigned batch;
++    native_qwen4_ple_ids before;
+     native_qwen4_aux *aux;
+     native_qwen4_ple_lookup *lookup;
+     native_qwen4_ple_project *project;
+@@ -83,10 +87,19 @@
+ }
+ 
+ 
++#include "ring.inc"
+ extern int q4_ring(native_qwen4_ple_conv *,unsigned,void *,int);
+ int q4_checkpoint(void *ctx,unsigned pos,unsigned i,int restore) {
+     native_qwen4_ple_runtime *s=ctx;
+     if (!s || s->invalid || s->encoded || s->history.pending || i>=4) return 0;
++    if (s->batch) {
++        if (s->batch!=4 || !restore || i>=3 || s->saved[i].position!=pos ||
++            !q4_ple_resolve(s->conv,pos,i+1,&s->undo)) return 0;
++        s->history=s->saved[i];
++        s->batch=0;
++        fprintf(stderr,"q4ple_ring %u %u\n",pos-i-1,i+1);
++        return 1;
++    }
+     if (restore) {
+         if (s->saved[i].position!=pos || !q4_ring(s->conv,pos,s->rings[i],1)) return 0;
+         s->history=s->saved[i];
+@@ -96,3 +109,22 @@
+     }
+     return 1;
+ }
++
++extern int q4_group_release(native_qwen4_ple_lookup *);
++extern int q4_group_read(native_qwen4_ple_lookup *,const uint32_t [][16],unsigned);
++int q4_ple_plan(void *ctx,unsigned pos,const uint32_t *tokens,unsigned n) {
++    native_qwen4_ple_runtime *s=ctx;
++    if (!s || s->encoded || s->invalid || !tokens || n>63 || !n ||
++        s->history.pending || s->history.position!=pos) return 0;
++    native_qwen4_ple_ids local=s->history;
++    uint32_t ids[63][16];
++    for (unsigned i=0;i<n;i++) {
++        if (!native_qwen4_ple_ids_next(&local,pos+i,tokens[i],ids[i]) ||
++            !native_qwen4_ple_ids_finish(&local,pos+i,1)) return 0;
++    }
++    return q4_group_read(s->lookup,ids,n);
++}
++int q4_ple_release(void *ctx) {
++    native_qwen4_ple_runtime *s=ctx;
++    return s && q4_group_release(s->lookup);
++}
+--- a/native_qwen4_ple_conv.m
++++ b/native_qwen4_ple_conv.m
+@@ -10,7 +10,9 @@
+ #error "Compile native_qwen4_ple_conv.m with -fobjc-arc"
+ #endif
+ 
++#include "undo.h"
+ struct native_qwen4_ple_conv {
++    __strong id<MTLCommandBuffer> batch;
+     __strong id<MTLComputePipelineState> pipeline;
+     __strong id<MTLBuffer> history;
+     uint32_t position,pending;
+@@ -43,7 +45,7 @@
+ 
+ void native_qwen4_ple_conv_destroy(native_qwen4_ple_conv *s) {
+     if (!s) return;
+-    s->pipeline=nil;
++    s->batch=nil; s->pipeline=nil;
+     s->history=nil;
+     free(s);
+ }
+@@ -55,7 +57,9 @@
+ int native_qwen4_ple_conv_encode(native_qwen4_ple_conv *s,void *command,
+     uint32_t position,void *hidden,void *key,void *value,
+     const native_qwen4_ple_conv_weights *w) {
+-    if (!s || !command || !w || s->pending || position!=s->position ||
++    if (!s || !command || !w ||
++        (s->batch ? (s->batch!=(__bridge id<MTLCommandBuffer>)command || s->pending>=3) : s->pending!=0) ||
++        position!=s->position+s->pending ||
+         position==UINT32_MAX) return 0;
+     id<MTLDevice> dev=s->pipeline.device;
+     id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
+@@ -88,13 +92,13 @@
+     [enc setBytes:&oldest length:sizeof(oldest) atIndex:8];
+     [enc dispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(512,1,1)];
+     [enc endEncoding];
+-    s->pending=1;
++    ++s->pending;
+     return 1;
+ }
+ 
+ int native_qwen4_ple_conv_finish(native_qwen4_ple_conv *s,uint32_t position,
+     int drained,int accept) {
+-    if (!s || !s->pending || position!=s->position || drained!=1 ||
++    if (!s || s->batch || !s->pending || position!=s->position || drained!=1 ||
+         (accept!=0 && accept!=1)) return 0;
+     s->position+=accept;
+     s->pending=0;
+@@ -115,3 +119,5 @@
+     }
+     return 1;
+ }
++
++#include "conv.inc"

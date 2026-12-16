@@ -35,6 +35,9 @@ def prepare(src, simd):
         diffs.append('simd.patch')
     for diff in diffs:
         subprocess.run(['git','apply','--no-index',HERE/diff],cwd=src,check=True)
+    if not simd:
+        router = src/'qwen4_router.metal'
+        router.write_text('#define LAMQ_ROUTER_SERIAL 1\n' + router.read_text())
     return inventory(src)
 
 

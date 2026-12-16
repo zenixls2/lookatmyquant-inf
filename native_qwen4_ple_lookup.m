@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "native_qwen4_ple_lookup.h"
+#include "lamq_metal.h"
 
 #if !__has_feature(objc_arc)
 #error "Compile with -fobjc-arc"
@@ -121,27 +122,11 @@ native_qwen4_ple_lookup *native_qwen4_ple_lookup_create(void *device,const char 
         }
         NSString *text=[NSString stringWithUTF8String:source];
         if (!text.length) { errno=EINVAL; return NULL; }
-        MTLCompileOptions *opts=[MTLCompileOptions new];
-        if (@available(macOS 14.0,*)) opts.languageVersion=MTLLanguageVersion3_1;
-        else { errno=ENOTSUP; return NULL; }
-        if (@available(macOS 15.0,*)) opts.mathMode=MTLMathModeSafe;
-        else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled=NO;
-#pragma clang diagnostic pop
-        }
-        NSError *failure=nil;
-        id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
-        id<MTLFunction> fn=[lib newFunctionWithName:@"qwen4_ple_lookup"];
-        id<MTLComputePipelineState> pipeline=fn ?
-            [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
-        if (pipeline.device!=dev || pipeline.maxTotalThreadsPerThreadgroup<64) {
-            if (error && error_bytes) snprintf(error,error_bytes,"%s",
-                failure.localizedDescription.UTF8String ?: "unsupported PLE pipeline");
-            errno=ENOTSUP;
-            return NULL;
-        }
+        MTLCompileOptions *opts=lamq_safe_options(YES);
+        if (!opts) { errno=ENOTSUP; return NULL; }
+        LamqKernel kernel={@"qwen4_ple_lookup",64,0};
+        id<MTLComputePipelineState> pipeline=lamq_compile_kernel(dev,text,opts,kernel,error,error_bytes);
+        if (!pipeline) { errno=ENOTSUP; return NULL; }
         native_qwen4_ple_lookup *s=calloc(1,sizeof(*s));
         if (!s) return NULL;
         s->pipeline=pipeline;

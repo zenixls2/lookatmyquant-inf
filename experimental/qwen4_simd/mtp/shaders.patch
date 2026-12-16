@@ -471,7 +471,7 @@
 +    Winner candidate={-INFINITY,UINT_MAX};
 +    if (row<limit) {
 +        float x=packed[row];
-+        candidate=isfinite(x) ? Winner{x,token} : Winner{INFINITY,UINT_MAX};
++        candidate=lamq_candidate(x,token);
 +    }
 +    Winner w=reduce_winner(candidate,partial,tid);
 +    if (!tid) winners[g]=w;
@@ -482,7 +482,7 @@
 +    Winner w=winners[tid];
 +    for (uint i=tid+256;i<970;i+=256) {
 +        Winner t=winners[i];
-+        if (t.score>w.score || (t.score==w.score && t.token<w.token)) w=t;
++        w=lamq_best(w,t);
 +    }
 +    Winner best=reduce_winner(w,partial,tid);
 +    if (!tid) *pick=best.token;

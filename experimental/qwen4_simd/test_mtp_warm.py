@@ -52,6 +52,17 @@ class WarmTests(unittest.TestCase):
                         run.run(root,root,root,root,control)
                 self.assertEqual(dict(os.environ),before)
 
+    def test_router_forwarding(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run,'check'), patch.dict(os.environ):
+            root = Path(tmp)
+            for mode in ('stock', 'fast'):
+                with patch.object(run.run_mtp, 'run', side_effect=RuntimeError('stop')) as launch:
+                    with self.assertRaisesRegex(RuntimeError, 'stop'):
+                        run.run(root,root,root,root,joint=True,router_mode=mode)
+                    launch.assert_called_once_with(root,root,root,root,mode)
+            with self.assertRaisesRegex(ValueError, 'stock or fast'):
+                run.run(root,root,root,root,router_mode='bogus')
+
     def test_joint_commit_boundaries(self):
         serial = [f'q4vocab {pos} 9 0' for pos in range(64,190)]
         joint = [f'q4joint {pos} 4 3 {int(pos>64)} 9 0' for pos in range(64,190,3)]

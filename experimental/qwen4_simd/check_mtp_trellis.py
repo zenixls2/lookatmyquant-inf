@@ -21,6 +21,12 @@ def evidence(folder):
     if row['prompt_ids']!=runner.run_mtp.prompt_ids(prompt):
         raise ValueError('Inconsistent prompt')
     lines = (folder/'worker.log').read_text().splitlines()
+    # Archived results before router selection were always stock.
+    mode = row.get('router_mode', 'stock')
+    runner.run_mtp.validate_router(mode)
+    expected = [f'q4router {mode}'] if 'router_mode' in row else []
+    if [line for line in lines if line.startswith('q4router ')] != expected:
+        raise ValueError('Inconsistent router mode')
     runner.verify_log(lines,False)
     runner.verify_head(lines,True)
     hashes = [s.split()[1:] for s in lines if s.startswith('q4warm ')]
@@ -32,7 +38,7 @@ def evidence(folder):
             or counts[0]+counts[1]!=127
             or [s for s in lines if s.startswith('q4served ')]!=['q4served '+' '.join(map(str,counts))]):
         raise ValueError('Missing outputs or inconsistent draft counters')
-    return dict(prompt=prompt, states=hashes, logits=logits, ids=ids, counts=counts)
+    return dict(router_mode=mode, prompt=prompt, states=hashes, logits=logits, ids=ids, counts=counts)
 
 
 def compare(root,reference,candidate):

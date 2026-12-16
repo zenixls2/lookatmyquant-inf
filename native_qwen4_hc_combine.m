@@ -2,6 +2,7 @@
 #include "native_qwen4_hc_combine.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include "lamq_metal.h"
 
 #if !__has_feature(objc_arc)
 #error "Compile with -fobjc-arc"
@@ -20,16 +21,8 @@ native_qwen4_hc_combine *native_qwen4_hc_combine_create(void *device,
         NSString *text=[NSString stringWithUTF8String:source];
         if (!text.length) return NULL;
         id<MTLDevice> dev=(__bridge id<MTLDevice>)device;
-        MTLCompileOptions *opts=[MTLCompileOptions new];
-        if (@available(macOS 14.0,*)) opts.languageVersion=MTLLanguageVersion3_1;
-        else return NULL;
-        if (@available(macOS 15.0,*)) opts.mathMode=MTLMathModeSafe;
-        else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled=NO;
-#pragma clang diagnostic pop
-        }
+        MTLCompileOptions *opts=lamq_safe_options(YES);
+        if (!opts) return NULL;
         NSError *failure=nil;
         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
         NSString *names[]={@"qwen4_hc_tile",@"qwen4_hc_add",@"qwen4_hc_combine"};

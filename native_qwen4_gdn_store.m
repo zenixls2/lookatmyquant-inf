@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include "lamq_metal.h"
 
 #if !__has_feature(objc_arc)
 #error "Compile native_qwen4_gdn_store.m with -fobjc-arc"
@@ -92,26 +93,10 @@ native_qwen4_gdn_store *native_qwen4_gdn_store_create(void *device,
     @autoreleasepool {
         NSString *text=[NSString stringWithUTF8String:source];
         if (!text) { errno=EINVAL; return NULL; }
-        MTLCompileOptions *opts=[MTLCompileOptions new];
-        if (@available(macOS 15.0,*)) opts.mathMode=MTLMathModeSafe;
-        else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled=NO;
-#pragma clang diagnostic pop
-        }
-        NSError *failure=nil;
-        id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
-        id<MTLFunction> fn=[lib newFunctionWithName:@"qwen4_gdn_store"];
-        id<MTLComputePipelineState> p=fn ?
-            [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
-        if (!p || p.device!=dev || p.maxTotalThreadsPerThreadgroup<128) {
-            if (error && error_bytes)
-                snprintf(error,error_bytes,"%s",failure.localizedDescription.UTF8String ?:
-                         "unsupported GDN store pipeline");
-            errno=EINVAL;
-            return NULL;
-        }
+        MTLCompileOptions *opts=lamq_safe_options(NO);
+        LamqKernel kernel={@"qwen4_gdn_store",128,0};
+        id<MTLComputePipelineState> p=lamq_compile_kernel(dev,text,opts,kernel,error,error_bytes);
+        if (!p) { errno=EINVAL; return NULL; }
         native_qwen4_gdn_store *s=calloc(1,sizeof(*s));
         if (!s) return NULL;
         s->pipeline=p;

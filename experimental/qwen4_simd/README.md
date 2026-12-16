@@ -6,8 +6,11 @@ The C read pool stages eight routed experts in a 16 MiB buffer. It reads
 each resident-format expert directly from seven spans in the original
 files. The host records commands while the reads are pending. It commits
 only after all reads succeed and the slot assignments are verified.
-The SIMD build adds parallel top-eight selection and a rank-16 shared
-projection with 32 SIMD groups per threadgroup.
+The default router uses the [shared SIMD top-k operator](../../docs/architecture.md#shared-metal-operators).
+The SIMD build also uses a rank-16 shared projection with 32 SIMD groups
+per threadgroup. The control build enables `LAMQ_ROUTER_SERIAL` to keep
+the original serial top-eight scan for comparisons. Both arms support
+stock and fast gate weights independently of the selection algorithm.
 
 ## Build
 
@@ -44,10 +47,39 @@ rtk proxy python3 -B experimental/qwen4_simd/run_port.py --build "$BUILD" --prom
 The default arm is `simd_pair`. Use `--arm control` for the
 gathered control and `--tokens 128` for longer runs. This command
 validates the binary and shaders, requires four normal launch samples
-at least 52% free and runs under the repository's sampled watchdog.
+at least 50% free and runs under the repository's sampled watchdog.
 It saves the prompt, output IDs, first FP32 logits and guard report.
 The native time covers the intervals after the first output. It
 excludes HTTP delivery and prefill. No corpus qualification is implied.
+
+## Router selection
+
+The split checkpoint contains two sets of 40 BF16 expert gates. Each
+model loads just one set (40 MiB). Omit `--router-mode` or pass
+`--router-mode stock` for the original behavior. Pass `--router-mode fast`
+to use the alternative expert selection. This changes the generated
+sequence and can affect quality and MTP acceptance. The name does not
+guarantee higher throughput. Both modes use the same checkpoint, KV
+format, attention kernels and draft weights.
+
+Rebuild older exports before selecting a router. One new build supports
+both modes. Use a fresh output directory for each run.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/run_port.py --build "$BUILD" --prompt "$PROMPT" --tokens 128 --router-mode fast --out "$FAST_OUTPUT" --gpu
+```
+
+The same option works with `run_mtp.py` and `run_mtp_warm.py`, including
+`--joint`. It selects the target model at launch. The serial result
+(`output.json`) and streaming result (`result.json`) record `router_mode`.
+For the separate `bench_qwen4_standalone.py` parity screen in fast mode,
+supply `--fast-reference` with an independent native fast result containing
+the prompt, output IDs and router mode. Keep stock and fast references separate.
+
+In C, call `native_qwen4_model_open_with_router(root, shaders, capacity, "fast")`.
+The existing `native_qwen4_model_open` always selects stock. Reset preserves
+the selected weights. Open a new model to change modes. Unrecognized names,
+missing layers and invalid gate shapes fail without a fallback.
 
 ## Per-layer expert cache
 
@@ -493,6 +525,33 @@ from 15.9351 to 16.6935 tok/s. Total time fell from 10.1875 to
 The original MTP export's perplexity measurements do not qualify
 this build.
 
+### Optional LM5 source unrolling and weight prefetch
+
+Start with a WARM_BUILD made with `--joint`. The optional build replaces
+only the LM5 verifier source and its compiled Metal library. The existing
+launcher still selects one 8-row fragment for 2048 → 4096 and two for
+the other shapes. The four MMA steps per 32-column tile are written
+explicitly. Each activation fragment feeds both accumulators in the
+16-row path. The loop reads the next compressed tile before computing
+the current tile and handles the last tile separately within each split.
+The general prompt and single-position kernels are unchanged.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_mtp_prefetch.py --base "$WARM_BUILD" --out "$PREFETCH_BUILD"
+rtk proxy python3 -B experimental/qwen4_simd/run_mtp_warm.py --build "$PREFETCH_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$PREFETCH_OUTPUT" --gpu --joint
+rtk proxy python3 -B experimental/qwen4_simd/check_mtp_prefetch.py --base "$WARM_BUILD" --build "$PREFETCH_BUILD" --reference "$JOINT_OUTPUT" --candidate "$PREFETCH_OUTPUT"
+```
+
+Use a separate parent run with the same prompt and `--joint` for
+JOINT_OUTPUT. A three-position projection replay on M3 checked 28 real
+LM5 matrices with seeded inputs. Each candidate matched 15,261,696 FP32
+values bitwise. Median paired GPU time fell by 5.2–9.4% across the three
+shapes with prefetch. Source unrolling alone gave no consistent gain.
+In a separate four-request test with a reduced 64-slot expert cache,
+joint averaged 12.858 tok/s and prefetch averaged 12.686 tok/s. All
+128 IDs and first-step logits matched. The regular 960-slot test stopped
+under memory pressure. Keep the original joint decoder as the default.
+
 ### Stage the remaining trellis tables in threadgroup memory
 
 Use a verified WARM_BUILD built with `--joint` and a new TRELLIS_BUILD
@@ -537,3 +596,126 @@ the scalar routed path. In 320 matched samples per projection at
 compact linear layout was +0.16% for gate/up and +0.69% for down.
 That test changed traversal of distinct expert matrices. It did
 not measure a wide dense GEMM.
+
+### Optional packed cache for MTP verification
+
+The joint verifier normally reserves 24 slots in each of 40 layers,
+each as wide as the largest expert record in the entire checkpoint.
+This opt-in build rounds the largest record **in each layer** up to
+4 KiB and uses that stride for 28 slots. The 3.5–10.6 GB split uses
+1,264,320,512 bytes for 1,120 slots, down from 1,266,155,520 bytes
+for 960. Layouts exceeding the original budget fail during planning.
+Prompt staging, the worker, Metal shaders and MTP weights stay unchanged.
+
+Start from a joint build produced by the same checkout. Use fresh
+directories for PACKED_BUILD and each run. Set MODE to stock or fast.
+REFERENCE must contain a joint run using the same mode and prompt.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_mtp_packed.py --base "$WARM_BUILD" --out "$PACKED_BUILD"
+rtk proxy env Q4_PACKED_BUILD="$PACKED_BUILD" python3 -B experimental/qwen4_simd/test_mtp_packed.py
+rtk proxy python3 -B experimental/qwen4_simd/run_mtp_warm.py --build "$PACKED_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$PACKED_OUTPUT" --gpu --joint --router-mode "$MODE"
+rtk proxy python3 -B experimental/qwen4_simd/check_mtp_packed.py --base "$WARM_BUILD" --build "$PACKED_BUILD" --reference "$REFERENCE" --candidate "$PACKED_OUTPUT"
+```
+
+The M3 lab comparison on the earlier stock build measured 15.294
+versus 15.884 decode tokens/s over four requests per arm. All eight
+used the same 64 prompt IDs, 128 greedy outputs, BF16 KV, two draft
+steps and no prompt reuse. The selectable-router export separately
+matched 64 warm states, all first-token logits, output IDs and draft
+counts for each router against its own uniform-cache run. Requested
+expert bytes fell by 8.51% on stock and 11.28% on fast. These are
+reader requests, not physical SSD measurements. A single short
+sequence does not qualify corpus perplexity or long-context speed.
+
+### Optional shared command preparation
+
+For the packed joint verifier, add `--prepare-shared` to the build
+command above and prefix the corresponding run with
+`rtk proxy env Q4_RECORD_NEXT=1 python3` in place of `rtk proxy python3`.
+Use the same packed checker. It requires 37 prepared commands at each
+three-row position for this build. Leave both options off for the
+ordinary packed path.
+
+After submitting a routed command, the CPU can record the next layer's
+shared expert work using the known activation buffer addresses. It still
+waits for the previous commands to succeed and validates the router IDs
+before submitting the prepared command. Layers 3 through 39 consume
+these commands. Prompt processing and the serial tail are unchanged.
+
+On the M3 stock test with 64 input IDs and 128 greedy outputs, matched
+verification positions averaged 42.009 versus 40.924 ms per output
+interval for layers 2 through 39. Both paired trials favored preparation.
+The reader wait increased by 0.505 ms per interval. The result covers
+this part of verification only. Fast routing and full corpus quality
+remain unverified for this option.
+
+## Compact ARM64 draft worker
+
+Use this optional build on a joint export such as PACKED_BUILD. The
+worker keeps the original target library and shaders. Only the MTP
+companion changes. The checkpoint files stay unchanged on disk.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_mtp_compact.py --base "$PACKED_BUILD" --out "$COMPACT_BUILD"
+rtk proxy python3 -B experimental/qwen4_simd/run_mtp_warm.py --build "$COMPACT_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$COMPACT_OUTPUT" --gpu --joint --router-mode stock
+```
+
+Use a fresh output directory per run. Set `Q4_FULL_DRAFT=1` to use
+the original FP32 Accelerate path in the same worker. Leave the
+variable unset to enable the compact path on CPUs reporting both
+FEAT_BF16 and FEAT_FHM. Other arm64 CPUs use the FP32 path. The
+worker logs `q4compact 67108864` for compact mode and `q4compact 0`
+for FP32. This number counts the weight storage saved in bytes.
+
+The [shared NEON kernels](../../lamq_compact_gemv.hpp) process four
+output rows per input tile. The predictor keeps the embedding and
+hidden matrices in BF16 and expands the LM8 query and output weights
+to FP16. Four residual streams share each hidden matrix read. The
+remaining matrices use Accelerate. Accumulation order and rounding
+can change draft proposals. The target still verifies each proposal.
+Compare generated tokens, proposal acceptance and complete request
+times before selecting a mode.
+
+Run the CPU numerical tests on a supported Mac from the repository root.
+
+```sh
+rtk proxy xcrun clang++ -std=c++17 -O3 -fblocks -Wall -Wextra -Werror -fsanitize=undefined,bounds -fno-sanitize-recover=all test_lamq_compact.cpp -o "$TMPDIR/lamq-compact-test"
+rtk proxy "$TMPDIR/lamq-compact-test"
+```
+
+### Optional three-row PLE verification
+
+The PLE convolution updates one of ten history rows per token. The anchor
+always commits. Before a three-row target group starts, save the two
+16 KiB rows that its speculative tokens may overwrite. Encode all three
+ordered updates in the layer-zero routed command. After completion,
+restore only rejected rows and select the corresponding token history.
+The three positions share one layer-one expert submission. Serial execution
+remains the default. The overlap option also reads the 16 embedding heads
+concurrently during layer zero. Prompt processing stays unchanged.
+
+Build from the joint export with a fresh output path. This schedule and
+`--prepare-shared` both modify command recording and are mutually exclusive.
+The reference should use the same prompt, router and two-proposal policy.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_mtp_packed.py --ple-ring --base "$WARM_BUILD" --out "$RING_BUILD"
+rtk proxy env Q4_PACKED_BUILD="$RING_BUILD" python3 -B -m unittest discover -s experimental/qwen4_simd -p 'test_mtp_ring.py'
+rtk proxy env Q4_PLE_RING=1 Q4_PLE_GROUP=1 python3 -B experimental/qwen4_simd/run_mtp_warm.py --build "$RING_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$RING_OUTPUT" --gpu --joint --router-mode "$MODE"
+rtk proxy python3 -B experimental/qwen4_simd/check_mtp_ring.py --base "$WARM_BUILD" --build "$RING_BUILD" --reference "$REFERENCE" --candidate "$RING_OUTPUT" --overlap
+```
+
+To test synchronous file reads, omit Q4_PLE_GROUP and --overlap.
+Unset both environment variables to use the serial control. The flags
+are checked by presence. The ring checker validates matched outputs,
+accepted prefix lengths, successful staging, all 40 layer widths and
+expert traffic. Use the original packed checker for ordinary packed builds.
+
+On M3 the early section from the start of layer zero to the start of
+layer three averaged 1,193 ms serially and 637 ms with overlap across
+51 grouped steps of a 64+128 stock request. Mean client decode was
+16.27 and 16.73 tok/s respectively in two runs each. The individual
+rates overlapped. These results are preliminary. The first 128 code
+score records matched the archived stock run bitwise. Corpus qualification
+and a repeatable throughput gain remain open.

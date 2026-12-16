@@ -31,6 +31,9 @@ class ReduceTest(unittest.TestCase):
 #include <cassert>
 using uint = unsigned;
 using bfloat = __bf16;
+#define device
+#define LAMQ_HOST_TEST
+#include "lamq_moe.metalh"
 void reduce(const float *routes, const float *top_w, const bfloat *gated,
             bfloat *out, uint i)
 ''' + body + r'''
@@ -53,7 +56,7 @@ int main() {
 '''
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / 'probe'
-            subprocess.run(['clang++', '-std=c++17', '-O2', '-fno-fast-math',
+            subprocess.run(['clang++', '-std=c++17', '-I', ROOT, '-O2', '-fno-fast-math',
                             '-ffp-contract=off', '-x', 'c++', '-', '-o', exe],
                            input=source, text=True, check=True)
             subprocess.run([exe], check=True, timeout=30)

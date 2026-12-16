@@ -32,7 +32,7 @@
     "uint window[3]={a,b,d};\n" \
     "#pragma unroll\n" \
     "for(uint i=0;i<16u;i+=G){uint bit=(16u-i-G)*K,bw=bit/32u,off=bit%32u;\n" \
-    "uint v=window[bw]>>off;if(off>20u)v|=window[bw+1u]<<(32u-off);\n" \
+    "uint v=lamq_window(window,3u,bw,off,12u);\n" \
     "uint idx=" INDEX ";\n" WEIGHT \
     "}}}}\n"
 
@@ -69,7 +69,7 @@
     "for(uint r=0;r<4u;++r){uint window[3]={av[r],bv[r],dv[r]};\n" \
     "#pragma unroll\n" \
     "for(uint i=0;i<16u;i+=G){uint bit=(16u-i-G)*K,bw=bit/32u,off=bit%32u;\n" \
-    "uint v=window[bw]>>off;if(off>20u)v|=window[bw+1u]<<(32u-off);\n" \
+    "uint v=lamq_window(window,3u,bw,off,12u);\n" \
     "uint idx=((v&4095u)*2654435761u)>>22u;" \
     "float2 wv=float2(((threadgroup half2*)staged4)[idx]);\n#pragma unroll\n" \
     "for(uint j=0;j<2u;++j){float w=wv[j];" NDP_WINDOW_ACCUM "}\n" \
@@ -85,7 +85,7 @@
     "for(uint r=0;r<4u;++r){uint window[3]={av[r],bv[r],dv[r]};\n" \
     "#pragma unroll\n" \
     "for(uint i=0;i<16u;++i){constexpr uint j=0;uint bit=(15u-i)*K,bw=bit/32u,off=bit%32u;\n" \
-    "uint v=window[bw]>>off;if(off>20u)v|=window[bw+1u]<<(32u-off);\n" \
+    "uint v=lamq_window(window,3u,bw,off,12u);\n" \
     "float w=float(((threadgroup half*)staged4)[v&4095u]);" NDP_WINDOW_ACCUM \
     "}}}}\n"
 

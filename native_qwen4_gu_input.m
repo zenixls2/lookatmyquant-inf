@@ -3,6 +3,7 @@
 #include "native_qwen4_gu_input.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include "lamq_metal.h"
 
 #if !__has_feature(objc_arc)
 #error "Compile native_qwen4_gu_input.m with -fobjc-arc"
@@ -20,18 +21,10 @@ static native_qwen4_gu_input *create(void *device, const char *source,
         NSString *text=[NSString stringWithUTF8String:source];
         if (!text) return NULL;
         id<MTLDevice> dev=(__bridge id<MTLDevice>)device;
-        MTLCompileOptions *opts=[MTLCompileOptions new];
+        MTLCompileOptions *opts=lamq_safe_options(YES);
+        if (!opts) return NULL;
         if (width==512) opts.preprocessorMacros=@{@"QWEN4_SHARED_DOWN_INPUT":@1};
         if (width==4096) opts.preprocessorMacros=@{@"QWEN4_ATTN_OUT_INPUT":@1};
-        if (@available(macOS 14.0,*)) opts.languageVersion=MTLLanguageVersion3_1;
-        else return NULL;
-        if (@available(macOS 15.0,*)) opts.mathMode=MTLMathModeSafe;
-        else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled=NO;
-#pragma clang diagnostic pop
-        }
         NSError *failure=nil;
         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
         NSString *name=width==512?@"qwen4_shared_down_input":

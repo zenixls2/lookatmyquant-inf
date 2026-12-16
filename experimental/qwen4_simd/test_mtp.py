@@ -5,6 +5,8 @@ import time
 import unittest
 
 from run_mtp import prompt_ids, receive
+from run_port import add_router_option
+import argparse
 
 
 class Reply(list):
@@ -20,6 +22,13 @@ class ProtocolTest(unittest.TestCase):
         self.events = [dict(tokens=[i],stop=False) for i in range(128)]
         self.end = dict(stop=True,timings=dict(prompt_n=64,cache_n=0,predicted_n=128,feedback_n=127))
         self.events.append(self.end)
+
+    def test_router_option(self):
+        parser = argparse.ArgumentParser()
+        add_router_option(parser)
+        self.assertEqual(parser.parse_args([]).router_mode, 'stock')
+        for mode in ('stock', 'fast'):
+            self.assertEqual(parser.parse_args(['--router-mode', mode]).router_mode, mode)
 
     def test_prompt(self):
         ids = [0,248319]*32

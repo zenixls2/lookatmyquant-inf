@@ -1,0 +1,88 @@
+// Include directly in a Metal translation unit or inside a C string initializer.
+// No runtime filesystem lookup is needed by newLibraryWithSource.
+#ifdef __METAL_VERSION__
+#define LAMQ_MSL(...) __VA_ARGS__
+#else
+#define LAMQ_MSL(...) #__VA_ARGS__ "\n"
+#endif
+
+// Gate GEMV. A SIMD group owns Rows adjacent experts and reuses each
+// activation across them. The activation conversion, lane layout and
+// reduction tree are part of the checkpoint's numerical contract.
+// XorTree uses separately rounded products. The adjacent-column tree
+// follows the Metal compiler's safe contraction policy.
+LAMQ_MSL(
+template<uint Hidden, uint Rows, uint Items, bool XorTree,
+         typename Rounded, typename Input, typename Weight, typename Output>
+inline void lamq_gate_dot(device const Input *x, device const Weight *w,
+                          device Output *out, uint lane) {
+    static_assert(Hidden && Rows && Items && Hidden % (32 * Items) == 0, "incomplete gate tile");
+    float sums[Rows] = {};
+    for (uint base = lane * Items; base < Hidden; base += 32 * Items) {
+        _Pragma("unroll")
+        for (uint j = 0; j < Items; ++j) {
+            float a = float(Rounded(x[base+j]));
+            _Pragma("unroll")
+            for (uint r = 0; r < Rows; ++r) {
+                float b = float(w[r*Hidden+base+j]);
+                if (XorTree) {
+                    _Pragma("clang fp contract(off)")
+                    sums[r] += a*b;
+                } else {
+                    sums[r] += b*a;
+                }
+            }
+        }
+    }
+    for (ushort step = 16; step; step >>= 1) {
+        _Pragma("unroll")
+        for (uint r = 0; r < Rows; ++r)
+            sums[r] += XorTree ? simd_shuffle_xor(sums[r],step)
+                               : simd_shuffle_down(sums[r],step);
+    }
+    if (!lane)
+        for (uint r = 0; r < Rows; ++r) out[r] = Output(sums[r]);
+}
+)
+
+// Reserve zero for consumed slots. All NaNs tie below -inf, +0 and -0 tie.
+LAMQ_MSL(
+inline uint lamq_rank_key(float x) {
+    uint bits = as_type<uint>(x);
+    uint magnitude = bits & 0x7fffffffu;
+    if (magnitude > 0x7f800000u) return 1u;
+    if (!magnitude) return 0x80000000u;
+    return (bits & 0x80000000u) ? ~bits : bits ^ 0x80000000u;
+}
+
+// One SIMD group per token. Ranking keys can include a correction bias,
+// while the mixture always uses the uncorrected scores in winner order.
+template<uint Experts, uint K>
+inline void lamq_route_topk(thread uint *keys, thread const float *scores,
+                            device uint *ids, device float *weights,
+                            uint lane, bool normalize, float epsilon, float scale) {
+    static_assert(Experts && Experts % 32 == 0 && K > 0 && K <= 32, "invalid router shape");
+    float total = 0, raw = 0;
+    uint id = 0;
+    for (uint i = 0; i < K; ++i) {
+        uint row = 0, peak = keys[0];
+        _Pragma("unroll")
+        for (uint j = 1; j < Experts/32; ++j) {
+            if (keys[j] > peak) row = j;
+            peak = max(peak,keys[j]);
+        }
+        uint high = simd_max(peak);
+        uint candidate = 32*row + lane;
+        uint winner = simd_min(peak == high ? candidate : Experts);
+        float score = simd_broadcast(scores[winner/32],winner%32);
+        if (candidate == winner) keys[row] = 0;
+        if (lane == i) { id = winner; raw = score; }
+        total = score + total;
+    }
+    if (lane < K) {
+        ids[lane] = id;
+        weights[lane] = normalize ? (raw / (total + epsilon)) * scale : raw;
+    }
+}
+)
+#undef LAMQ_MSL

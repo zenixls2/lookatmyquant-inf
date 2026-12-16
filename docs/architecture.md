@@ -1,6 +1,70 @@
 # Architecture
 
-## Execution path
+## Shared Metal operators
+
+Inkling and Qwen4 compile the same operator source into their own pipelines.
+Each model still owns its checkpoint layout, tensor bindings, cache lifetime
+and order of operations. The compiler specializes the inner loops for the
+model's shape and precision. No model switch runs inside a token loop.
+
+| Shared source | Inkling | Qwen4 |
+|---|---|---|
+| [Gate projection and top-k](../lamq_router.metalh) | 2304 inputs, 128 experts, one or two rows per SIMD group, FP16 rounding | 2048 inputs, 256 experts, BF16 operands, four columns per lane |
+| [Activation and mixing](../lamq_moe.metalh) | Clipped gate and up values, FP32 output, optional fused convolution | BF16 intermediates and an extra BF16 rounding before adding the shared branch |
+| [SIMD Hadamard rotation](../lamq_rotation.metalh) | Router, dense and packed expert rotations | Optimized HC projection and fused expert rotations in the SIMD build |
+| [Packed bit windows](../lamq_quant.metalh) | Embedding, vocabulary head and dense projections | Embedding and vocabulary head |
+| [Greedy reduction](../lamq_greedy.metalh) | Reduce each bucket after softcapping, then merge winners | Restore vocabulary order and reduce twice, also used for MTP proposals |
+| [Metal backend](../lamq_metal.h) | Pipeline creation for the packed MoE region and safe math for dense and vocabulary kernels | Safe compilation options, kernel requirements and tracked buffer dispatch |
+
+For example, the router assigns each lane experts spaced 32 apart. The
+winning key comes from a SIMD maximum. A SIMD minimum breaks ties by
+expert ID. Inkling ranks the sigmoid score plus a bias, then weights the
+winner with the original sigmoid score. Qwen4 ranks the rounded softmax
+probabilities and can skip renormalization. Keeping keys separate from
+scores lets both models use the same selector. An optimization to that
+selector reaches the two models on the next rebuild.
+
+The rotation helper handles aligned groups of 1, 2, 4, 8, 16 or 32 lanes.
+Each stage exchanges values with a neighboring lane. The lower lane adds
+the two values and the upper lane subtracts the higher value from the lower
+one. Inkling uses a scalar per lane. Qwen4 also passes pairs and groups
+of four floats through the same code. Each caller controls the layout for
+larger transforms, sign bits and normalization.
+
+### Adding a model
+
+1. Map checkpoint tensors into the model's graph. Specify the data type,
+   packed row layout, output rounding and dispatch grid for each operation.
+   Reuse an existing operator wherever those contracts agree.
+2. Include the relevant `lamq_*.metalh` file in a thin Metal entry point.
+   For instance, `lamq_route_topk<64,4>` takes two keys and two scores per
+   lane for a 64-expert, four-winner layer. Each token uses one 32-lane
+   SIMD group for selection. The [compile fixture](../test_lamq_ops.py)
+   exercises this third geometry without a checkpoint or a new runtime.
+3. Use `lamq_shader_source` for runtime source compilation or include the
+   same header directly in a C string initializer. The offline builder
+   ships the headers alongside the Metal files. Register new shared headers
+   in [the runtime include table](../lamq_shader_source.h). Update the
+   affected hashes in `experimental/qwen4_simd/inputs.json` for isolated
+   Qwen4 builds. Existing binaries retain their previous kernels.
+4. Describe the pipeline's thread count and SIMD width with `LamqKernel`.
+   Use `lamq_encode_tracked` for disjoint whole buffers with no offsets.
+   Keep specialized encoding for subranges, aliased buffers, barriers,
+   fused stages or custom cache transactions.
+5. Test the scalar numerical contract, compile the embedded and offline
+   shaders, then compare generated IDs against the model's own reference.
+   Keep benchmarks separate for different router weights and cache policies.
+
+Run the CPU and offline Metal tests with `python3 -B test_lamq_ops.py`.
+On an idle Apple GPU, add `--gpu` to compare the SIMD and serial selectors
+and exercise both Inkling row schedules. The full Inkling vocabulary fixture
+is available through `python3 -B test_native_target_roots_metal.py --gpu`.
+
+The shared window reader handles bounded word reads. Specialized trellis
+tiles, complete attention kernels, the Qwen4 verifier and the Inkling loop
+scheduler still have separate implementations.
+
+## Inkling execution path
 
 | Component | Entry points |
 |---|---|

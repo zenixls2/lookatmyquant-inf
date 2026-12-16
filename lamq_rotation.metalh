@@ -1,0 +1,18 @@
+// Each aligned power-of-two subset of a SIMD group owns one transform.
+// The high lane computes low - high. Keep that order for every component.
+#if defined(__METAL_VERSION__) || defined(LAMQ_HOST_TEST)
+#define LAMQ_MSL(...) __VA_ARGS__
+#else
+#define LAMQ_MSL(...) #__VA_ARGS__ "\n"
+#endif
+LAMQ_MSL(
+template<typename T>
+inline T lamq_hadamard(T value, uint lane, uint width) {
+    for (uint h=1; h<width; h<<=1) {
+        T peer=simd_shuffle_xor(value,h);
+        value=(lane & h) ? peer-value : value+peer;
+    }
+    return value;
+}
+)
+#undef LAMQ_MSL

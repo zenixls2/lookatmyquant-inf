@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
+#include "lamq_quant.metalh"
 
 // Pinned payload-relative offsets, in head_meta order after b0.
 struct HeadBucket { uint first, codes, scales, signs, lut, bits; };
@@ -75,8 +76,7 @@ inline uint head_index(device const uchar *p,uint bits,uint i) {
     }
     uint pos=(2047-i)*bits, w=pos>>5, shift=pos&31;
     device const uint *words=(device const uint *)p;
-    uint v=words[w]>>shift;
-    if (shift>20 && w+1<bits*64) v|=words[w+1]<<(32-shift);
+    uint v=lamq_window(words,bits*64,w,shift,12);
     return v&4095;
 }
 

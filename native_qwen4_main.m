@@ -43,17 +43,33 @@ static int run(native_qwen4_model *m,const uint32_t *prompt,uint32_t *ids,
 int main(int argc,char **argv) {
     unsigned outputs=16;
     const char *program=argv[0];
-    if (argc>1 && !strcmp(argv[1],"--tokens")) {
-        if (argc<3 || (strcmp(argv[2],"16") && strcmp(argv[2],"128"))) {
-            fprintf(stderr,"--tokens requires 16 or 128\n");
+    const char *mode="stock";
+    int seen_tokens=0,seen_mode=0;
+    while (argc>1 && !strncmp(argv[1],"--",2)) {
+        if (!strcmp(argv[1],"--tokens") && !seen_tokens && argc>=3 &&
+            (!strcmp(argv[2],"16") || !strcmp(argv[2],"128"))) {
+            outputs=(unsigned)atoi(argv[2]);
+            seen_tokens=1;
+            argc-=2;
+            argv+=2;
+        } else if (!seen_mode && ((!strcmp(argv[1],"--router-mode") && argc>=3) ||
+                                  !strncmp(argv[1],"--router-mode=",14))) {
+            int count=argv[1][13]=='=' ? 1 : 2;
+            mode=count==1 ? argv[1]+14 : argv[2];
+            if (strcmp(mode,"stock") && strcmp(mode,"fast")) {
+                fprintf(stderr,"--router-mode requires stock or fast\n");
+                return 2;
+            }
+            seen_mode=1;
+            argc-=count;
+            argv+=count;
+        } else {
+            fprintf(stderr,"Invalid or repeated option %s\n",argv[1]);
             return 2;
         }
-        outputs=(unsigned)atoi(argv[2]);
-        argc-=2;
-        argv+=2;
     }
     if (argc!=5 && argc!=6) {
-        fprintf(stderr,"usage: %s [--tokens 16|128] MODEL SHADERS PROMPT_BIN OUTPUT_JSON [FIRST_LOGITS_BIN]\n",program);
+        fprintf(stderr,"usage: %s [--tokens 16|128] [--router-mode stock|fast] MODEL SHADERS PROMPT_BIN OUTPUT_JSON [FIRST_LOGITS_BIN]\n",program);
         return 2;
     }
     uint32_t prompt[Prompt],ids[MaxOutputs];
@@ -65,7 +81,7 @@ int main(int argc,char **argv) {
     float *logits=argc==6?malloc(Vocab*sizeof(float)):NULL;
     if (argc==6 && !logits) return 1;
     double seconds=0;
-    native_qwen4_model *m=native_qwen4_model_open(argv[1],argv[2],Prompt+outputs);
+    native_qwen4_model *m=native_qwen4_model_open_with_router(argv[1],argv[2],Prompt+outputs,mode);
     ok=m && run(m,prompt,ids,outputs,&seconds,logits);
     if (!native_qwen4_model_close(m)) ok=0;
     if (ok && logits) {
@@ -86,9 +102,9 @@ int main(int argc,char **argv) {
     f=fopen(argv[4],"wx");
     if (!f) return 1;
     fprintf(f,"{\"standalone_native\":true,\"reduce_tail\":%s,\"profile_enabled\":%s,"
-              "\"measured_decode_tokens\":%u,\"decode_seconds\":%.17g,\"output_ids\":[",
+              "\"router_mode\":\"%s\",\"measured_decode_tokens\":%u,\"decode_seconds\":%.17g,\"output_ids\":[",
               NATIVE_QWEN4_T1_REDUCE_TAIL?"true":"false",
-              NATIVE_QWEN4_PROFILE?"true":"false",outputs-1,seconds);
+              NATIVE_QWEN4_PROFILE?"true":"false",mode,outputs-1,seconds);
     for (unsigned i=0;i<outputs;i++) fprintf(f,"%s%u",i?",":"",ids[i]);
     fputs("]}\n",f);
     ok=!ferror(f);

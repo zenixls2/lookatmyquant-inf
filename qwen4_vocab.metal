@@ -1,19 +1,11 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct Winner { float score; uint token; };
+#include "lamq_greedy.metalh"
+using Winner = LamqWinner;
 
-// Both passes use 8 SIMD groups. Resolve ties in vocabulary order at
-// every level, including across lanes with non-contiguous candidates.
 inline Winner reduce_winner(Winner w,threadgroup Winner *partial,uint tid) {
-    float best=simd_max(w.score);
-    uint token=simd_min(w.score==best ? w.token : UINT_MAX);
-    if (tid%32==0) partial[tid/32]={best,token};
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    w=partial[tid%8];
-    best=simd_max(w.score);
-    token=simd_min(w.score==best ? w.token : UINT_MAX);
-    return {best,token};
+    return lamq_reduce_winner<256>(w,partial,tid);
 }
 
 kernel void qwen4_vocab_permute(device const float *packed [[buffer(0)]],
@@ -25,7 +17,7 @@ kernel void qwen4_vocab_permute(device const float *packed [[buffer(0)]],
     logits[token]=score;
     // Reject the entire step before committing KV/PLE if any score is
     // nonfinite. The sentinel wins both passes without a host logits scan.
-    Winner candidate=isfinite(score) ? Winner{score,token} : Winner{INFINITY,UINT_MAX};
+    Winner candidate=lamq_candidate(score,token);
     Winner w=reduce_winner(candidate,partial,tid);
     if (tid==0) groups[group]=w;
 }
@@ -36,7 +28,7 @@ kernel void qwen4_vocab_greedy(device const Winner *groups [[buffer(0)]],
     Winner w=groups[tid];
     for (uint i=tid+256;i<970;i+=256) {
         Winner x=groups[i];
-        if (x.score>w.score || (x.score==w.score && x.token<w.token)) w=x;
+        w=lamq_best(w,x);
     }
     w=reduce_winner(w,partial,tid);
     if (tid==0) token[0]=int(w.token);

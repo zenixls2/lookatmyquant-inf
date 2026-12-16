@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "native_qwen4_project.h"
+#include "lamq_metal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #if !__has_feature(objc_arc)
@@ -27,14 +28,7 @@ native_qwen4_project *native_qwen4_project_create(void *device,
         NSString *text=[NSString stringWithUTF8String:source];
         if (!text) return NULL;
         NSError *failure=nil;
-        MTLCompileOptions *options=[MTLCompileOptions new];
-        if (@available(macOS 15.0, *)) options.mathMode=MTLMathModeSafe;
-        else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            options.fastMathEnabled=NO;
-#pragma clang diagnostic pop
-        }
+        MTLCompileOptions *options=lamq_safe_options(NO);
         id<MTLLibrary> library=[(__bridge id<MTLDevice>)device
             newLibraryWithSource:text options:options error:&failure];
         id<MTLFunction> function=[library newFunctionWithName:@"qwen4_project"];

@@ -5,6 +5,7 @@
 #include "packed_expert_metal_sources.h"
 #include "packed_expert_pair_plan.h"
 #include "native_router_metal_shader.h"
+#include "lamq_metal.h"
 #include "packed_moe_region_shader.h"
 #include "packed_moe_matrix_shader.h"
 #include "native_moe_t1_shader.h"
@@ -70,17 +71,13 @@
 
 static NSArray *compile_set(id<MTLDevice> device, const char *source,
                             NSArray *names, BOOL safe, NSUInteger threads) {
-    MTLCompileOptions *options=[MTLCompileOptions new];
-    if (safe) options.mathMode=MTLMathModeSafe;
+    MTLCompileOptions *options=safe ? lamq_safe_options(NO) : [MTLCompileOptions new];
     id<MTLLibrary> lib=[device newLibraryWithSource:@(source) options:options error:NULL];
     if (!lib) return nil;
     NSMutableArray *result=[NSMutableArray array];
     for (NSString *name in names) {
-        id<MTLFunction> fn=[lib newFunctionWithName:name];
-        if (!fn) return nil;
-        id<MTLComputePipelineState> p=[device newComputePipelineStateWithFunction:fn error:NULL];
-        if (!p || p.threadExecutionWidth!=32 || p.maxTotalThreadsPerThreadgroup<threads ||
-            p.staticThreadgroupMemoryLength>device.maxThreadgroupMemoryLength) return nil;
+        id<MTLComputePipelineState> p=lamq_pipeline(device,lib,(LamqKernel){name,threads,32},NULL);
+        if (!p || p.staticThreadgroupMemoryLength>device.maxThreadgroupMemoryLength) return nil;
         [result addObject:p];
     }
     return result;

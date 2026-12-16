@@ -20,9 +20,7 @@
     "for(uint tile=tid/lanes;tile<p*(rows/lanes);tile+=" GROUP "/lanes) {\n" \
     " uint row=(tile/p)*lanes+lane, col=tile%p, j=row*p+col;\n" \
     " float v=" LOAD ";\n" \
-    " for(uint h=1u;h<lanes;h*=2u) {\n" \
-    "  float o=simd_shuffle_xor(v,h); v=(lane&h)?o-v:v+o;\n" \
-    " }\n" \
+    " v=lamq_hadamard(v,lane,lanes);\n" \
     " a[row*stride+col]=v;\n" \
     "}\n" \
     "threadgroup_barrier(mem_flags::mem_threadgroup);\n" \

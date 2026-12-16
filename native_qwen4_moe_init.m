@@ -151,10 +151,15 @@ int native_qwen4_moe_init_destroy(native_qwen4_moe_init *s) {
 
 native_qwen4_moe_init *native_qwen4_moe_init_create(void *device,void *queue,
     const char *root,const char *shaders,native_qwen4_workspace *w,char *err,size_t n) {
+    return native_qwen4_moe_init_create_mode(device,queue,root,shaders,"stock",w,err,n);
+}
+
+native_qwen4_moe_init *native_qwen4_moe_init_create_mode(void *device,void *queue,
+    const char *root,const char *shaders,const char *mode,native_qwen4_workspace *w,char *err,size_t n) {
     @autoreleasepool {
         if (err && n) snprintf(err,n,"invalid MoE arguments or occupied workspace");
         id<MTLDevice> dev=(__bridge id<MTLDevice>)device;
-        if (!dev || !queue || !root || !shaders || !w || !w->batch.hot || !w->batch.cold ||
+        if (!native_qwen4_router_mode_valid(mode) || !dev || !queue || !root || !shaders || !w || !w->batch.hot || !w->batch.cold ||
             w->decode.moe || w->decode.router || w->batch.chain || w->batch.gu_input ||
             w->batch.reduce || (w->decode.queue && w->decode.queue!=queue) ||
             ((__bridge id<MTLCommandQueue>)queue).device!=dev) {
@@ -188,7 +193,7 @@ native_qwen4_moe_init *native_qwen4_moe_init_create(void *device,void *queue,
         native_qwen4_hot_index_destroy(hot);
         if (!s->hot) goto fail;
         failure="cannot load router gates";
-        s->gates=native_qwen4_router_store_create(device,root,(UINT64_C(1)<<Layers)-1,
+        s->gates=native_qwen4_router_store_create_mode(device,root,mode,(UINT64_C(1)<<Layers)-1,
                                                   Layers*NATIVE_QWEN4_GATE_BYTES);
         if (!s->gates) goto fail;
         failure="cannot create routed MoE cold stage";

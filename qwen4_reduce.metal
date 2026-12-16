@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
+#include "lamq_moe.metalh"
 
 // 0abf32d8cfdf runtime_mlx/qwen4/model.py:205-207, 1024-33, 1055-63.
 // MLX v0.32.5 compile.cpp:is_fusable excludes Reduce, so products round
@@ -14,13 +15,7 @@ kernel void qwen4_reduce(device const float *routes [[buffer(0)]],
 #pragma clang fp contract(off)
     const uint first = (i / 2048) * 8;
     const uint col = i % 2048;
-    float total = 0.0f;
-    for (uint j = 0; j < 8; ++j) {
-        const uint slot = first + j;
-        const float product = routes[slot * 2048 + col] * top_w[slot];
-        const float partial = product + 0.0f;
-        total = j == 0 ? partial : partial + total;
-    }
+    float total = lamq_mix_experts<2048>(routes+first*2048+col,top_w+first,8);
     const bfloat routed = bfloat(total);
     out[i] = bfloat(float(routed) + float(gated[i]));
 }

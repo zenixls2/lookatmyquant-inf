@@ -2,6 +2,10 @@
 #define NATIVE_QWEN4_MODEL_H
 #include <stdint.h>
 typedef struct native_qwen4_model native_qwen4_model;
+/* Choose "stock" or "fast" once at open. Reset keeps the same router.
+ * The original open function defaults to "stock". */
+native_qwen4_model *native_qwen4_model_open_with_router(const char *root,const char *shaders,
+    unsigned capacity,const char *router_mode);
 /* Single sequence, serial, short-context T1. A failed close retains ownership. */
 native_qwen4_model *native_qwen4_model_open(const char *root,const char *shaders,unsigned capacity);
 int native_qwen4_model_step(native_qwen4_model *model,unsigned position,uint32_t input,

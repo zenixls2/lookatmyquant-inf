@@ -45,7 +45,7 @@ def verify_head(lines,joint):
         raise ValueError('Incomplete verification log')
 
 
-def run(root,weights,prompt,out,control=False,joint=False):
+def run(root,weights,prompt,out,control=False,joint=False,router_mode='stock'):
     check(root,joint)
     previous = dict(os.environ)
     try:
@@ -57,7 +57,7 @@ def run(root,weights,prompt,out,control=False,joint=False):
                 os.environ.pop(name,None)
             else:
                 os.environ[name] = '1'
-        run_mtp.run(root,weights,prompt,out)
+        run_mtp.run(root,weights,prompt,out,router_mode)
     finally:
         for name in (*FEATURES,*run_mtp.FLAGS,'Q4_VERIFY_ROWS','Q4_JOINT_HEAD'):
             if name in previous:
@@ -77,6 +77,7 @@ if __name__=='__main__':
     parser.add_argument('--gpu',action='store_true',required=True)
     parser.add_argument('--control',action='store_true',help='Run the original MTP prompt on this binary')
     parser.add_argument('--joint',action='store_true',help='Enable the four-row joint verifier on a compatible build')
+    run_mtp.add_router_option(parser)
     args=parser.parse_args()
     run(args.build.resolve(strict=True),args.weights.resolve(strict=True),
-        args.prompt.resolve(strict=True),args.out.resolve(),args.control,args.joint)
+        args.prompt.resolve(strict=True),args.out.resolve(),args.control,args.joint,args.router_mode)

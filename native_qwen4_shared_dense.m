@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "lamq_metal.h"
 
 #if !__has_feature(objc_arc)
 #error "Compile native_qwen4_shared_dense.m with -fobjc-arc"
@@ -47,18 +48,10 @@ native_qwen4_shared_dense *native_qwen4_shared_dense_create(void *device,
             return NULL;
         }
         id<MTLDevice> dev=(__bridge id<MTLDevice>)device;
-        MTLCompileOptions *opts=[MTLCompileOptions new];
-        if (@available(macOS 14.0,*)) opts.languageVersion=MTLLanguageVersion3_1;
-        else {
+        MTLCompileOptions *opts=lamq_safe_options(YES);
+        if (!opts) {
             if (error && error_bytes) snprintf(error,error_bytes,"Metal 3.1 required");
             return NULL;
-        }
-        if (@available(macOS 15.0,*)) opts.mathMode=MTLMathModeSafe;
-        else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled=NO;
-#pragma clang diagnostic pop
         }
         NSError *failure=nil;
         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];

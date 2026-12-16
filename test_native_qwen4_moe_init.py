@@ -56,8 +56,9 @@ native_qwen4_hot_store *native_qwen4_hot_store_create(void *d,const native_qwen4
     assert(d && i && n==40 && budget>=(1u<<30)); return own();
 }
 void native_qwen4_hot_store_destroy(native_qwen4_hot_store *s) { drop(s); }
-native_qwen4_router_store *native_qwen4_router_store_create(void *d,const char *root,
+native_qwen4_router_store *native_qwen4_router_store_create_mode(void *d,const char *root,const char *mode,
         uint64_t mask,size_t budget) {
+    assert(!strcmp(mode,fail_stage?"stock":"fast"));
     assert(d && root && mask==0xffffffffffULL && budget==40*NATIVE_QWEN4_GATE_BYTES);
     return own();
 }
@@ -85,7 +86,7 @@ int main(int argc,char **argv) {
         assert(strstr(error,argv[2]));
         if (strcmp(argv[2],"cold stage")) return 0;
         fail_stage=0;
-        native_qwen4_moe_init *s=native_qwen4_moe_init_create(d,d,argv[1],argv[1],&w,error,sizeof(error));
+        native_qwen4_moe_init *s=native_qwen4_moe_init_create_mode(d,d,argv[1],argv[1],"fast",&w,error,sizeof(error));
         assert(s && !*error && w.decode.queue==d && w.decode.router && w.decode.moe);
         assert(w.batch.hot==arenas && w.batch.cold==arenas+1 && w.batch.gu_input && w.batch.reduce);
         const native_qwen4_cold_chain *c=w.batch.chain;

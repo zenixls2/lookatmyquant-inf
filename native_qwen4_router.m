@@ -3,6 +3,8 @@
 #include "native_qwen4_router.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include "lamq_metal.h"
+#include "lamq_shader_source.h"
 
 #if !__has_feature(objc_arc)
 #error "Compile native_qwen4_router.m with -fobjc-arc"
@@ -16,30 +18,20 @@ native_qwen4_router *native_qwen4_router_create(void *device, const char *source
     char *error, size_t error_bytes) {
     @autoreleasepool {
         if (!device || !source) return NULL;
-        NSString *text=[NSString stringWithUTF8String:source];
+        NSString *text=lamq_shader_source(source);
         if (!text.length) return NULL;
         id<MTLDevice> dev=(__bridge id<MTLDevice>)device;
-        MTLCompileOptions *opts=[MTLCompileOptions new];
-        if (@available(macOS 14.0,*)) opts.languageVersion=MTLLanguageVersion3_1;
-        else return NULL;
-        if (@available(macOS 15.0,*)) opts.mathMode=MTLMathModeSafe;
-        else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled=NO;
-#pragma clang diagnostic pop
-        }
+        MTLCompileOptions *opts=lamq_safe_options(YES);
+        if (!opts) return NULL;
         NSError *failure=nil;
         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
-        NSString *names[]={@"qwen4_router_dot",@"qwen4_router_softmax"};
+        LamqKernel kernels[]={{@"qwen4_router_dot",128,32},{@"qwen4_router_softmax",64,32}};
         id<MTLComputePipelineState> ps[2];
         for (unsigned i=0;i<2;++i) {
-            id<MTLFunction> fn=[lib newFunctionWithName:names[i]];
-            ps[i]=fn ? [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
-            if (!ps[i] || ps[i].threadExecutionWidth!=32 ||
-                ps[i].maxTotalThreadsPerThreadgroup<(i ? 64u : 128u)) {
+            ps[i]=lamq_pipeline(dev,lib,kernels[i],&failure);
+            if (!ps[i]) {
                 if (error && error_bytes)
-                    snprintf(error,error_bytes,"%s: %s",names[i].UTF8String,
+                    snprintf(error,error_bytes,"%s: %s",kernels[i].name.UTF8String,
                              failure.localizedDescription.UTF8String ?: "unsupported pipeline");
                 return NULL;
             }
@@ -57,10 +49,6 @@ void native_qwen4_router_destroy(native_qwen4_router *s) {
     free(s);
 }
 
-static int overlap(uint64_t a,uint64_t b,size_t na,size_t nb) {
-    return a && b && (a<b ? b-a<na : a-b<nb);
-}
-
 int native_qwen4_router_encode(native_qwen4_router *s, void *command,
     void *x, void *gate, void *logits, void *probs, void *ids, void *top_w,
     int norm_topk_prob) {
@@ -70,25 +58,11 @@ int native_qwen4_router_encode(native_qwen4_router *s, void *command,
     if (cb.device!=dev || cb.status!=MTLCommandBufferStatusNotEnqueued) return 0;
     void *args[]={x,gate,logits,probs,ids,top_w};
     const size_t bytes[]={2048*2,256*2048*2,256*4,256*4,8*4,8*4};
-    id<MTLBuffer> b[6];
-    uint64_t host[6]={0},gpu[6]={0};
-    for (unsigned i=0;i<6;++i) {
-        b[i]=(__bridge id<MTLBuffer>)args[i];
-        if (!b[i] || b[i].device!=dev || b[i].length<bytes[i] ||
-            b[i].hazardTrackingMode!=MTLHazardTrackingModeTracked) return 0;
-        if (@available(macOS 13.0,*)) gpu[i]=b[i].gpuAddress;
-        if (b[i].storageMode==MTLStorageModeShared) {
-            host[i]=(uintptr_t)b[i].contents;
-            if (!host[i]) return 0;
-        } else if (b[i].storageMode!=MTLStorageModePrivate) return 0;
-        for (unsigned j=0;j<i;++j)
-            if (b[i]==b[j] || overlap(host[i],host[j],b[i].length,b[j].length) ||
-                overlap(gpu[i],gpu[j],b[i].length,b[j].length)) return 0;
-    }
+    if (!lamq_validate_buffers(dev,args,bytes,6)) return 0;
     id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
     if (!enc) return 0;
     [enc setComputePipelineState:s->dot];
-    for (unsigned i=0;i<6;++i) [enc setBuffer:b[i] offset:0 atIndex:i];
+    lamq_bind(enc,args,6);
     [enc dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     [enc setComputePipelineState:s->softmax];

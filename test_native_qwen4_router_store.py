@@ -76,7 +76,16 @@ int main(int argc,char **argv) {
         return 0;
     }
     assert(native_qwen4_router_store_check(root));
-    if (!strcmp(argv[2],"installed")) return 0;
+    assert(!native_qwen4_router_store_check_mode(root,"other"));
+    assert(!native_qwen4_router_store_check_mode(root,NULL));
+    if (!strcmp(argv[2],"missing_fast")) {
+        assert(!native_qwen4_router_store_check_mode(root,"fast"));
+        return 0;
+    }
+    if (!strcmp(argv[2],"installed")) {
+        assert(native_qwen4_router_store_check_mode(root,"fast"));
+        return 0;
+    }
     @autoreleasepool {
         Device *d=[Device new];
         void *dev=(__bridge void *)d;
@@ -110,6 +119,22 @@ int main(int argc,char **argv) {
         }
         native_qwen4_router_store_destroy(s);
         assert(!live && allocations==6);
+        if (!strcmp(argv[2],"both")) {
+            assert(native_qwen4_router_store_check_mode(root,"fast"));
+            assert(!native_qwen4_router_store_create_mode(dev,root,"fast",mask,2*n-1) && errno==EFBIG);
+            assert(!native_qwen4_router_store_create_mode(dev,root,"other",mask,2*n) && errno==EINVAL);
+            allow_payload=YES;
+            s=native_qwen4_router_store_create_mode(dev,root,"fast",mask,2*n);
+            assert(s && live==2 && payloads==6 && allocations==8);
+            for (unsigned i=0;i<40;i+=39) {
+                void *p=native_qwen4_router_store_layer(s,i);
+                assert(p);
+                uint8_t *src=[(__bridge Buffer *)p contents];
+                assert(src[0]==i+100 && src[n-1]==i+100);
+            }
+            native_qwen4_router_store_destroy(s);
+            assert(!live);
+        }
     }
     return 0;
 }
@@ -142,15 +167,34 @@ class RouterStoreTests(unittest.TestCase):
         with (self.root / "steering.safetensors").open("wb") as f:
             f.write(len(raw).to_bytes(8, "little") + raw)
             start = f.tell()
-            f.truncate(start + 40*GATE + 8 + delta)
-            if mode == "mock":
+            count = 80 if isinstance(directory, dict) and len(directory) == 81 else 40
+            f.truncate(start + count*GATE + 8 + delta)
+            if mode in ("mock", "both"):
                 for i in (0, 39):
                     f.seek(start + (39-i)*GATE)
                     f.write(bytes([i+1])*GATE)
+                    if mode == "both":
+                        f.seek(start + 40*GATE + 8 + i*GATE)
+                        f.write(bytes([i+100])*GATE)
         subprocess.run([self.exe, self.root, mode], check=True)
 
     def test_selected_layers_and_budget(self):
         self.fixture(self.directory, "mock")
+
+    def test_fast_gate_selection_and_validation(self):
+        self.fixture(self.directory, "missing_fast")
+        prefix = "split.routers.fast.layer_"
+        for i in range(40):
+            offset = (40+i)*GATE + 8
+            self.directory[prefix+f"{i:02}"] = dict(dtype="BF16", shape=[256, 2048],
+                                                   data_offsets=[offset, offset+GATE])
+        self.fixture(self.directory, "both")
+        for field, value in (("dtype", "F16"), ("shape", [2048, 256])):
+            h = copy.deepcopy(self.directory)
+            h[prefix+"38"][field] = value
+            self.fixture(h, "missing_fast")
+        self.directory[prefix+"40"] = self.directory.pop(prefix+"39")
+        self.fixture(self.directory, "missing_fast")
 
     def test_invalid_directory(self):
         for field, value in (("shape", [2048, 256]), ("shape", [256.0, 2048]),

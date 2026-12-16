@@ -1,0 +1,35 @@
+// Shared by offline Metal and the embedded native target root shaders.
+#ifdef __METAL_VERSION__
+#define LAMQ_MSL(...) __VA_ARGS__
+#else
+#define LAMQ_MSL(...) #__VA_ARGS__ "\n"
+#endif
+LAMQ_MSL(
+struct LamqWinner { float score; uint token; };
+
+// Callers apply any softcap before invalidating the entire step. A bad
+// value in any lane outranks all finite candidates in both passes.
+inline LamqWinner lamq_candidate(float score, uint token) {
+    return isfinite(score) ? LamqWinner{score,token} : LamqWinner{INFINITY,UINT_MAX};
+}
+
+inline LamqWinner lamq_best(LamqWinner a, LamqWinner b) {
+    return b.score > a.score || (b.score == a.score && b.token < a.token) ? b : a;
+}
+
+inline LamqWinner lamq_simd_best(LamqWinner w) {
+    float peak = simd_max(w.score);
+    return {peak,simd_min(w.score == peak ? w.token : UINT_MAX)};
+}
+
+// All lanes receive the result, including consumers computing probability mass.
+template<uint Threads>
+inline LamqWinner lamq_reduce_winner(LamqWinner w, threadgroup LamqWinner *partial, uint tid) {
+    static_assert(Threads >= 32 && Threads <= 1024 && Threads % 32 == 0, "invalid width");
+    w = lamq_simd_best(w);
+    if (tid%32 == 0) partial[tid/32] = w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return lamq_simd_best(partial[(tid%32) % (Threads/32)]);
+}
+)
+#undef LAMQ_MSL

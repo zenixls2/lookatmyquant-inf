@@ -1,0 +1,285 @@
+--- a/shared_2048_1088_2.metal
++++ b/shared_2048_1088_2.metal
+@@ -7,5 +7,5 @@
+ #define TBLK 1u
+
+-template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
++template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const threadgroup half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
+     float acc[RPS][TBLK];
+     for (uint r = 0; r < RPS; r++) for (uint t = 0; t < TBLK; t++) acc[r][t] = 0.0f;
+@@ -154,4 +154,10 @@
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
++// The group can span more than one format. Stage RTR4 before any
++// per-lane row selection, including for a partially occupied last tile.
++threadgroup half2 rtr4[2048];
++for (uint j=tid;j<2048u;j+=32u*SG)
++    rtr4[j]=((device const half2 *)scalar_luts)[j];
++threadgroup_barrier(mem_flags::mem_threadgroup);
+ uint tot_blocks = 0u;
+ uint mat_blk_end[N_MATS];
+@@ -171,5 +177,5 @@
+     const device half* xin = x + (ulong)in_idx * TBLK * 2048u;
+     switch (fid) {
+-        case 6u: dstage_f6(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
++        case 6u: dstage_f6(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, (threadgroup const half *)rtr4, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+         case 10u: dstage_f10(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+     }
+--- a/shared_2048_2112_2.metal
++++ b/shared_2048_2112_2.metal
+@@ -7,5 +7,5 @@
+ #define TBLK 1u
+
+-template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
++template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const threadgroup half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
+     float acc[RPS][TBLK];
+     for (uint r = 0; r < RPS; r++) for (uint t = 0; t < TBLK; t++) acc[r][t] = 0.0f;
+@@ -150,4 +150,10 @@
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
++// The group can span more than one format. Stage RTR4 before any
++// per-lane row selection, including for a partially occupied last tile.
++threadgroup half2 rtr4[2048];
++for (uint j=tid;j<2048u;j+=32u*SG)
++    rtr4[j]=((device const half2 *)scalar_luts)[j];
++threadgroup_barrier(mem_flags::mem_threadgroup);
+ uint tot_blocks = 0u;
+ uint mat_blk_end[N_MATS];
+@@ -167,5 +173,5 @@
+     const device half* xin = x + (ulong)in_idx * TBLK * 2048u;
+     switch (fid) {
+-        case 6u: dstage_f6(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
++        case 6u: dstage_f6(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, (threadgroup const half *)rtr4, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+         case 11u: dstage_f11(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+     }
+--- a/shared_2048_64_1.metal
++++ b/shared_2048_64_1.metal
+@@ -7,5 +7,5 @@
+ #define TBLK 1u
+
+-template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
++template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const threadgroup half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
+     float acc[RPS][TBLK];
+     for (uint r = 0; r < RPS; r++) for (uint t = 0; t < TBLK; t++) acc[r][t] = 0.0f;
+@@ -103,4 +103,10 @@
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
++// The group can span more than one format. Stage RTR4 before any
++// per-lane row selection, including for a partially occupied last tile.
++threadgroup half2 rtr4[2048];
++for (uint j=tid;j<2048u;j+=32u*SG)
++    rtr4[j]=((device const half2 *)scalar_luts)[j];
++threadgroup_barrier(mem_flags::mem_threadgroup);
+ uint tot_blocks = 0u;
+ uint mat_blk_end[N_MATS];
+@@ -120,5 +126,5 @@
+     const device half* xin = x + (ulong)in_idx * TBLK * 2048u;
+     switch (fid) {
+-        case 6u: dstage_f6(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
++        case 6u: dstage_f6(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, (threadgroup const half *)rtr4, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+     }
+ }
+--- a/shared_2048_64_2.metal
++++ b/shared_2048_64_2.metal
+@@ -7,5 +7,5 @@
+ #define TBLK 1u
+
+-template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
++template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const threadgroup half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
+     float acc[RPS][TBLK];
+     for (uint r = 0; r < RPS; r++) for (uint t = 0; t < TBLK; t++) acc[r][t] = 0.0f;
+@@ -103,4 +103,10 @@
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
++// The group can span more than one format. Stage RTR4 before any
++// per-lane row selection, including for a partially occupied last tile.
++threadgroup half2 rtr4[2048];
++for (uint j=tid;j<2048u;j+=32u*SG)
++    rtr4[j]=((device const half2 *)scalar_luts)[j];
++threadgroup_barrier(mem_flags::mem_threadgroup);
+ uint tot_blocks = 0u;
+ uint mat_blk_end[N_MATS];
+@@ -120,5 +126,5 @@
+     const device half* xin = x + (ulong)in_idx * TBLK * 2048u;
+     switch (fid) {
+-        case 6u: dstage_f6(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
++        case 6u: dstage_f6(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, (threadgroup const half *)rtr4, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+     }
+ }
+--- a/shared_512_64_1.metal
++++ b/shared_512_64_1.metal
+@@ -7,5 +7,5 @@
+ #define TBLK 1u
+
+-template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
++template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const threadgroup half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
+     float acc[RPS][TBLK];
+     for (uint r = 0; r < RPS; r++) for (uint t = 0; t < TBLK; t++) acc[r][t] = 0.0f;
+@@ -103,4 +103,10 @@
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
++// The group can span more than one format. Stage RTR4 before any
++// per-lane row selection, including for a partially occupied last tile.
++threadgroup half2 rtr4[2048];
++for (uint j=tid;j<2048u;j+=32u*SG)
++    rtr4[j]=((device const half2 *)scalar_luts)[j];
++threadgroup_barrier(mem_flags::mem_threadgroup);
+ uint tot_blocks = 0u;
+ uint mat_blk_end[N_MATS];
+@@ -120,5 +126,5 @@
+     const device half* xin = x + (ulong)in_idx * TBLK * 512u;
+     switch (fid) {
+-        case 6u: dstage_f6(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
++        case 6u: dstage_f6(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, (threadgroup const half *)rtr4, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+     }
+ }
+--- a/qwen4_ple_lookup.metal
++++ b/qwen4_ple_lookup.metal
+@@ -21,4 +21,11 @@
+     device const char *signs = (device const char *)(tables + 67528 + 1392 + row.sign * 128);
+     threadgroup float y[128];
++    // The 64 threads share a single row descriptor. Keep the source
++    // precision through the scale multiplication and butterfly.
++    threadgroup float rtr[4096];
++    if (bits < 4) {
++        for (uint j=tid;j<4096;j+=64) rtr[j]=lut[j];
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
+     for (uint i = tid; i < 128; i += 64) {
+         uint pos = (bits < 4 ? 127 - i : i) * bits;
+@@ -28,5 +35,5 @@
+         if (shift && w + 1 < 4 * bits) state |= row.codes[w + 1] << (32 - shift);
+         uint mask = bits < 4 ? 4095u : (1u << bits) - 1;
+-        y[i] = lut[state & mask] * float(row.scale);
++        y[i] = (bits < 4 ? rtr[state & mask] : lut[state & mask]) * float(row.scale);
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+--- a/qwen4_ple_project.metal
++++ b/qwen4_ple_project.metal
+@@ -35,4 +35,10 @@
+     uint dst=tid/16, sub=tid%16;
+     bool kv=dst<8192;
++    // The key/value boundary is a multiple of 256 threads.
++    threadgroup half rtr[4096];
++    if (kv) {
++        for (uint j=tid%256;j<4096;j+=256) rtr[j]=half(lut[256+j]);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
+     device const half4 *x=(device const half4 *)(rot+(kv ? 0 : 2048));
+     float4 acc=0;
+@@ -58,5 +64,5 @@
+                     uint state=lo>>shift;
+                     if (shift>20) state|=hi<<(32-shift);
+-                    w[k]=half(lut[256+(state&4095)]);
++                    w[k]=rtr[state&4095];
+                 } else {
+                     w[k]=half(lut[packed[4218880+(dst-8192)*2048+16*c+i]]);
+--- a/qwen4_embed.metal
++++ b/qwen4_embed.metal
+@@ -33,10 +33,18 @@
+ inline void embed_eval(device const uchar *codes,device const uchar *extra,
+                        device const uchar *tables,device ushort *hidden,
+-                       uint b,float scale,uint tid,threadgroup float *y) {
++                       uint b,float scale,uint tid,threadgroup float *y,threadgroup float *rtr) {
+     EmbedBucket desc=buckets[b];
+     if (b != 0) {
+         device const float *lut = (device const float *)(tables + 520 + desc.lut);
+-        for (uint i = tid; i < 2048; i += 256)
+-            y[i] = lut[embed_index(codes, desc.bits, i)] * scale;
++        // Both entry points use exactly one embedding bucket per group.
++        bool trellis = desc.bits <= 4;
++        if (trellis) {
++            for (uint j=tid;j<4096;j+=256) rtr[j]=lut[j];
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++        for (uint i = tid; i < 2048; i += 256) {
++            uint state=embed_index(codes, desc.bits, i);
++            y[i]=(trellis ? rtr[state] : lut[state])*scale;
++        }
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+         // Match fwht_pow2_np: ascending strides, FP32, normalize only once.
+@@ -68,5 +76,5 @@
+                         device ushort *hidden [[buffer(3)]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+-    threadgroup float y[2048];
++    threadgroup float y[2048], rtr[4096];
+     uint t=token[0];
+     if (t>=248320) {
+@@ -80,5 +88,5 @@
+     device const uchar *codes=data+d.codes+row*(b ? d.bits*256 : 4096);
+     float scale=b ? float(((device const half *)(data+d.scales))[row]) : 0.0f;
+-    embed_eval(codes,b ? data+d.signs : codes+2048,tables,hidden,b,scale,tid,y);
++    embed_eval(codes,b ? data+d.signs : codes+2048,tables,hidden,b,scale,tid,y,rtr);
+ }
+
+@@ -89,5 +97,5 @@
+                             device const uchar *extra [[buffer(4)]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+-    threadgroup float y[2048];
+-    embed_eval(codes,extra,tables,hidden,meta.x,float(as_type<half>(ushort(meta.y))),tid,y);
++    threadgroup float y[2048], rtr[4096];
++    embed_eval(codes,extra,tables,hidden,meta.x,float(as_type<half>(ushort(meta.y))),tid,y,rtr);
+ }
+--- a/qwen4_hc_project.metal
++++ b/qwen4_hc_project.metal
+@@ -120,4 +120,10 @@
+     uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+     uint n=config.x,fmt=config.y;
++    // The host dispatches one SIMD group per output for both dot kernels.
++    threadgroup half rtr[4096];
++    if (fmt==12) {
++        for (uint j=lane;j<4096;j+=32) rtr[j]=half(lut[j]);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
+     float sum=0;
+     if (fmt) {
+@@ -129,5 +135,5 @@
+         else if (fmt==8) sum=hc_lm<8>(rot,p,lut,scale,lane,n);
+         else for (uint i=lane;i<n;i+=32)
+-            sum=fma(rot[i],float(half(lut[hc_index(p,n,fmt,i)])),sum);
++            sum=fma(rot[i],float(rtr[hc_index(p,n,fmt,i)]),sum);
+         sum=simd_sum(sum);
+         if (fmt>=6) sum*=scale;
+@@ -175,4 +181,10 @@
+     uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+     uint n=config.x,fmt=config.y;
++    // The host dispatches one SIMD group per output for both dot kernels.
++    threadgroup half rtr[4096];
++    if (fmt==12) {
++        for (uint j=lane;j<4096;j+=32) rtr[j]=half(lut[j]);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
+     float3 s=0;
+     if (fmt) {
+@@ -184,5 +196,5 @@
+         else if (fmt==8) s=q4_hc_lm3<8>(x,y,z,p,lut,scale,lane,n);
+         else for (uint i=lane;i<n;i+=32) {
+-            float weight=float(half(lut[hc_index(p,n,fmt,i)]));
++            float weight=float(rtr[hc_index(p,n,fmt,i)]);
+             s=fma(float3(x[i],y[i],z[i]),float3(weight),s);
+         }
+--- a/qwen4_head.metal
++++ b/qwen4_head.metal
+@@ -178,4 +178,12 @@
+         return;
+     }
++    // The eight-lane path has 32 rows per group. Bucket boundaries
++    // after the first 33 special rows are all aligned to 32 rows.
++    if (lanes==8 && dst>=16417u) {
++        uint b=dst<32801u ? 7u : dst<65569u ? 8u : dst<131105u ? 9u : 10u;
++        device const float2 *src=(device const float2 *)(tables+520+buckets[b].lut);
++        for (uint i=tid&255u;i<2048u;i+=256u) vectors[i]=half2(src[i]);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
+     if (dst>=248320) return;
+     uint g=0;
+@@ -196,5 +204,8 @@
+             half4 w;
+             #pragma unroll
+-            for (uint k=0;k<4;++k) w[k]=half(lut[head_index(p,d.bits,c*16+j*4+k)]);
++            for (uint k=0;k<4;++k) {
++                uint index=head_index(p,d.bits,c*16+j*4+k);
++                w[k]=g>=7 ? staged[index] : half(lut[index]);
++            }
+             half4 a=x[c*4+j];
+             if (lanes==8) acc=fma(float4(w),float4(a),acc);

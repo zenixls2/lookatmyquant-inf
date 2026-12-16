@@ -492,3 +492,48 @@ from 15.9351 to 16.6935 tok/s. Total time fell from 10.1875 to
 9.8203 s. The test used one 64-ID prompt and 128 greedy outputs.
 The original MTP export's perplexity measurements do not qualify
 this build.
+
+### Stage the remaining trellis tables in threadgroup memory
+
+Use a verified WARM_BUILD built with `--joint` and a new TRELLIS_BUILD
+directory. The parent already stages the routed expert, attention,
+ranked draft and three-position target trellis tables. This variant
+also stages shared RTR4 projections, the embedding, both PLE
+operations, the scalar and grouped HC projections and the eight-lane
+output path. In each affected kernel the group cooperatively loads
+4,096 entries and synchronizes before indexed reads. Embedding and PLE
+lookup retain FP32 tables (16 KiB). Kernels which already rounded each
+weight to FP16 stage the rounded values (8 KiB). LM and NVFP4R tables
+retain their original paths.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_mtp_trellis.py --base "$WARM_BUILD" --out "$TRELLIS_BUILD"
+rtk proxy python3 -B experimental/qwen4_simd/run_mtp_warm.py --build "$TRELLIS_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$TRELLIS_OUTPUT" --gpu --joint
+rtk proxy python3 -B experimental/qwen4_simd/check_mtp_trellis.py --build "$TRELLIS_BUILD" --reference "$JOINT_OUTPUT" --candidate "$TRELLIS_OUTPUT"
+```
+
+JOINT_OUTPUT must come from the parent build with the same prompt,
+weights and `--joint` settings. One M3 code request matched all 64
+prompt state hashes, the complete first logit row, 128 greedy IDs and
+80 of 93 accepted proposals. This checks the exercised paths only.
+The eight-lane output branch requires separate hardware coverage.
+There is no matched throughput comparison or full quality result for
+this variant. Copying an entire table for a small projection may cost
+more than the saved device reads.
+
+### Tile order
+
+The LM5 SIMD matrix multiply uses 8-column fragments. One decode
+position, three verification positions and prompt groups of up to
+eight positions each occupy a single token tile. The K splits run
+inside a threadgroup. Only the output-row axis spans multiple
+threadgroups, so ordinary two-dimensional Morton order would reduce
+to a one-dimensional walk here. A wider prompt dispatch with multiple
+tiles on both output axes would allow a separate Morton experiment.
+
+An earlier M3 test interleaved expert IDs and output-row tiles on
+the scalar routed path. In 320 matched samples per projection at
+256 threads, median GPU time with Morton relative to the same
+compact linear layout was +0.16% for gate/up and +0.69% for down.
+That test changed traversal of distinct expert matrices. It did
+not measure a wide dense GEMM.

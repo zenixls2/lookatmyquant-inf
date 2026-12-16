@@ -1,0 +1,489 @@
+--- a/project_dn.metal
++++ b/project_dn.metal
+@@ -255,7 +255,7 @@
+ #define Q4_PAIR_COLUMNS 512
+ // Q4_PAIR_COLUMNS is fixed per projection module. A packet is either
+ // one route or two at distinct positions with the same packed binding.
+-struct Q4Pair { uint format, code, scale, first, second; };
++struct Q4Pair { uint format, code, scale, first, second, third; };
+ 
+ template<uint Bits>
+ inline uint q4_value(uint lo,uint hi,uint extra,uint i) {
+@@ -274,19 +274,21 @@
+     return s;
+ }
+ 
+-template<uint Bits, bool Two>
++template<uint Bits, bool Two, bool Three>
+ inline void q4_dual(device const uint *codes,device const half *scales,
+                     threadgroup const half *lut,uint row,uint lane,
+                     device const half4 *x,device const half4 *z,
+-                    device float *y,device float *v) {
++                    device float *y,device float *v,
++                    device const half4 *q,device float *o) {
+     constexpr uint columns=Q4_PAIR_COLUMNS, words=columns*Bits/32;
+-    float a[4]={}, b[4]={};
++    float a[4]={}, b[4]={}, f[4]={};
+     for (uint c=lane;c<columns/16;c+=16) {
+-        half4 u[4],w[4];
++        half4 u[4],w[4],l[4];
+         #pragma unroll
+         for (uint i=0;i<4;++i) {
+             u[i]=x[c*4+i];
+             if (Two) w[i]=z[c*4+i];
++            if (Three) l[i]=q[c*4+i];
+         }
+         uint base=(columns-16*(c+1))*Bits;
+         uint word=base>>5;
+@@ -299,7 +301,7 @@
+                 lo=(lo>>16)|(hi<<16);
+                 hi=(hi>>16)|(extra<<16);
+             }
+-            half ha=0, hb=0;
++            half ha=0, hb=0, hf=0;
+             #pragma unroll
+             for (uint j=0;j<4;++j) {
+                 const uint k=j*4;
+@@ -310,6 +312,7 @@
+                 if (Bits==4) {
+                     ha+=dot(d,u[j]);
+                     if (Two) hb+=dot(d,w[j]);
++                    if (Three) hf+=dot(d,l[j]);
+                 } else {
+                     ha+=dot(d.xy,u[j].xy);
+                     ha+=dot(d.zw,u[j].zw);
+@@ -317,20 +320,27 @@
+                         hb+=dot(d.xy,w[j].xy);
+                         hb+=dot(d.zw,w[j].zw);
+                     }
++                    if (Three) {
++                        hf+=dot(d.xy,l[j].xy);
++                        hf+=dot(d.zw,l[j].zw);
++                    }
+                 }
+             }
+             a[r]+=float(ha);
+             if (Two) b[r]+=float(hb);
++            if (Three) f[r]+=float(hf);
+         }
+     }
+     #pragma unroll
+     for (uint r=0;r<4;++r) {
+         float sa=q4_sum(a[r]);
+         float sb=Two ? q4_sum(b[r]) : 0.0f;
++        float sf=Three ? q4_sum(f[r]) : 0.0f;
+         if (lane==0) {
+             float scale=float(scales[row+r]);
+             y[row+r]=sa*scale;
+             if (Two) v[row+r]=sb*scale;
++            if (Three) o[row+r]=sf*scale;
+         }
+     }
+ }
+@@ -373,9 +383,15 @@
+     device const half4 *z=xs[j/8]+(j%8)*(columns/4);
+     device float *y=ys[i/8]+(i%8)*rows;
+     device float *v=ys[j/8]+(j%8)*rows;
+-#define Q4_RUN(B) do { if (paired) q4_dual<B,true>(codes,scales,lut,row,tid%16,x,z,y,v); else q4_dual<B,false>(codes,scales,lut,row,tid%16,x,z,y,v); } while (false)
++    bool triple=p.third!=UINT_MAX;
++    uint t=triple?p.third:i;
++    device const half4 *q=xs[t/8]+(t%8)*(columns/4);
++    device float *o=ys[t/8]+(t%8)*rows;
++#define Q4_DISPATCH(B,P,T) q4_dual<B,P,T>(codes,scales,lut,row,tid%16,x,z,y,v,q,o)
++#define Q4_RUN(B) do { if (triple) Q4_DISPATCH(B,true,true); else if (paired) Q4_DISPATCH(B,true,false); else Q4_DISPATCH(B,false,false); } while (false)
+     if (p.format==4) Q4_RUN(2);
+     else if (p.format==5) Q4_RUN(3);
+     else if (columns==512) Q4_RUN(4);
+ #undef Q4_RUN
+-}
++#undef Q4_DISPATCH
++}
+--- a/project_gu.metal
++++ b/project_gu.metal
+@@ -186,7 +186,7 @@
+ #define Q4_PAIR_COLUMNS 2048
+ // Q4_PAIR_COLUMNS is fixed per projection module. A packet is either
+ // one route or two at distinct positions with the same packed binding.
+-struct Q4Pair { uint format, code, scale, first, second; };
++struct Q4Pair { uint format, code, scale, first, second, third; };
+ 
+ template<uint Bits>
+ inline uint q4_value(uint lo,uint hi,uint extra,uint i) {
+@@ -205,19 +205,21 @@
+     return s;
+ }
+ 
+-template<uint Bits, bool Two>
++template<uint Bits, bool Two, bool Three>
+ inline void q4_dual(device const uint *codes,device const half *scales,
+                     threadgroup const half *lut,uint row,uint lane,
+                     device const half4 *x,device const half4 *z,
+-                    device float *y,device float *v) {
++                    device float *y,device float *v,
++                    device const half4 *q,device float *o) {
+     constexpr uint columns=Q4_PAIR_COLUMNS, words=columns*Bits/32;
+-    float a[4]={}, b[4]={};
++    float a[4]={}, b[4]={}, f[4]={};
+     for (uint c=lane;c<columns/16;c+=16) {
+-        half4 u[4],w[4];
++        half4 u[4],w[4],l[4];
+         #pragma unroll
+         for (uint i=0;i<4;++i) {
+             u[i]=x[c*4+i];
+             if (Two) w[i]=z[c*4+i];
++            if (Three) l[i]=q[c*4+i];
+         }
+         uint base=(columns-16*(c+1))*Bits;
+         uint word=base>>5;
+@@ -230,7 +232,7 @@
+                 lo=(lo>>16)|(hi<<16);
+                 hi=(hi>>16)|(extra<<16);
+             }
+-            half ha=0, hb=0;
++            half ha=0, hb=0, hf=0;
+             #pragma unroll
+             for (uint j=0;j<4;++j) {
+                 const uint k=j*4;
+@@ -241,6 +243,7 @@
+                 if (Bits==4) {
+                     ha+=dot(d,u[j]);
+                     if (Two) hb+=dot(d,w[j]);
++                    if (Three) hf+=dot(d,l[j]);
+                 } else {
+                     ha+=dot(d.xy,u[j].xy);
+                     ha+=dot(d.zw,u[j].zw);
+@@ -248,20 +251,27 @@
+                         hb+=dot(d.xy,w[j].xy);
+                         hb+=dot(d.zw,w[j].zw);
+                     }
++                    if (Three) {
++                        hf+=dot(d.xy,l[j].xy);
++                        hf+=dot(d.zw,l[j].zw);
++                    }
+                 }
+             }
+             a[r]+=float(ha);
+             if (Two) b[r]+=float(hb);
++            if (Three) f[r]+=float(hf);
+         }
+     }
+     #pragma unroll
+     for (uint r=0;r<4;++r) {
+         float sa=q4_sum(a[r]);
+         float sb=Two ? q4_sum(b[r]) : 0.0f;
++        float sf=Three ? q4_sum(f[r]) : 0.0f;
+         if (lane==0) {
+             float scale=float(scales[row+r]);
+             y[row+r]=sa*scale;
+             if (Two) v[row+r]=sb*scale;
++            if (Three) o[row+r]=sf*scale;
+         }
+     }
+ }
+@@ -304,9 +314,15 @@
+     device const half4 *z=xs[j/8]+(j%8)*(columns/4);
+     device float *y=ys[i/8]+(i%8)*rows;
+     device float *v=ys[j/8]+(j%8)*rows;
+-#define Q4_RUN(B) do { if (paired) q4_dual<B,true>(codes,scales,lut,row,tid%16,x,z,y,v); else q4_dual<B,false>(codes,scales,lut,row,tid%16,x,z,y,v); } while (false)
++    bool triple=p.third!=UINT_MAX;
++    uint t=triple?p.third:i;
++    device const half4 *q=xs[t/8]+(t%8)*(columns/4);
++    device float *o=ys[t/8]+(t%8)*rows;
++#define Q4_DISPATCH(B,P,T) q4_dual<B,P,T>(codes,scales,lut,row,tid%16,x,z,y,v,q,o)
++#define Q4_RUN(B) do { if (triple) Q4_DISPATCH(B,true,true); else if (paired) Q4_DISPATCH(B,true,false); else Q4_DISPATCH(B,false,false); } while (false)
+     if (p.format==4) Q4_RUN(2);
+     else if (p.format==5) Q4_RUN(3);
+     else if (columns==512) Q4_RUN(4);
+ #undef Q4_RUN
+-}
++#undef Q4_DISPATCH
++}
+--- a/qwen4_attn_lm5.metal
++++ b/qwen4_attn_lm5.metal
+@@ -124,3 +124,96 @@
+         }
+     }
+ }
++
++// Appended to the pinned LM5 verifier shader. Bindings match q4_att_batch.
++// Width is exactly three. Each SIMD group owns S adjacent 8x8 accumulators.
++template<uint S>
++inline void verifier3(device const uint *codes, device const float *levels,
++    device const half *scales, uint tiles, device const half *x0,
++    device const half *x1, device const half *x2, device float *y0,
++    device float *y1, device float *y2, uint lane, uint split, uint splits,
++    uint group, threadgroup float *lut, threadgroup float *sums) {
++    const uint first=group*S, base=first*8;
++    const uint row=att_row(lane), col=att_col(lane);
++    const uint begin=split*tiles/splits, end=(split+1)*tiles/splits;
++    const float value=levels[lane];
++    for (uint r=split;r<S*8;r+=splits)
++        lut[32*r+lane]=value*float(scales[base+r]);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // Padding lanes reuse valid even/odd columns. No inactive pointer reads.
++    device const half *even=col ? x2 : x0;
++    simdgroup_float8x8 acc[S];
++    #pragma unroll
++    for (uint s=0;s<S;s++) acc[s]=simdgroup_float8x8(0.0f);
++    for (uint t=begin;t<end;t++) {
++        uint lo[S],hi[S];
++        #pragma unroll
++        for (uint s=0;s<S;s++) {
++            device const uint *p=codes+40*((first+s)*tiles+t);
++            lo[s]=p[lane];
++            hi[s]=((device const uchar *)(p+32))[lane];
++        }
++        #pragma unroll
++        for (uint k=0;k<4;k++) {
++            uint i=t*32+k*8+row;
++            simdgroup_float8x8 rhs;
++            rhs.thread_elements()[0]=float(even[i]);
++            rhs.thread_elements()[1]=float(x1[i]);
++            #pragma unroll
++            for (uint s=0;s<S;s++) {
++                const uint pair=att_pair(lo[s],hi[s],k);
++                threadgroup const float *table=lut+32*(s*8+row);
++                simdgroup_float8x8 lhs;
++                lhs.thread_elements()[0]=table[pair&31u];
++                lhs.thread_elements()[1]=table[pair>>5];
++                simdgroup_multiply_accumulate(acc[s],lhs,rhs,acc[s]);
++            }
++        }
++    }
++    #pragma unroll
++    for (uint s=0;s<S;s++) {
++        const uint r=s*8+row;
++        if (splits==1) {
++            if (col==0) {
++                y0[base+r]=acc[s].thread_elements()[0];
++                y1[base+r]=acc[s].thread_elements()[1];
++            } else if (col==2) y2[base+r]=acc[s].thread_elements()[0];
++        } else {
++            threadgroup float *partial=sums+(split*S+s)*24+row;
++            if (col==0) {
++                partial[0]=acc[s].thread_elements()[0];
++                partial[8]=acc[s].thread_elements()[1];
++            } else if (col==2) partial[16]=acc[s].thread_elements()[0];
++        }
++    }
++    if (splits==1) return;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (!split && lane<24) {
++        device float *y=lane<8 ? y0 : lane<16 ? y1 : y2;
++        #pragma unroll
++        for (uint s=0;s<S;s++) {
++            uint index=s*24+lane;
++            float total=sums[index]+0.0f;
++            for (uint j=1;j<splits;j++) total=(sums[j*S*24+index]+0.0f)+total;
++            y[base+s*8+(lane&7u)]=total;
++        }
++    }
++}
++
++#define VERIFIER3(NAME,S) \
++kernel void NAME(device const uint *codes [[buffer(0)]], \
++    device const float *levels [[buffer(1)]], device const half *scales [[buffer(2)]], \
++    constant uint2 &meta [[buffer(3)]], device const half *x0 [[buffer(4)]], \
++    device const half *x1 [[buffer(5)]], device const half *x2 [[buffer(6)]], \
++    device float *y0 [[buffer(12)]], device float *y1 [[buffer(13)]], \
++    device float *y2 [[buffer(14)]], uint lane [[thread_index_in_simdgroup]], \
++    uint split [[simdgroup_index_in_threadgroup]], uint splits [[simdgroups_per_threadgroup]], \
++    uint3 group [[threadgroup_position_in_grid]]) { \
++    threadgroup float lut[256*S],sums[72*S]; \
++    verifier3<S>(codes,levels,scales,meta.x,x0,x1,x2,y0,y1,y2, \
++        lane,split,splits,group.x,lut,sums); \
++}
++
++VERIFIER3(q4_lm5_compact,1)
++VERIFIER3(q4_lm5_tile16,2)
+--- a/qwen4_hc_project.metal
++++ b/qwen4_hc_project.metal
+@@ -143,3 +143,65 @@
+     }
+     if (!lane) out[row]=bfloat(sum);
+ }
++
++// Three simultaneous queries with the existing per-lane weight order.
++// Each output gets exactly the scalar FMA sequence and SIMD reduction.
++template<uint Bits>
++inline float3 q4_hc_lm3(device const float *x,device const float *y,device const float *z,
++                        device const uint *p,device const float *lut,float scale,uint lane,uint n) {
++    float3 sums=0;
++    for (uint base=0;base<n;base+=256,p+=8*Bits) {
++        uint lo=p[lane],hi=0;
++        if (Bits==5) hi=((device const uchar *)(p+32))[lane];
++        if (Bits==6) hi=((device const ushort *)(p+32))[lane];
++        if (Bits==8) hi=p[32+lane];
++        #pragma unroll
++        for (uint j=0;j<8;++j) {
++            float a=lut[hc_lane_index<Bits>(lo,hi,j)];
++            float weight=Bits>=6 ? float(half(a)) : a*scale;
++            uint i=base+lane+32*j;
++            sums=fma(float3(x[i],y[i],z[i]),float3(weight),sums);
++        }
++    }
++    return sums;
++}
++
++kernel void q4_hc_three(device const float *x [[buffer(0)]],
++    device const uint *codes [[buffer(1)]],device const uchar *scales [[buffer(2)]],
++    device const float *lut [[buffer(3)]],device const half *post [[buffer(4)]],
++    device bfloat *a [[buffer(5)]],constant uint2 &config [[buffer(6)]],
++    device const float *y [[buffer(7)]], device const float *z [[buffer(8)]],
++    device bfloat *b [[buffer(9)]], device bfloat *c [[buffer(10)]],
++    uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
++    uint n=config.x,fmt=config.y;
++    float3 s=0;
++    if (fmt) {
++        device const uint *p=codes+row*(n/32)*(fmt==12 ? 4 : fmt);
++        float scale=float(((device const half *)scales)[row]);
++        if (fmt==4) s=q4_hc_lm3<4>(x,y,z,p,lut,scale,lane,n);
++        else if (fmt==5) s=q4_hc_lm3<5>(x,y,z,p,lut,scale,lane,n);
++        else if (fmt==6) s=q4_hc_lm3<6>(x,y,z,p,lut,scale,lane,n);
++        else if (fmt==8) s=q4_hc_lm3<8>(x,y,z,p,lut,scale,lane,n);
++        else for (uint i=lane;i<n;i+=32) {
++            float weight=float(half(lut[hc_index(p,n,fmt,i)]));
++            s=fma(float3(x[i],y[i],z[i]),float3(weight),s);
++        }
++        s=float3(simd_sum(s.x),simd_sum(s.y),simd_sum(s.z));
++        if (fmt>=6) s*=scale;
++    } else {
++        device const uchar *p=(device const uchar *)codes;
++        for (uint i=lane;i<n;i+=32) {
++            uint j=row*n+i;
++            uint idx=(p[j/2]>>((i%2)*4))&15;
++            float weight=hc_e2m1[idx]*hc_e4m3(scales[j/16])*lut[0];
++            s=fma(float3(x[i],y[i],z[i]),float3(weight),s);
++        }
++        s=float3(float(bfloat(simd_sum(s.x))),float(bfloat(simd_sum(s.y))),
++                 float(bfloat(simd_sum(s.z))))*float(post[row]);
++    }
++    if (!lane) {
++        a[row]=bfloat(s.x);
++        b[row]=bfloat(s.y);
++        c[row]=bfloat(s.z);
++    }
++}
+--- a/qwen4_head.metal
++++ b/qwen4_head.metal
+@@ -212,3 +212,85 @@
+     v+=simd_shuffle_xor(v,1u);
+     if (!sub) out[dst]=v*float(((device const half *)(data+d.scales))[row]);
+ }
++
++template<uint Bits>
++inline void ranked_rows(device const uint *codes, device const half *scales,
++                      threadgroup const half *table, device const half4 *x,
++                      device float *out, uint base, uint sub, uint4 ids) {
++    float sums[HEAD_ROWS] = {};
++    for (uint c=sub;c<128u;c+=16u) {
++        half4 act[4];
++        #pragma unroll
++        for (uint j=0;j<4;++j) act[j]=x[c*4+j];
++        const uint pos=(127u-c)*(16u*Bits);
++        const uint word=pos>>5;
++        #pragma unroll
++        for (uint r=0;r<HEAD_ROWS;++r) {
++            // Clamp to the last valid row in the partial final tile.
++            device const uint *p=codes+((ids[r]&0x7fffffffu)-base)*(64u*Bits);
++            uint lo=p[word];
++            uint hi=word+1<64*Bits ? p[word+1] : 0u;
++            const uint d=Bits>2 && word+2<64*Bits ? p[word+2] : 0u;
++            if (Bits==3 && (pos&16u)) {
++                lo=(lo>>16)|(hi<<16);
++                hi=(hi>>16)|(d<<16);
++            }
++            half hs=0.0h;
++            #pragma unroll
++            for (uint j=0;j<4;++j) {
++                half2 pair[2];
++                #pragma unroll
++                for (uint k=0;k<2;++k) {
++                    const uint shift=(14u-4u*j-2u*k)*Bits;
++                    const uint u=shift<32u ? lo : hi;
++                    const uint v=shift<32u ? hi : d;
++                    const uint offset=shift&31u;
++                    uint bits=u>>offset;
++                    if (offset+(12u+Bits)>32u) bits|=v<<(32u-offset);
++                    pair[k]=half2(table[(bits>>Bits)&4095u],table[bits&4095u]);
++                }
++                if (Bits==4) hs+=dot(half4(pair[0],pair[1]),act[j]);
++                else {
++                    hs+=dot(pair[0],act[j].xy);
++                    hs+=dot(pair[1],act[j].zw);
++                }
++            }
++            sums[r]+=float(hs);
++        }
++    }
++    #pragma unroll
++    for (uint r=0;r<HEAD_ROWS;++r) {
++        float v=sums[r];
++        v+=simd_shuffle_xor(v,8u);
++        v+=simd_shuffle_xor(v,4u);
++        v+=simd_shuffle_xor(v,2u);
++        v+=simd_shuffle_xor(v,1u);
++        if (!sub && ids[r]<248320u) out[ids[r]]=v*float(scales[ids[r]-base]);
++    }
++}
++
++// A group of 256 threads owns 64 selected rows with one shared LUT.
++// Every lane reads the existing trellis payload using its actual row ID.
++kernel void q4_ranked(device const uchar *packed [[buffer(0)]],
++                      device const uchar *tables [[buffer(1)]],
++                      device const half *rot [[buffer(2)]],
++                      device float *out [[buffer(4)]],
++                      device const uint *indices [[buffer(6)]],
++                      uint tid [[thread_position_in_grid]]) {
++    uint first=(tid/16u)*HEAD_ROWS;
++    uint id=indices[first]&0x7fffffffu;
++    uint g=id<32801u?7u:id<65569u?8u:id<131105u?9u:10u;
++    HeadBucket d=buckets[g];
++    threadgroup half2 pairs[2048];
++    device const float2 *lut=(device const float2 *)(tables+520+d.lut);
++    for (uint j=tid&255u;j<2048u;j+=256u) pairs[j]=half2(lut[j]);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    threadgroup half *table=(threadgroup half *)pairs;
++    device const uint *codes=(device const uint *)(packed+3816+d.codes);
++    device const half *scales=(device const half *)(packed+3816+d.scales);
++    device const half4 *x=(device const half4 *)(rot+2048*g);
++    uint4 ids=*((device const uint4 *)(indices+first));
++    if (g==10) ranked_rows<2>(codes,scales,table,x,out,d.first,tid&15u,ids);
++    else if (g==9) ranked_rows<3>(codes,scales,table,x,out,d.first,tid&15u,ids);
++    else ranked_rows<4>(codes,scales,table,x,out,d.first,tid&15u,ids);
++}
+--- a/qwen4_vocab.metal
++++ b/qwen4_vocab.metal
+@@ -91,3 +91,31 @@
+     float y=d/1.1f+shift_log(p.mass.y*shift_exp(d/11.0f));
+     logits[token]=x==p.top.score ? 0.0f : clamp(y,-FLT_MAX,-FLT_MIN);
+ }
++
++// Proposal-only top-1. Keep target calibration unchanged. Resolve ties by
++// vocabulary ID, and propagate nonfinite values as an invalid prediction.
++kernel void q4_draft_max(device const float *packed [[buffer(0)]],
++    device const uint *inverse [[buffer(1)]],device Winner *winners [[buffer(2)]],
++    constant uint &limit [[buffer(3)]],uint token [[thread_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]],uint g [[threadgroup_position_in_grid]]) {
++    threadgroup Winner partial[8];
++    uint row=inverse[token];
++    Winner candidate={-INFINITY,UINT_MAX};
++    if (row<limit) {
++        float x=packed[row];
++        candidate=isfinite(x) ? Winner{x,token} : Winner{INFINITY,UINT_MAX};
++    }
++    Winner w=reduce_winner(candidate,partial,tid);
++    if (!tid) winners[g]=w;
++}
++kernel void q4_draft_finish(device const Winner *winners [[buffer(0)]],
++    device uint *pick [[buffer(1)]],uint tid [[thread_index_in_threadgroup]]) {
++    threadgroup Winner partial[8];
++    Winner w=winners[tid];
++    for (uint i=tid+256;i<970;i+=256) {
++        Winner t=winners[i];
++        if (t.score>w.score || (t.score==w.score && t.token<w.token)) w=t;
++    }
++    Winner best=reduce_winner(w,partial,tid);
++    if (!tid) *pick=best.token;
++}

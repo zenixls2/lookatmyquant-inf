@@ -1,0 +1,186 @@
+--- a/native_qwen4_attn_block.c
++++ b/native_qwen4_attn_block.c
+@@ -64,21 +64,36 @@
+     return 1;
+ }
+ 
++static int tiled_format(unsigned fmt) {
++    return fmt==NATIVE_QWEN4_SHARED_LM5 || fmt==NATIVE_QWEN4_SHARED_LM6 ||
++           fmt==NATIVE_QWEN4_SHARED_LM8;
++}
++
+ static int q4_wide_project(native_qwen4_attn_block *s,void *cmd,unsigned slot,
+         const native_qwen4_attn_projection_view *p,void **x,void **out,
+         unsigned width,q4_group *w) {
+-    if (s->stage[slot].pack || s->stage[slot].dense ||
+-        p->format!=NATIVE_QWEN4_SHARED_LM5 || p->lora_rank!=(out?16u:0u) || p->row_scale)
++    if (!tiled_format(p->format) || p->lora_rank!=(out?16u:0u) || p->row_scale)
+         return 0;
++    int lm5=p->format==NATIVE_QWEN4_SHARED_LM5;
++    const native_qwen4_attn_stage *t=&s->stage[slot];
++    if (lm5) {
++        if (t->pack || t->dense) return 0;
++    } else {
++        unsigned mask=p->format==NATIVE_QWEN4_SHARED_LM6 ? 1024u : 2048u;
++        if (!t->pack || !t->dense || t->pack->columns!=p->n ||
++            t->pack->total_out!=p->m || t->pack->n_mats!=1 || t->pack->fid_mask!=mask) return 0;
++    }
+     for (unsigned i=0;i<width;i++)
+         if (!native_qwen4_shared_input_encode(p->n==2048?s->rotation:s->out_rotation,
+                 cmd,p->n,0,x[i],p->s_in,w->rotated[i])) return 0;
+-    if (!q4_att_batch(s->lm5,cmd,p,width,w->rotated,w->raw)) return 0;
++    if (lm5) {
++        if (!q4_att_batch(s->lm5,cmd,p,width,w->rotated,w->raw)) return 0;
++    } else if (!q4_dense_loop(t->dense,cmd,t->pack->inputs,width,w->rotated,w->raw)) return 0;
+     if (out) for (unsigned i=0;i<width;i++)
+         if (!native_qwen4_shared_post_encode(s->post,cmd,p,x[i],w->raw[i],0,s->dx,out[i],0))
+             return 0;
+-    ++w->dispatches;
+-    w->positions+=width;
++    if (lm5) { ++w->dispatches; w->positions+=width; }
++    else { ++w->tiles; w->tokens+=width; }
+     return 1;
+ }
+ 
+@@ -92,10 +107,11 @@
+     if (!s || !s->view || s->layer!=layer || s->linear!=l->linear || s->full!=l->full)
+         return -1;
+     const native_qwen4_attn_view *v=s->view;
+-    int q=s->full && v->q_proj.format==NATIVE_QWEN4_SHARED_LM5;
+-    int o=s->full && v->o_proj.format==NATIVE_QWEN4_SHARED_LM5;
+-    int z=!s->full && v->in_proj_z.format==NATIVE_QWEN4_SHARED_LM5;
+-    int qkv=!s->full && v->in_proj_qkv.format==NATIVE_QWEN4_SHARED_LM5;
++    int q=s->full && tiled_format(v->q_proj.format);
++    const native_qwen4_attn_projection_view *op=s->full ? &v->o_proj : &v->out_proj;
++    int o=tiled_format(op->format);
++    int z=!s->full && tiled_format(v->in_proj_z.format);
++    int qkv=!s->full && tiled_format(v->in_proj_qkv.format);
+     if (!(q || o || z || qkv)) return 0;
+     // No embedding lookup or PLE on these layers. Each preceding residual
+     // and the attention mixer use private per-position carry buffers.
+@@ -128,7 +144,7 @@
+         if (!native_qwen4_attention_encode(p->cache,p->chain,p->attention,cmd,
+                 first+i,layer,s->linear,q?&full:NULL,w->core[i])) return -1;
+     }
+-    if (o && !q4_wide_project(s,cmd,3,&v->o_proj,w->core,w->aux,width,w)) return -1;
++    if (o && !q4_wide_project(s,cmd,s->full?3:2,op,w->core,w->aux,width,w)) return -1;
+     for (unsigned i=0;i<width;i++) {
+         if (!o && !output(s,cmd,layer,w->core[i],p->delta)) return -1;
+         if (!mixer(s,cmd,layer,o?w->aux[i]:p->delta,w->result[i],w->hyper[i],w->inj[i])) return -1;
+--- a/native_qwen4_attn_block.h
++++ b/native_qwen4_attn_block.h
+@@ -49,7 +49,7 @@
+ typedef struct {
+     void *x[8],*rotated[8],*raw[8],*aux[8],*core[8];
+     void *hyper[8],*inj[8],*moe[8],*result[8];
+-    unsigned dispatches,positions;
++    unsigned dispatches,positions,tiles,tokens;
+ } q4_group;
+ // 0 means the existing scalar prefix should be used. Failure after any
+ // encoding returns -1 and retires the window. 1 means all outputs ready.
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -454,6 +454,7 @@
+         stats.hits+stats.misses==39*8*n && native_qwen4_token_prefill_finish(s->b.prefix->cache);
+     native_qwen4_stage_destroy(stage);
+     if (!ok) return 0;
++    fprintf(stderr,"q4tile dispatches=%u projections=%u\n",work.tiles,work.tokens);
+     fprintf(stderr,"q4group dispatches=%u projections=%u\n",work.dispatches,work.positions);
+     fprintf(stderr,"q4pairs groups=%u jobs=%u packets=%u\n",
+             rows[0].paired_groups,rows[0].jobs,rows[0].packets);
+--- a/native_qwen4_shared_dense.h
++++ b/native_qwen4_shared_dense.h
+@@ -11,6 +11,8 @@
+  * The returned object owns its pipeline. All bridged Metal handles are borrowed. */
+ native_qwen4_shared_dense *native_qwen4_shared_dense_create(void *device,
+     const char *source, char *error, size_t error_bytes);
++int q4_dense_loop(native_qwen4_shared_dense *,void *,void *const [13],
++                  unsigned,void *const [8],void *const [8]);
+ void native_qwen4_shared_dense_destroy(native_qwen4_shared_dense *stage);
+ 
+ /* inputs[0..12] in shader order, zero byte offsets:
+--- a/native_qwen4_shared_dense.m
++++ b/native_qwen4_shared_dense.m
+@@ -10,7 +10,7 @@
+ #endif
+ 
+ struct native_qwen4_shared_dense {
+-    __strong id<MTLComputePipelineState> pipeline;
++    __strong id<MTLComputePipelineState> pipeline,loop;
+     unsigned columns, rows, formats, count, threads;
+ };
+ 
+@@ -72,9 +72,19 @@
+                 failure.localizedDescription.UTF8String ?: "unsupported shared dense pipeline");
+             return NULL;
+         }
++        id<MTLComputePipelineState> loop=nil;
++        if (!strncmp(source,"// qwen4_attn_v1 ",17) && rows>512 &&
++            (formats==1024 || formats==2048)) {
++            id<MTLFunction> batch=[lib newFunctionWithName:@"q4_dense_loop"];
++            if (!batch) return NULL;
++            loop=[dev newComputePipelineStateWithFunction:batch error:&failure];
++            if (!loop || loop.threadExecutionWidth!=32 || loop.maxTotalThreadsPerThreadgroup<128)
++                return NULL;
++        }
+         native_qwen4_shared_dense *s=calloc(1,sizeof(*s));
+         if (s) {
+             s->pipeline=pipeline;
++            s->loop=loop;
+             s->columns=columns;
+             s->rows=rows;
+             s->threads=threads;
+@@ -88,6 +98,7 @@
+ void native_qwen4_shared_dense_destroy(native_qwen4_shared_dense *s) {
+     if (!s) return;
+     s->pipeline=nil;
++    s->loop=nil;
+     free(s);
+ }
+ 
+@@ -153,3 +164,45 @@
+     [encoder endEncoding];
+     return 1;
+ }
++
++// Preserve the scalar layout and use the same immutable projection pack.
++// All eight rows have distinct private prefill scratch even in the tail.
++int q4_dense_loop(native_qwen4_shared_dense *s, void *command,
++    void *const inputs[13],unsigned width,void *const x[8],void *const raw[8]) {
++    if (!s || !s->loop || !command || !inputs || !x || !raw || width<2 || width>8 ||
++        s->count!=1 || (s->formats!=1024 && s->formats!=2048)) return 0;
++    id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
++    if (cb.device!=s->loop.device || cb.status>MTLCommandBufferStatusEnqueued) return 0;
++    id<MTLBuffer> b[30];
++    uint64_t gpu[30]={0},host[30]={0};
++    for (unsigned i=0;i<30;i++) {
++        void *p=i==0?x[0]:i<13?inputs[i]:i==13?raw[0]:i<22?x[i-14]:raw[i-22];
++        b[i]=(__bridge id<MTLBuffer>)p;
++        id<MTLBuffer> buf=b[i];
++        NSUInteger minBytes=i>=22 || i==13 ? s->rows*4 :
++                            (i>=14 || !i) ? s->columns*2 : 2;
++        if (!buf || buf.device!=cb.device || buf.length<minBytes ||
++            buf.hazardTrackingMode!=MTLHazardTrackingModeTracked) return 0;
++        if (@available(macOS 13.0,*)) gpu[i]=buf.gpuAddress;
++        if (buf.storageMode==MTLStorageModeShared) {
++            host[i]=(uintptr_t)buf.contents;
++            if (!host[i]) return 0;
++        } else if (buf.storageMode!=MTLStorageModePrivate) return 0;
++        if (i>=14) for (unsigned j=1;j<i;++j) {
++            // Slots 0 and 13 duplicate the first token for valid_layout.
++            if (j==13) continue;
++            if (b[j]==buf || overlaps(gpu[j],gpu[i],b[j].length,buf.length) ||
++                overlaps(host[j],host[i],b[j].length,buf.length)) return 0;
++        }
++    }
++    if (!valid_layout(s,b)) return 0;
++    id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
++    if (!enc) return 0;
++    [enc setComputePipelineState:s->loop];
++    for (unsigned i=0;i<3;i++) [enc setBuffer:b[i+1] offset:0 atIndex:i];
++    [enc setBytes:&width length:sizeof(width) atIndex:3];
++    for (unsigned i=0;i<16;i++) [enc setBuffer:b[i+14] offset:0 atIndex:4+i];
++    [enc dispatchThreadgroups:MTLSizeMake(s->rows/8,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
++    [enc endEncoding];
++    return 1;
++}

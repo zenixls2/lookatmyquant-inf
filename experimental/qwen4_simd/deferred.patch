@@ -1,0 +1,357 @@
+--- /dev/null
++++ b/handoff.h
+@@ -0,0 +1,25 @@
++#pragma once
++#include "queue.h"
++
++// Private to this single-owner T1 path. The stack context lives until
++// cold_submit_after returns. Only the submitter owns a committed command.
++typedef struct {
++    q4_slot *slot;
++    unsigned layer;
++    native_qwen4_moe_submitter *owner;
++    native_qwen4_project_arena *arena;
++} q4_handoff;
++
++static int q4_on_preview(void *arg) {
++    q4_handoff *job=arg;
++    if (!job || !job->owner || !job->slot || job->slot->mode!=1 || !job->arena)
++        return EINVAL;
++    native_qwen4_moe_submitter *s=job->owner;
++    if (s->pending || s->active || job->arena->used) return EBUSY;
++    id<MTLCommandBuffer> cb=q4_peek(job->slot,s->queue,job->layer);
++    if (!cb) return EINVAL;
++    s->pending=cb;
++    s->active=job->arena;
++    q4_transfer(job->slot,cb);
++    return 0;
++}
+--- a/native_qwen4_cold_submit.h
++++ b/native_qwen4_cold_submit.h
+@@ -14,6 +14,10 @@
+     native_qwen4_cold_scratch scratch;
+     void *x, *signs, *gu_in, *routes;
+     uint32_t gu_disabled, dn_disabled;
++    // A single synchronous callback for a validated T1 preview. May commit
++    // independent shared work only. The cold slab remains inaccessible.
++    int (*on_preview)(void *);
++    void *job;
+ } native_qwen4_cold_batch;
+ 
+ /* Single-owner, non-reentrant. Retains the Metal queue and owns a route
+@@ -39,6 +43,14 @@
+ int native_qwen4_cold_submit_tail(native_qwen4_cold_submitter *s,
+     const native_qwen4_route_layout *layout, const native_qwen4_cold_batch *batch,
+     native_qwen4_tail_fn tail, const void *context);
++/* Private T1 continuation. Called synchronously once after commit, before
++ * the mandatory wait. Only submit independent shared work on this queue. No readback.
++ * Return 0 or an errno. Context expires on return, including EBUSY. */
++typedef int (*native_qwen4_after_commit_fn)(void *queue,void *arg);
++int native_qwen4_cold_submit_after(native_qwen4_cold_submitter *s,
++    const native_qwen4_route_layout *layout,const native_qwen4_cold_batch *batch,
++    native_qwen4_tail_fn tail,const void *context,
++    native_qwen4_after_commit_fn after,void *arg);
+ int native_qwen4_cold_submit_destroy(native_qwen4_cold_submitter *s);
+ #ifdef __cplusplus
+ }
+--- a/native_qwen4_cold_submit.m
++++ b/native_qwen4_cold_submit.m
+@@ -19,6 +19,8 @@
+     int submitted;
+     native_qwen4_tail_fn tail;
+     const void *context;
++    native_qwen4_after_commit_fn after;
++    void *after_arg;
+     native_qwen4_record_stats recording;
+ };
+ 
+@@ -80,6 +82,11 @@
+     int rc=native_qwen4_route_bind(s->layout,ranges,views,jobs,count,bound);
+     if (!rc && !s->command) {
+         if (!valid(b,s->queue.device,slab)) return EINVAL;
++        if (b->on_preview) {
++            if (!s->tail || s->rows!=1 || count!=8) return EINVAL;
++            int error=b->on_preview(b->job);
++            if (error) return error;
++        }
+         s->command=[s->queue commandBuffer];
+         if (!s->command) return EIO;
+         s->active=b->arena;
+@@ -98,10 +105,20 @@
+ static int fence(void *ctx) {
+     native_qwen4_cold_submitter *s=ctx;
+     if (!s->command) return 0;
++    int error=0;
+     if (!s->submitted) {
+         [s->command commit];
+         s->submitted=1;
+-    }
++        if (s->after) {
++            // Do not retain the token's stack pointer across a fence retry.
++            native_qwen4_after_commit_fn after=s->after;
++            void *arg=s->after_arg;
++            s->after=NULL;
++            s->after_arg=NULL;
++            error=after((__bridge void *)s->queue,arg);
++        }
++    }
++    // Even a failed continuation must not release an in-flight arena.
+     [s->command waitUntilCompleted];
+     MTLCommandBufferStatus status=s->command.status;
+     if (status!=MTLCommandBufferStatusCompleted && status!=MTLCommandBufferStatusError)
+@@ -109,7 +126,7 @@
+     // Terminal errors are drained too. Report once; route_stage's pending
+     // fence retry will find no readers and can proceed without resubmitting.
+     release_batch(s);
+-    return status==MTLCommandBufferStatusCompleted ? 0 : EIO;
++    return status==MTLCommandBufferStatusCompleted ? error : EIO;
+ }
+ 
+ native_qwen4_cold_submitter *native_qwen4_cold_submit_create(void *queue,
+@@ -139,7 +156,8 @@
+ 
+ static int submit(native_qwen4_cold_submitter *s,
+     const native_qwen4_route_layout *layout,size_t rows,const native_qwen4_cold_batch *b,
+-    native_qwen4_tail_fn tail,const void *context) {
++    native_qwen4_tail_fn tail,const void *context,
++    native_qwen4_after_commit_fn after,void *arg) {
+     if (!s || !layout || !rows || rows>NATIVE_QWEN4_ROWS) { errno=EINVAL; return 0; }
+     if (s->submitted) {
+         int error=fence(s);
+@@ -163,6 +181,8 @@
+     s->rows=rows;
+     s->tail=tail;
+     s->context=context;
++    s->after=after;
++    s->after_arg=arg;
+     int ok;
+     int error;
+     @autoreleasepool {
+@@ -177,20 +197,30 @@
+     s->batch=NULL;
+     s->tail=NULL;
+     s->context=NULL;
++    s->after=NULL;
++    s->after_arg=NULL;
+     if (!ok) errno=error;
+     return ok;
+ }
+ 
+ int native_qwen4_cold_submit_run(native_qwen4_cold_submitter *s,
+     const native_qwen4_route_layout *layout,size_t rows,const native_qwen4_cold_batch *b) {
+-    return submit(s,layout,rows,b,NULL,NULL);
++    return submit(s,layout,rows,b,NULL,NULL,NULL,NULL);
+ }
+ 
+ int native_qwen4_cold_submit_tail(native_qwen4_cold_submitter *s,
+     const native_qwen4_route_layout *layout,const native_qwen4_cold_batch *b,
+     native_qwen4_tail_fn tail,const void *context) {
+     if (!tail) { errno=EINVAL; return 0; }
+-    return submit(s,layout,1,b,tail,context);
++    return submit(s,layout,1,b,tail,context,NULL,NULL);
++}
++
++int native_qwen4_cold_submit_after(native_qwen4_cold_submitter *s,
++    const native_qwen4_route_layout *layout,const native_qwen4_cold_batch *b,
++    native_qwen4_tail_fn tail,const void *context,
++    native_qwen4_after_commit_fn after,void *arg) {
++    if (!tail) { errno=EINVAL; return 0; }
++    return submit(s,layout,1,b,tail,context,after,arg);
+ }
+ 
+ int native_qwen4_cold_submit_destroy(native_qwen4_cold_submitter *s) {
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -1,6 +1,7 @@
+ #import <Metal/Metal.h>
+ #include "native_qwen4_decode.h"
+ #include "native_qwen4_pipeline.h"
++#include "queue.h"
+ #include "native_qwen4_attn_block.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -17,6 +18,7 @@
+     int pending,invalid;
+ #if Q4_CHAIN_LAYERS
+     size_t folded;
++    q4_slot slot;
+ #endif
+     __strong id<MTLCommandBuffer> tail;
+ };
+@@ -57,6 +59,7 @@
+ 
+ int native_qwen4_decode_drain(native_qwen4_decode *s) {
+     if (!s) return 0;
++    if (!q4_cancel(&s->slot)) return 0;
+     if (!s->pending) return 1;
+     if (s->tail) {
+         [s->tail waitUntilCompleted];
+@@ -80,7 +83,11 @@
+ static int traverse(native_qwen4_decode *s,uint32_t *next) {
+     const native_qwen4_decode_bindings *b=&s->b;
+ #if Q4_CHAIN_LAYERS
+-    native_qwen4_pipeline pipeline={.b=b,.gates=s->gates,.folded=&s->folded};
++    q4_slot *q=&s->slot;
++    if (q->command || q->layer) return 0;
++    q->mode=1;
++    q->encoded=q->consumed=q->submitted=0;
++    native_qwen4_pipeline pipeline={.b=b,.gates=s->gates,.folded=&s->folded,.prerecord=q};
+ #endif
+     for (unsigned i=0;i<40;i++) {
+         @autoreleasepool {
+@@ -161,6 +168,8 @@
+     id<MTLBuffer> out=(__bridge id<MTLBuffer>)b->tail->token;
+     uint32_t prediction;
+     memcpy(&prediction,out.contents,sizeof(prediction));
++    if (q->encoded!=39 || q->consumed!=39 || q->submitted || q->command || q->layer)
++        return 0;
+     if (prediction>=NATIVE_QWEN4_VOCAB_SIZE || !finish(s,1)) return 0;
+     *next=prediction;
+     return 1;
+--- a/native_qwen4_moe_submit.m
++++ b/native_qwen4_moe_submit.m
+@@ -1,6 +1,7 @@
+ #import <Metal/Metal.h>
+ #include "native_qwen4_moe_submit.h"
+ #include "native_qwen4_pipeline.h"
++#include "queue.h"
+ #include "native_qwen4_profile.h"
+ #include <errno.h>
+ #include <stdlib.h>
+@@ -20,6 +21,8 @@
+     native_qwen4_timer hot_encode,hot_wait,cold_stage_submit_wait,reduce_encode,reduce_wait;
+ #endif
+ };
++
++#include "handoff.h"
+ 
+ native_qwen4_moe_submitter *native_qwen4_moe_submit_create(void *queue,
+     const native_qwen4_index *index,const native_qwen4_hot_store *store,
+@@ -194,6 +197,8 @@
+     // shared-only command overlaps the single pool of parallel reads.
+     if (rows!=1 || stats.slots<8 || v->slab || v->count) return EINVAL;
+     int shared=0;
++    q4_slot *slot=pipeline ? pipeline->prerecord : NULL;
++    native_qwen4_after_commit_fn after=slot && slot->mode && pipeline->next<40 ? q4_post : NULL;
+ #if Q4_CHAIN_LAYERS
+     shared=pipeline && pipeline->defer_shared;
+ #endif
+@@ -209,7 +214,10 @@
+     native_qwen4_tail_fn encode_tail=reduce_tail;
+     const void *tail_context=b;
+ #endif
+-    @autoreleasepool {
++    if (shared && slot && slot->mode) {
++        hot=q4_peek(slot,s->queue,layer);
++        if (!hot) return EIO;
++    } else @autoreleasepool {
+         id<MTLCommandBuffer> cb=[s->queue commandBuffer];
+         if (!cb) return EIO;
+ #if Q4_CHAIN_LAYERS
+@@ -249,17 +257,19 @@
+         native_qwen4_project_after_fence(b->hot);
+         return rc;
+     }
+-    if (hot) {
++    int defer=hot && tail && layout.plan.unique && slot && slot->mode==1;
++    q4_handoff job={slot,layer,s,b->hot};
++    if (hot && !defer) {
+         s->pending=hot;
+         s->active=b->hot;
+-        [hot commit];
++        q4_transfer(slot,hot);
+     }
+     native_qwen4_cold_batch cold={b->chain,b->gu_input,b->cold,b->scratch,
+-        b->x,v->gu_s_in,b->gu_in,b->routes,gu,dn};
++        b->x,v->gu_s_in,b->gu_in,b->routes,gu,dn,defer?q4_on_preview:NULL,defer?&job:NULL};
+     // The cold API includes staging, encoding (possibly reduce_tail) and its fence.
+     Q4_START(cold_start,rows==1 && layout.plan.unique);
+     int ok=tail && layout.plan.unique
+-        ? native_qwen4_cold_submit_tail(s->cold,&layout,&cold,encode_tail,tail_context)
++        ? native_qwen4_cold_submit_after(s->cold,&layout,&cold,encode_tail,tail_context,after,pipeline)
+         : native_qwen4_cold_submit_run(s->cold,&layout,rows,&cold);
+     if (!ok) {
+         rc=errno;
+--- a/native_qwen4_pipeline.h
++++ b/native_qwen4_pipeline.h
+@@ -13,6 +13,7 @@
+     const native_qwen4_decode_bindings *b;
+     void *const *gates;
+     size_t *folded;
++    struct native_qwen4_prerecord *prerecord;
+     native_qwen4_router *router;
+     native_qwen4_moe_submitter *submitter;
+     unsigned ready,next,recorded,defer_shared;
+--- /dev/null
++++ b/queue.h
+@@ -0,0 +1,70 @@
++#pragma once
++#include "native_qwen4_pipeline.h"
++#import <Metal/Metal.h>
++#include <errno.h>
++
++// One issuer and one tracked queue. The decoder owns the slot across
++// autorelease pools, including errors before handoff to the MoE submitter.
++typedef struct native_qwen4_prerecord {
++    __strong id<MTLCommandBuffer> command;
++    unsigned layer,mode;
++    size_t encoded,consumed,submitted;
++    double last_end,before,after,shared,routed;
++    unsigned overlaps;
++} q4_slot;
++
++static inline int q4_post(void *queue,void *arg) {
++    native_qwen4_pipeline *p=arg;
++    if (!p || !p->prerecord || !queue || !p->recorded || p->recorded!=p->next ||
++        p->next>=40 || !p->b || p->b->queue!=queue || !p->b->batch) return EINVAL;
++    q4_slot *s=p->prerecord;
++    if (s->command || s->layer || !s->mode || s->mode>2) return EINVAL;
++    id<MTLCommandQueue> q=(__bridge id<MTLCommandQueue>)queue;
++    id<MTLCommandBuffer> cb=[q commandBuffer];
++    if (!cb || cb.commandQueue!=q || cb.status!=MTLCommandBufferStatusNotEnqueued) return EIO;
++    // Only bind x and shared. Prior tracked writes precede this work and
++    // its result never participates in routing until C has completed.
++    const native_qwen4_moe_batch *b=p->b->batch;
++    if (!native_qwen4_shared_runtime_encode(p->b->shared,(__bridge void *)cb,
++                                            p->next,b->x,b->shared)) return EIO;
++    s->command=cb;
++    s->layer=p->next;
++    ++s->encoded;
++    if (s->mode==2) {
++        [cb commit];
++        ++s->submitted;
++    }
++    return 0;
++}
++
++// Inspect only. Errors in later layout validation still leave a drainable slot.
++static inline id<MTLCommandBuffer> q4_peek(q4_slot *s,id<MTLCommandQueue> q,unsigned layer) {
++    if (!s || !s->mode || s->mode>2 || !layer || layer!=s->layer ||
++        !s->command || s->command.commandQueue!=q) return nil;
++    if (s->mode==1 && s->command.status!=MTLCommandBufferStatusNotEnqueued) return nil;
++    return s->command;
++}
++
++// Caller has retained cb as the normal submitter pending command.
++static inline void q4_transfer(q4_slot *s,id<MTLCommandBuffer> cb) {
++    if (!s || s->mode!=2) [cb commit];
++    if (s && s->mode) {
++        ++s->consumed;
++        s->command=nil;
++        s->layer=0;
++    }
++}
++
++// A pending early submission is never forgotten on cancellation or retry.
++// Its result is discarded because the token will be rolled back.
++static inline int q4_cancel(q4_slot *s) {
++    if (!s->command) return 1;
++    if (s->mode==2) {
++        [s->command waitUntilCompleted];
++        MTLCommandBufferStatus st=s->command.status;
++        if (st!=MTLCommandBufferStatusCompleted && st!=MTLCommandBufferStatusError) return 0;
++    }
++    s->command=nil;
++    s->layer=0;
++    return 1;
++}

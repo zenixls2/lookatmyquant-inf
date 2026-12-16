@@ -1,0 +1,513 @@
+--- a/project_gu.metal
++++ b/project_gu.metal
+@@ -1,12 +1,109 @@
+-// qwen4_project_v1 2048 48
++// qwen4_project_scalar_v2 2048 48
+ #include <metal_stdlib>
+ using namespace metal;
+-#define SG 8u
++#define SG 4u
+ #define RPS 4u
+ 
++#define Q4_SHUFFLE 0
++#define Q4_USHORT 0
++#define Q4_SINGLE 0
++// Recover the sixteen values for one lane from the shared 12-bit history.
++// Each pair is a sliding (12 + Bits)-bit window on the same bit stream.
++// At most 10 additional bits are needed from the preceding lane.
+ template<uint Bits>
+-inline half2 trellis_pair(const threadgroup half *table,uint index) {
+-    return half2(table[index>>Bits],table[index&4095u]);
++inline uint2 q4_words(const device uint *row,uint c,uint columns,uint lane) {
++    (void)lane;
++    const uint rem=columns/16u-1u-c;
++    if (Bits==2) {
++        uint lo=row[rem];
++#if Q4_SHUFFLE
++        // Lanes 0 and 16 start new 16-column groups. Only their first
++        // iteration sees zero padding. Other iterations need the carry.
++        uint hi=simd_shuffle_up(lo,1u);
++        if (!lane) hi=c ? row[rem+1] : 0;
++#else
++        uint hi=c ? row[rem+1] : 0;
++#endif
++        return uint2(lo,hi);
++    }
++#if Q4_USHORT
++    // Each lane owns exactly 48 bits. Read the three aligned 16-bit
++    // units and the nine history bits, without crossing a row boundary.
++    const device ushort *p=(const device ushort *)row+3u*rem;
++    uint lo=uint(p[0])|(uint(p[1])<<16);
++    uint hi=uint(p[2])|(c ? uint(p[3])<<16 : 0u);
++    return uint2(lo,hi);
++#else
++    uint i=(rem*3)>>1;
++    uint a=row[i],b=row[i+1];
++    if (!(rem&1)) return uint2(a,b);
++    uint d=c ? row[i+2] : 0;
++    return uint2((a>>16)|(b<<16),(b>>16)|(d<<16));
++#endif
++}
++
++template<uint Shift>
++inline uint q4_extract(uint2 bits) {
++    if (Shift>=32) return bits.y>>((Shift-32)&31u);
++    uint val=bits.x>>(Shift&31u);
++    if (Shift>17) val|=bits.y<<((32-Shift)&31u);
++    return val;
++}
++
++template<uint Bits,uint Pair>
++inline half2 q4_window(const threadgroup half *stage,uint2 words) {
++    constexpr uint shift=(14u-2u*Pair)*Bits;
++#if Q4_SINGLE
++    uint x=q4_extract<shift+Bits>(words);
++    uint y=q4_extract<shift>(words);
++#else
++    uint y=q4_extract<shift>(words);
++    uint x=y>>Bits;
++#endif
++    return half2(stage[x&4095u],stage[y&4095u]);
++}
++
++// One lane processes Rows output channels, sharing 16 activations.
++// Two slots alternate successive decoded fragments. A group of rows
++// completes in original K order before the next FP32 update.
++template<uint Bits, uint Columns, uint Rows, bool Snake, bool Ahead>
++inline void q4_fragment(device const uint *codes, threadgroup const half *lut,
++        device const half *x, uint base, uint c, uint lane, thread float *sum) {
++    uint2 words[Rows];
++    half acc[Rows]={};
++    half2 w[2][Rows];
++    half2 a[2];
++    constexpr uint stride=Columns*Bits/32;
++    device const half2 *vec=(device const half2 *)(x+16*c);
++    #pragma unroll
++    for (uint i=0; i<Rows; ++i) {
++        words[i]=q4_words<Bits>(codes+(base+i)*stride,c,Columns,lane);
++        if (Ahead) w[0][i]=q4_window<Bits,0>(lut,words[i]);
++    }
++    if (Ahead) a[0]=vec[0];
++#define Q4_STEP(J) { \
++        constexpr uint slot=(J)&1; \
++        if (Ahead && (J)<7) a[1-slot]=vec[(J)+1]; \
++        if (!Ahead) a[slot]=vec[J]; \
++        _Pragma("unroll") \
++        for (uint k=0;k<Rows;++k) { \
++            uint i=(Snake && slot) ? Rows-1-k : k; \
++            if (Ahead && (J)<7) w[1-slot][i]=q4_window<Bits,((J)+1)%8>(lut,words[i]); \
++            if (!Ahead) w[slot][i]=q4_window<Bits,J>(lut,words[i]); \
++            acc[i]+=dot(w[slot][i],a[slot]); \
++        } \
++    }
++    Q4_STEP(0)
++    Q4_STEP(1)
++    Q4_STEP(2)
++    Q4_STEP(3)
++    Q4_STEP(4)
++    Q4_STEP(5)
++    Q4_STEP(6)
++    Q4_STEP(7)
++#undef Q4_STEP
++    #pragma unroll
++    for (uint i=0;i<Rows;++i) sum[i]+=float(acc[i]);
+ }
+ 
+ inline void umoe_f4_c1(const device half* x, const device uint* ecodes, const device half* escales, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const threadgroup half* stage, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint y_stride, uint x_div, uint s0, uint hl) {
+@@ -14,44 +111,9 @@
+     float acc0[RPS]; for (uint r = 0; r < RPS; r++) acc0[r] = 0.0f;
+     for (uint it = 0; it < 8u; it++) {
+         const uint c = hl + 16u * it;
+-        const uint col0 = c * 16u;
+-        half4 x0[4];
+-        x0[0] = *(const device half4*)(xp0 + col0 + 0u);
+-        x0[1] = *(const device half4*)(xp0 + col0 + 4u);
+-        x0[2] = *(const device half4*)(xp0 + col0 + 8u);
+-        x0[3] = *(const device half4*)(xp0 + col0 + 12u);
+         #pragma unroll
+-        for (uint r = 0; r < RPS; r++) {
+-            const uint row = (r0 + r);
+-            const uint B = (2048u - 16u * (c + 1u)) * 2u, w0 = B >> 5;
+-            const device uint* p = ecodes + (ulong)row * 128u + w0;
+-            const uint w0v = p[0], w1v = (w0 + 1u < 128u) ? p[1] : 0u;
+-            half hs0 = 0.0h;
+-            { const half2 v = trellis_pair<2>(stage,insert_bits(extract_bits(w0v, 28u, 4u), w1v, 4u, 10u));
+-              hs0 += dot(v, x0[0].xy);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,insert_bits(extract_bits(w0v, 24u, 8u), w1v, 8u, 6u));
+-              hs0 += dot(v, x0[0].zw);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,insert_bits(extract_bits(w0v, 20u, 12u), w1v, 12u, 2u));
+-              hs0 += dot(v, x0[1].xy);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,extract_bits(w0v, 16u, 14u));
+-              hs0 += dot(v, x0[1].zw);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,extract_bits(w0v, 12u, 14u));
+-              hs0 += dot(v, x0[2].xy);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,extract_bits(w0v, 8u, 14u));
+-              hs0 += dot(v, x0[2].zw);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,extract_bits(w0v, 4u, 14u));
+-              hs0 += dot(v, x0[3].xy);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,extract_bits(w0v, 0u, 14u));
+-              hs0 += dot(v, x0[3].zw);
+-            }
+-            acc0[r] += (float)hs0;
++        for (uint r=0;r<RPS;r+=4) {
++            q4_fragment<2,2048,4,false,true>(ecodes,stage,xp0,r0+r,c,hl,acc0+r);
+         }
+     }
+     #pragma unroll
+@@ -70,46 +132,9 @@
+     float acc0[RPS]; for (uint r = 0; r < RPS; r++) acc0[r] = 0.0f;
+     for (uint it = 0; it < 8u; it++) {
+         const uint c = hl + 16u * it;
+-        const uint col0 = c * 16u;
+-        half4 x0[4];
+-        x0[0] = *(const device half4*)(xp0 + col0 + 0u);
+-        x0[1] = *(const device half4*)(xp0 + col0 + 4u);
+-        x0[2] = *(const device half4*)(xp0 + col0 + 8u);
+-        x0[3] = *(const device half4*)(xp0 + col0 + 12u);
+         #pragma unroll
+-        for (uint r = 0; r < RPS; r++) {
+-            const uint row = (r0 + r);
+-            const uint B = (2048u - 16u * (c + 1u)) * 3u, w0 = B >> 5;
+-            const uint o = B & 31u;
+-            const device uint* p = ecodes + (ulong)row * 192u + w0;
+-            uint w0v = p[0], w1v = (w0 + 1u < 192u) ? p[1] : 0u, w2v = (w0 + 2u < 192u) ? p[2] : 0u;
+-            if (o != 0u) { w0v = (w0v >> 16u) | (w1v << 16u); w1v = (w1v >> 16u) | (w2v << 16u); w2v >>= 16u; }
+-            half hs0 = 0.0h;
+-            { const half2 v = trellis_pair<3>(stage,extract_bits(w1v, 10u, 15u));
+-              hs0 += dot(v, x0[0].xy);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,extract_bits(w1v, 4u, 15u));
+-              hs0 += dot(v, x0[0].zw);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,insert_bits(extract_bits(w0v, 30u, 2u), w1v, 2u, 13u));
+-              hs0 += dot(v, x0[1].xy);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,insert_bits(extract_bits(w0v, 24u, 8u), w1v, 8u, 7u));
+-              hs0 += dot(v, x0[1].zw);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,insert_bits(extract_bits(w0v, 18u, 14u), w1v, 14u, 1u));
+-              hs0 += dot(v, x0[2].xy);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,extract_bits(w0v, 12u, 15u));
+-              hs0 += dot(v, x0[2].zw);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,extract_bits(w0v, 6u, 15u));
+-              hs0 += dot(v, x0[3].xy);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,extract_bits(w0v, 0u, 15u));
+-              hs0 += dot(v, x0[3].zw);
+-            }
+-            acc0[r] += (float)hs0;
++        for (uint r=0;r<RPS;r+=4) {
++            q4_fragment<3,2048,4,false,true>(ecodes,stage,xp0,r0+r,c,hl,acc0+r);
+         }
+     }
+     #pragma unroll
+@@ -151,8 +176,8 @@
+ threadgroup half4 tg_ht2[1];
+ threadgroup half2 tg_ht3[1];
+ const device half4* tv_rtr1 = (const device half4*)lut_rtr1;
+-const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+-const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
++
++
+ threadgroup half4 vectors[1024];
+ threadgroup half *staged = (threadgroup half *)vectors;
+ // The host validates the row count before dispatch. A complete
+@@ -166,11 +191,9 @@
+     const uint r0 = ((rb % tiles) * (SG * 2u) + simd * 2u + hw) * RPS;
+     const uint r_loc = r0, m_grp = m_rows;
+     const uint fid = exp_fid[eid];
+-    const device half2 *source=(fid==4u ? tv_rtr2 : tv_rtr3);
+-    // Pair i stores scalar i in its second component for i < 4096.
+-    const device half4 *pairs=(const device half4 *)source;
++    const device half *source=fid==4u?lut_rtr2:(fid==5u?lut_rtr3:scalar_luts);
+     for (uint i=tid;i<1024u;i+=SG*32u)
+-        vectors[i]=half4(pairs[2*i].yw,pairs[2*i+1].yw);
++        vectors[i]=((const device half4 *)source)[i];
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     const device uint* ecodes = codes + exp_code_off[eid];
+     const device half* escales = scales + exp_scale_off[eid];
+@@ -284,13 +307,8 @@
+     constexpr uint columns=Q4_PAIR_COLUMNS, rows=columns==2048?1024:2048;
+     const Q4Pair p=packets[g/(rows/64)];
+     threadgroup half4 table[1024];
+-    for (uint i=tid;i<1024;i+=256) {
+-        if (columns==512 && p.format==6) table[i]=four[i];
+-        else {
+-            device const half4 *src=p.format==4?two:three;
+-            table[i]=half4(src[2*i].yw,src[2*i+1].yw);
+-        }
+-    }
++    device const half4 *src=p.format==4?two:(p.format==5?three:four);
++    for (uint i=tid;i<1024;i+=256) table[i]=src[i];
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     threadgroup const half *lut=(threadgroup const half *)table;
+     device const half4 *xs[]={x0,x1,x2,x3,x4,x5,x6,x7};
+--- a/project_dn.metal
++++ b/project_dn.metal
+@@ -1,12 +1,109 @@
+-// qwen4_project_v1 512 112
++// qwen4_project_scalar_v2 512 112
+ #include <metal_stdlib>
+ using namespace metal;
+-#define SG 8u
++#define SG 4u
+ #define RPS 4u
+ 
++#define Q4_SHUFFLE 0
++#define Q4_USHORT 0
++#define Q4_SINGLE 0
++// Recover the sixteen values for one lane from the shared 12-bit history.
++// Each pair is a sliding (12 + Bits)-bit window on the same bit stream.
++// At most 10 additional bits are needed from the preceding lane.
+ template<uint Bits>
+-inline half2 trellis_pair(const threadgroup half *table,uint index) {
+-    return half2(table[index>>Bits],table[index&4095u]);
++inline uint2 q4_words(const device uint *row,uint c,uint columns,uint lane) {
++    (void)lane;
++    const uint rem=columns/16u-1u-c;
++    if (Bits==2) {
++        uint lo=row[rem];
++#if Q4_SHUFFLE
++        // Lanes 0 and 16 start new 16-column groups. Only their first
++        // iteration sees zero padding. Other iterations need the carry.
++        uint hi=simd_shuffle_up(lo,1u);
++        if (!lane) hi=c ? row[rem+1] : 0;
++#else
++        uint hi=c ? row[rem+1] : 0;
++#endif
++        return uint2(lo,hi);
++    }
++#if Q4_USHORT
++    // Each lane owns exactly 48 bits. Read the three aligned 16-bit
++    // units and the nine history bits, without crossing a row boundary.
++    const device ushort *p=(const device ushort *)row+3u*rem;
++    uint lo=uint(p[0])|(uint(p[1])<<16);
++    uint hi=uint(p[2])|(c ? uint(p[3])<<16 : 0u);
++    return uint2(lo,hi);
++#else
++    uint i=(rem*3)>>1;
++    uint a=row[i],b=row[i+1];
++    if (!(rem&1)) return uint2(a,b);
++    uint d=c ? row[i+2] : 0;
++    return uint2((a>>16)|(b<<16),(b>>16)|(d<<16));
++#endif
++}
++
++template<uint Shift>
++inline uint q4_extract(uint2 bits) {
++    if (Shift>=32) return bits.y>>((Shift-32)&31u);
++    uint val=bits.x>>(Shift&31u);
++    if (Shift>17) val|=bits.y<<((32-Shift)&31u);
++    return val;
++}
++
++template<uint Bits,uint Pair>
++inline half2 q4_window(const threadgroup half *stage,uint2 words) {
++    constexpr uint shift=(14u-2u*Pair)*Bits;
++#if Q4_SINGLE
++    uint x=q4_extract<shift+Bits>(words);
++    uint y=q4_extract<shift>(words);
++#else
++    uint y=q4_extract<shift>(words);
++    uint x=y>>Bits;
++#endif
++    return half2(stage[x&4095u],stage[y&4095u]);
++}
++
++// One lane processes Rows output channels, sharing 16 activations.
++// Two slots alternate successive decoded fragments. A group of rows
++// completes in original K order before the next FP32 update.
++template<uint Bits, uint Columns, uint Rows, bool Snake, bool Ahead>
++inline void q4_fragment(device const uint *codes, threadgroup const half *lut,
++        device const half *x, uint base, uint c, uint lane, thread float *sum) {
++    uint2 words[Rows];
++    half acc[Rows]={};
++    half2 w[2][Rows];
++    half2 a[2];
++    constexpr uint stride=Columns*Bits/32;
++    device const half2 *vec=(device const half2 *)(x+16*c);
++    #pragma unroll
++    for (uint i=0; i<Rows; ++i) {
++        words[i]=q4_words<Bits>(codes+(base+i)*stride,c,Columns,lane);
++        if (Ahead) w[0][i]=q4_window<Bits,0>(lut,words[i]);
++    }
++    if (Ahead) a[0]=vec[0];
++#define Q4_STEP(J) { \
++        constexpr uint slot=(J)&1; \
++        if (Ahead && (J)<7) a[1-slot]=vec[(J)+1]; \
++        if (!Ahead) a[slot]=vec[J]; \
++        _Pragma("unroll") \
++        for (uint k=0;k<Rows;++k) { \
++            uint i=(Snake && slot) ? Rows-1-k : k; \
++            if (Ahead && (J)<7) w[1-slot][i]=q4_window<Bits,((J)+1)%8>(lut,words[i]); \
++            if (!Ahead) w[slot][i]=q4_window<Bits,J>(lut,words[i]); \
++            acc[i]+=dot(w[slot][i],a[slot]); \
++        } \
++    }
++    Q4_STEP(0)
++    Q4_STEP(1)
++    Q4_STEP(2)
++    Q4_STEP(3)
++    Q4_STEP(4)
++    Q4_STEP(5)
++    Q4_STEP(6)
++    Q4_STEP(7)
++#undef Q4_STEP
++    #pragma unroll
++    for (uint i=0;i<Rows;++i) sum[i]+=float(acc[i]);
+ }
+ 
+ inline void umoe_f4_c1(const device half* x, const device uint* ecodes, const device half* escales, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const threadgroup half* stage, device float* y, uint r0, uint m_rows, uint y_stride, uint x_div, uint s0, uint hl) {
+@@ -14,44 +111,9 @@
+     float acc0[RPS]; for (uint r = 0; r < RPS; r++) acc0[r] = 0.0f;
+     for (uint it = 0; it < 2u; it++) {
+         const uint c = hl + 16u * it;
+-        const uint col0 = c * 16u;
+-        half4 x0[4];
+-        x0[0] = *(const device half4*)(xp0 + col0 + 0u);
+-        x0[1] = *(const device half4*)(xp0 + col0 + 4u);
+-        x0[2] = *(const device half4*)(xp0 + col0 + 8u);
+-        x0[3] = *(const device half4*)(xp0 + col0 + 12u);
+-        #pragma unroll
+-        for (uint r = 0; r < RPS; r++) {
+-            const uint row = (r0 + r);
+-            const uint B = (512u - 16u * (c + 1u)) * 2u, w0 = B >> 5;
+-            const device uint* p = ecodes + (ulong)row * 32u + w0;
+-            const uint w0v = p[0], w1v = (w0 + 1u < 32u) ? p[1] : 0u;
+-            half hs0 = 0.0h;
+-            { const half2 v = trellis_pair<2>(stage,insert_bits(extract_bits(w0v, 28u, 4u), w1v, 4u, 10u));
+-              hs0 += dot(v, x0[0].xy);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,insert_bits(extract_bits(w0v, 24u, 8u), w1v, 8u, 6u));
+-              hs0 += dot(v, x0[0].zw);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,insert_bits(extract_bits(w0v, 20u, 12u), w1v, 12u, 2u));
+-              hs0 += dot(v, x0[1].xy);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,extract_bits(w0v, 16u, 14u));
+-              hs0 += dot(v, x0[1].zw);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,extract_bits(w0v, 12u, 14u));
+-              hs0 += dot(v, x0[2].xy);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,extract_bits(w0v, 8u, 14u));
+-              hs0 += dot(v, x0[2].zw);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,extract_bits(w0v, 4u, 14u));
+-              hs0 += dot(v, x0[3].xy);
+-            }
+-            { const half2 v = trellis_pair<2>(stage,extract_bits(w0v, 0u, 14u));
+-              hs0 += dot(v, x0[3].zw);
+-            }
+-            acc0[r] += (float)hs0;
++        #pragma unroll
++        for (uint r=0;r<RPS;r+=4) {
++            q4_fragment<2,512,4,false,true>(ecodes,stage,xp0,r0+r,c,hl,acc0+r);
+         }
+     }
+     #pragma unroll
+@@ -70,46 +132,9 @@
+     float acc0[RPS]; for (uint r = 0; r < RPS; r++) acc0[r] = 0.0f;
+     for (uint it = 0; it < 2u; it++) {
+         const uint c = hl + 16u * it;
+-        const uint col0 = c * 16u;
+-        half4 x0[4];
+-        x0[0] = *(const device half4*)(xp0 + col0 + 0u);
+-        x0[1] = *(const device half4*)(xp0 + col0 + 4u);
+-        x0[2] = *(const device half4*)(xp0 + col0 + 8u);
+-        x0[3] = *(const device half4*)(xp0 + col0 + 12u);
+-        #pragma unroll
+-        for (uint r = 0; r < RPS; r++) {
+-            const uint row = (r0 + r);
+-            const uint B = (512u - 16u * (c + 1u)) * 3u, w0 = B >> 5;
+-            const uint o = B & 31u;
+-            const device uint* p = ecodes + (ulong)row * 48u + w0;
+-            uint w0v = p[0], w1v = (w0 + 1u < 48u) ? p[1] : 0u, w2v = (w0 + 2u < 48u) ? p[2] : 0u;
+-            if (o != 0u) { w0v = (w0v >> 16u) | (w1v << 16u); w1v = (w1v >> 16u) | (w2v << 16u); w2v >>= 16u; }
+-            half hs0 = 0.0h;
+-            { const half2 v = trellis_pair<3>(stage,extract_bits(w1v, 10u, 15u));
+-              hs0 += dot(v, x0[0].xy);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,extract_bits(w1v, 4u, 15u));
+-              hs0 += dot(v, x0[0].zw);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,insert_bits(extract_bits(w0v, 30u, 2u), w1v, 2u, 13u));
+-              hs0 += dot(v, x0[1].xy);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,insert_bits(extract_bits(w0v, 24u, 8u), w1v, 8u, 7u));
+-              hs0 += dot(v, x0[1].zw);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,insert_bits(extract_bits(w0v, 18u, 14u), w1v, 14u, 1u));
+-              hs0 += dot(v, x0[2].xy);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,extract_bits(w0v, 12u, 15u));
+-              hs0 += dot(v, x0[2].zw);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,extract_bits(w0v, 6u, 15u));
+-              hs0 += dot(v, x0[3].xy);
+-            }
+-            { const half2 v = trellis_pair<3>(stage,extract_bits(w0v, 0u, 15u));
+-              hs0 += dot(v, x0[3].zw);
+-            }
+-            acc0[r] += (float)hs0;
++        #pragma unroll
++        for (uint r=0;r<RPS;r+=4) {
++            q4_fragment<3,512,4,false,true>(ecodes,stage,xp0,r0+r,c,hl,acc0+r);
+         }
+     }
+     #pragma unroll
+@@ -215,8 +240,8 @@
+ threadgroup half4 tg_ht2[1];
+ threadgroup half2 tg_ht3[1];
+ const device half4* tv_rtr1 = (const device half4*)lut_rtr1;
+-const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+-const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
++
++
+ threadgroup half4 vectors[1024];
+ threadgroup half *staged = (threadgroup half *)vectors;
+ // The host validates the row count before dispatch. A complete
+@@ -230,15 +255,9 @@
+     const uint r0 = ((rb % tiles) * (SG * 2u) + simd * 2u + hw) * RPS;
+     const uint r_loc = r0, m_grp = m_rows;
+     const uint fid = exp_fid[eid];
+-    if (fid==6u) {
+-        for (uint i=tid;i<1024u;i+=SG*32u) vectors[i]=((const device half4 *)scalar_luts)[i];
+-    } else {
+-        const device half2 *source=(fid==4u ? tv_rtr2 : tv_rtr3);
+-        // Pair i stores scalar i in its second component for i < 4096.
+-        const device half4 *pairs=(const device half4 *)source;
+-        for (uint i=tid;i<1024u;i+=SG*32u)
+-            vectors[i]=half4(pairs[2*i].yw,pairs[2*i+1].yw);
+-    }
++    const device half *source=fid==4u?lut_rtr2:(fid==5u?lut_rtr3:scalar_luts);
++    for (uint i=tid;i<1024u;i+=SG*32u)
++        vectors[i]=((const device half4 *)source)[i];
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     const device uint* ecodes = codes + exp_code_off[eid];
+     const device half* escales = scales + exp_scale_off[eid];
+@@ -353,13 +372,8 @@
+     constexpr uint columns=Q4_PAIR_COLUMNS, rows=columns==2048?1024:2048;
+     const Q4Pair p=packets[g/(rows/64)];
+     threadgroup half4 table[1024];
+-    for (uint i=tid;i<1024;i+=256) {
+-        if (columns==512 && p.format==6) table[i]=four[i];
+-        else {
+-            device const half4 *src=p.format==4?two:three;
+-            table[i]=half4(src[2*i].yw,src[2*i+1].yw);
+-        }
+-    }
++    device const half4 *src=p.format==4?two:(p.format==5?three:four);
++    for (uint i=tid;i<1024;i+=256) table[i]=src[i];
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     threadgroup const half *lut=(threadgroup const half *)table;
+     device const half4 *xs[]={x0,x1,x2,x3,x4,x5,x6,x7};

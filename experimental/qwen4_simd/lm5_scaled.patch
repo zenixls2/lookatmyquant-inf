@@ -1,0 +1,36 @@
+--- a/qwen4_attn_lm5.metal
++++ b/qwen4_attn_lm5.metal
+@@ -26,7 +26,12 @@
+     const uint begin=split*tiles/splits, end=(split+1)*tiles/splits;
+     const uint fm=att_row(lane), fn=att_col(lane);
+     const uint base=group.x*8;
+-    const float scale=float(scales[base+fm]);
++    // Cooperatively scale every possible row code once in FP32.
++    threadgroup float cache[256];
++    float value=levels[lane];
++    for (uint row=split;row<8;row+=splits)
++        cache[row*32+lane]=value*float(scales[base+row]);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
+     simdgroup_float8x8 sum=simdgroup_float8x8(0.0f);
+     // Four FP32 matrix products per tile, with x in column zero.
+     for (uint tile=begin;tile<end;++tile) {
+@@ -36,12 +41,16 @@
+         for (uint k=0;k<4;k++) {
+             uint pair=att_pair(lo,hi,k);
+             simdgroup_float8x8 lhs,rhs;
+-            lhs.thread_elements()[0]=levels[pair&31u]*scale;
+-            lhs.thread_elements()[1]=levels[pair>>5]*scale;
+-            rhs.thread_elements()[0]=fn==0 ? float(x[tile*32+8*k+fm]) : 0.0f;
++            lhs.thread_elements()[0]=cache[fm*32+(pair&31u)];
++            lhs.thread_elements()[1]=cache[fm*32+(pair>>5)];
++            rhs.thread_elements()[0]=float(x[tile*32+8*k+fm]);
+             rhs.thread_elements()[1]=0.0f;
+             simdgroup_multiply_accumulate(sum,lhs,rhs,sum);
+         }
++    }
++    if (splits==1) {
++        if (!fn) y[base+fm]=sum.thread_elements()[0];
++        return;
+     }
+     if (!fn) xs[split*8+fm]=sum.thread_elements()[0];
+     threadgroup_barrier(mem_flags::mem_threadgroup);

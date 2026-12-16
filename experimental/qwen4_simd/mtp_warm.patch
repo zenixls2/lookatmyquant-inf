@@ -1,0 +1,137 @@
+--- a/native_qwen4_attn_block.c
++++ b/native_qwen4_attn_block.c
+@@ -109,7 +109,7 @@
+     if (!s || !s->view || s->layer!=layer || s->linear!=l->linear || s->full!=l->full)
+         return -1;
+     const native_qwen4_attn_view *v=s->view;
+-    int enable=w->use3 && width==3 && getenv("Q4_TILE3")!=NULL;
++    int enable=w->warm_loop || (w->use3 && width==3 && getenv("Q4_TILE3")!=NULL);
+     int q=s->full && (v->q_proj.format==NATIVE_QWEN4_SHARED_LM5 ||
+                        (enable && tiled_format(v->q_proj.format)));
+     const native_qwen4_attn_projection_view *op=s->full ? &v->o_proj : &v->out_proj;
+--- a/native_qwen4_attn_block.h
++++ b/native_qwen4_attn_block.h
+@@ -50,7 +50,7 @@
+     void *x[8],*rotated[8],*raw[8],*aux[8],*core[8];
+     void *hyper[8],*inj[8],*moe[8],*result[8];
+     void *hc_norm[3],*hc_down[3],*hc_act[3],*hc_up[3],*hc_rot[3];
+-    unsigned use3,hc_blocks;
++    unsigned use3,hc_blocks,warm_loop,pipelined;
+     unsigned dispatches,positions,tiles,tokens;
+ } q4_group;
+ // 0 means the existing scalar prefix should be used. Failure after any
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -429,7 +429,10 @@
+     int encoded=0;
+     const int submitted=ready;
+     if (submitted) [shared commit];
+-    int deferred=s->picks && s->early;
++    // The preview names pinned offsets only. Stage payloads are off limits
++    // until wait has succeeded and the returned ranges match byte for byte.
++    const int warm_pipe=s->warm && getenv("Q4_WARM_PIPE");
++    int deferred=warm_pipe || (s->picks && s->early);
+     if (!deferred) {
+         ready=native_qwen4_stage_wait(stage,ranges,8*width) && ready;
+         joined_at=q4_clock();
+@@ -445,7 +448,9 @@
+         cb=(__bridge void *)cmd;
+         encoded=cmd!=nil;
+         if (encoded && width>1) {
+-            encoded=q4_group_experts(b,cb,width,layout,ranges,current,state,r,v->gu_s_in,slab,gu,dn,s->picks && width==3 && getenv("Q4_DIRECT3"));
++            int direct=(s->picks && width==3 && getenv("Q4_DIRECT3")) ||
++                       (s->warm && getenv("Q4_WARM_DIRECT"));
++            encoded=q4_group_experts(b,cb,width,layout,ranges,current,state,r,v->gu_s_in,slab,gu,dn,direct);
+         } else if (encoded) {
+             native_qwen4_route_job jobs[8];
+             encoded=!native_qwen4_route_bind(&layout[0],ranges,8,layout[0].plan.jobs,8,jobs) &&
+@@ -464,7 +469,8 @@
+         int joined=native_qwen4_stage_wait(stage,actual,8*width);
+         joined_at=q4_clock();
+         int valid=ready && joined && encoded && !memcmp(ranges,actual,8*width*sizeof(*actual));
+-        if (!q4_submit_pair(queue,shared,cmd,submitted,valid,s->chain,&go,&ahead)) return 0;
++        if (!q4_submit_pair(queue,shared,cmd,submitted,valid,warm_pipe || s->chain,&go,&ahead)) return 0;
++        if (warm_pipe) ++current[0].work->pipelined;
+     } else {
+         go=q4_clock();
+         if (!encoded || !bulk_fence(cmd)) return 0;
+@@ -557,6 +563,7 @@
+     bulk_inputs inputs[2][BulkWidth]={0};
+     q4_group work={0};
+     work.use3=s->picks && n==3 && getenv("Q4_HC3")!=NULL;
++    work.warm_loop=s->warm && getenv("Q4_WARM_LOOP");
+     inputs[0][0].work=inputs[1][0].work=&work;
+ #define BULK_GET(dst,len) do { if (!((dst)=q4_take(keep,dev,(len),&cursor,reuse))) return 0; } while (0)
+     for (unsigned i=0;i<n;i++) {
+@@ -675,6 +682,7 @@
+             memcpy(s->warm+8192*i,b.contents,16384);
+         }
+     }
++    if (s->warm) fprintf(stderr,"q4warm_schedule %u %u\n",rows[0].direct,work.pipelined);
+     fprintf(stderr,"q4tile dispatches=%u projections=%u\n",work.tiles,work.tokens);
+     fprintf(stderr,"q4group dispatches=%u projections=%u\n",work.dispatches,work.positions);
+     fprintf(stderr,"q4pairs groups=%u jobs=%u packets=%u\n",
+--- a/native_qwen4_shared_dense.m
++++ b/native_qwen4_shared_dense.m
+@@ -10,7 +10,7 @@
+ #endif
+ 
+ struct native_qwen4_shared_dense {
+-    __strong id<MTLComputePipelineState> pipeline,loop;
++    __strong id<MTLComputePipelineState> pipeline,loop,prompt;
+     unsigned columns, rows, formats, count, threads;
+ };
+ 
+@@ -72,7 +72,7 @@
+                 failure.localizedDescription.UTF8String ?: "unsupported shared dense pipeline");
+             return NULL;
+         }
+-        id<MTLComputePipelineState> loop=nil;
++        id<MTLComputePipelineState> loop=nil,prompt=nil;
+         if (!strncmp(source,"// qwen4_attn_v1 ",17) && rows>512 &&
+             (formats==1024 || formats==2048)) {
+             id<MTLFunction> batch=[lib newFunctionWithName:@"q4_dense_loop"];
+@@ -80,11 +80,17 @@
+             loop=[dev newComputePipelineStateWithFunction:batch error:&failure];
+             if (!loop || loop.threadExecutionWidth!=32 || loop.maxTotalThreadsPerThreadgroup<128)
+                 return NULL;
++            id<MTLFunction> wide=[lib newFunctionWithName:@"q4_dense_prompt"];
++            if (!wide) return NULL;
++            prompt=[dev newComputePipelineStateWithFunction:wide error:&failure];
++            if (!prompt || prompt.threadExecutionWidth!=32 || prompt.maxTotalThreadsPerThreadgroup<128)
++                return NULL;
+         }
+         native_qwen4_shared_dense *s=calloc(1,sizeof(*s));
+         if (s) {
+             s->pipeline=pipeline;
+             s->loop=loop;
++            s->prompt=prompt;
+             s->columns=columns;
+             s->rows=rows;
+             s->threads=threads;
+@@ -99,6 +105,7 @@
+     if (!s) return;
+     s->pipeline=nil;
+     s->loop=nil;
++    s->prompt=nil;
+     free(s);
+ }
+ 
+@@ -169,7 +176,7 @@
+ // All eight rows have distinct private prefill scratch even in the tail.
+ int q4_dense_loop(native_qwen4_shared_dense *s, void *command,
+     void *const inputs[13],unsigned width,void *const x[8],void *const raw[8]) {
+-    if (!s || !s->loop || !command || !inputs || !x || !raw || width!=3 ||
++    if (!s || !s->loop || !s->prompt || !command || !inputs || !x || !raw || width<2 || width>8 ||
+         s->count!=1 || (s->formats!=1024 && s->formats!=2048)) return 0;
+     id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
+     if (cb.device!=s->loop.device || cb.status>MTLCommandBufferStatusEnqueued) return 0;
+@@ -198,7 +205,7 @@
+     if (!valid_layout(s,b)) return 0;
+     id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+     if (!enc) return 0;
+-    [enc setComputePipelineState:s->loop];
++    [enc setComputePipelineState:(width==3 ? s->loop : s->prompt)];
+     for (unsigned i=0;i<3;i++) [enc setBuffer:b[i+1] offset:0 atIndex:i];
+     [enc setBytes:&width length:sizeof(width) atIndex:3];
+     for (unsigned i=0;i<16;i++) [enc setBuffer:b[i+14] offset:0 atIndex:4+i];

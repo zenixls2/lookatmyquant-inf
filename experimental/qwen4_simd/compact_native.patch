@@ -1,0 +1,123 @@
+--- a/native_qwen4_moe_init.m
++++ b/native_qwen4_moe_init.m
+@@ -67,7 +67,9 @@
+         if (![h[names[i]] isEqual:expected]) return 0;
+     }
+     if (file.length-8-length!=end) return 0;
+-    const size_t sizes[]={1024,1024,1024,131072,65536,131072,8192};
++// V2. Three compact tables, distinct dummy bindings for unused formats.
++    const size_t sizes[]={1024,1024,1024,1024,8192,8192,8192};
++    size_t requested=0, allocated=0;
+     for (unsigned i=0;i<7;i++) {
+         id<MTLBuffer> b=[dev newBufferWithLength:sizes[i]
+             options:MTLResourceStorageModeShared|MTLResourceHazardTrackingModeTracked];
+@@ -76,20 +78,19 @@
+             b.hazardTrackingMode!=MTLHazardTrackingModeTracked) return 0;
+         s->tables[i]=b;
+         s->chain.gu_luts[i]=s->chain.dn_luts[i]=(__bridge void *)b;
+-        if (i<4) { memset(b.contents,0,sizes[i]); continue; } // unused HT and RTR1
++        requested+=b.length;
++        allocated+=b.allocatedSize;
++        if (i<4) { memset(b.contents,0,sizes[i]); continue; }
++        if (sizes[i]!=Levels*sizeof(_Float16)) return 0;
+         const float *src=(const float *)((const char *)file.bytes+8+length+offsets[i+1]);
+-        _Float16 values[Levels],*dst=b.contents;
++        _Float16 *dst=b.contents;
+         for (unsigned j=0;j<Levels;j++) {
+-            values[j]=(_Float16)src[j];
+-            if (!isfinite((float)values[j])) return 0;
+-        }
+-        unsigned bits=i-2;
+-        if (bits==4) memcpy(dst,values,sizeof(values));
+-        else for (unsigned j=0;j<((unsigned)Levels<<bits);j++) {
+-            dst[2*j]=values[j>>bits]; // older state first
+-            dst[2*j+1]=values[j & (Levels-1)];
+-        }
+-    }
++            dst[j]=(_Float16)src[j];
++            if (!isfinite((float)dst[j])) return 0;
++        }
++    }
++    fprintf(stderr,"q4compact %zu %zu\n",requested,allocated);
++
+     return 1;
+ }
+ 
+@@ -103,8 +104,8 @@
+         if (!data.length || memchr(data.bytes,0,data.length)) return 0;
+         NSString *text=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+         const char *src=text.UTF8String;
+-        if (!src || (!i && ![text hasPrefix:@"// qwen4_project_v1 2048 48\n"]) ||
+-            (i==1 && ![text hasPrefix:@"// qwen4_project_v1 512 112\n"])) return 0;
++        if (!src || (!i && ![text hasPrefix:@"// qwen4_project_scalar_v2 2048 48\n"]) ||
++            (i==1 && ![text hasPrefix:@"// qwen4_project_scalar_v2 512 112\n"])) return 0;
+         if (err && n) snprintf(err,n,"failed to compile %s",files[i]);
+         void *p=NULL;
+         switch (i) {
+--- a/native_qwen4_project.m
++++ b/native_qwen4_project.m
+@@ -18,9 +18,9 @@
+         unsigned columns, formats;
+         char end;
+         if (!device || !source ||
+-            sscanf(source,"// qwen4_project_v1 %4u %6u%c",&columns,&formats,&end)!=3 ||
++            sscanf(source,"// qwen4_project_scalar_v2 %4u %6u%c",&columns,&formats,&end)!=3 ||
+             end!='\n' || (columns!=512 && columns!=2048) ||
+-            !formats || (formats & ~0x3f07fu)) {
++            formats!=(columns==2048?48u:112u)) {
+             if (error && error_bytes) snprintf(error,error_bytes,"invalid projection descriptor");
+             return NULL;
+         }
+@@ -81,17 +81,8 @@
+         b[0].length<2*p->columns*(1+(routes-1)/divisor) ||
+         out.length<4*routes*rows) return 0;
+ 
+-    // HT tables are staged unconditionally. Periodic mixes replace vector
+-    // RTR tables with one 4096-half scalar table per compiled RTR format.
+-    for (unsigned i=0;i<3;++i)
+-        if ((p->formats & (1u<<i)) && b[6+i].length<4096) return 0;
+-    if (p->formats & 0x3f000u) {
+-        if (b[12].length<8192u*__builtin_popcount(p->formats & ~7u)) return 0;
+-    } else {
+-        const size_t bytes[]={131072,65536,131072,8192};
+-        for (unsigned i=0;i<4;++i)
+-            if ((p->formats & (8u<<i)) && b[9+i].length<bytes[i]) return 0;
+-    }
++    for (unsigned i=10;i<=12;++i)
++        if (b[i].length!=8192) return 0;
+     // Quarter-bits per weight, indexed by the pinned internal format ID.
+     const unsigned rate[]={4,8,12,4,8,12,16,0,0,0,0,0,6,9,10,11,14,20};
+     for (size_t i=0;i<routes;++i) {
+@@ -127,7 +118,7 @@
+     for (unsigned i=0;i<15;++i)
+         [encoder setBuffer:b[i] offset:0 atIndex:i];
+     [encoder setBuffer:out offset:0 atIndex:15];
+-    [encoder dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
++    [encoder dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+     [encoder endEncoding];
+     return 1;
+ }
+@@ -151,10 +142,10 @@
+     if (!q4_plan(jobs,width,dn,b.length,&s)) return 0;
+     id<MTLBuffer> all[20];
+     all[0]=b;
+-    const size_t minBytes[3]={65536,131072,8192};
++
+     for (unsigned i=0;i<3;++i) {
+         all[i+1]=(__bridge id<MTLBuffer>)tables[4+i];
+-        if (all[i+1].device!=cb.device || all[i+1].length<minBytes[i]) return 0;
++        if (all[i+1].device!=cb.device || all[i+1].length!=8192) return 0;
+     }
+     for (unsigned i=0;i<8;i++) {
+         id<MTLBuffer> a=all[4+i]=(__bridge id<MTLBuffer>)x[i];
+--- a/native_qwen4_route_project.m
++++ b/native_qwen4_route_project.m
+@@ -41,7 +41,7 @@
+     const int dn=side==NATIVE_QWEN4_DN;
+     const unsigned rows=dn ? 2048 : 1024;
+     // Sixteen half-warps per group, each projecting four consecutive rows.
+-    groups=(unsigned)count*(rows/64u);
++    groups=(unsigned)count*(rows/32u);
+     const size_t bytes=buffer(slab).length;
+     uint32_t seen=0;
+     for (size_t i=0; i<count; ++i) {

@@ -1,0 +1,156 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -187,7 +187,10 @@
+ enum { BulkWidth=8, BulkMax=64 };
+ typedef struct { void *hyper,*inj,*out; } bulk_carry;
+ typedef struct {
+-    void *ids,*x,*top,*shared;
++    void *ids,*x,*top;
++} bulk_inputs;
++typedef struct {
++    void *shared;
+     native_qwen4_project_slot slots[2];
+     native_qwen4_project_arena arena;
+ } bulk_row;
+@@ -208,15 +211,13 @@
+     return 0;
+ }
+ 
+-static int bulk_group(native_qwen4_decode *s,const uint32_t *tokens,unsigned first,
+-    unsigned width,unsigned layer,bulk_carry *state,bulk_row *r,native_qwen4_stage *stage,
+-    const native_qwen4_index *index,const native_qwen4_hot_store *store,native_qwen4_router *router) {
++// Two sets of router outputs. Shared output and projection metadata
++// stay single-buffered because only the current group consumes them.
++static int bulk_prefix(native_qwen4_decode *s,void *cb,const uint32_t *tokens,
++    unsigned first,unsigned width,unsigned layer,bulk_carry *state,bulk_inputs *r,
++    native_qwen4_router *router) {
+     const native_qwen4_decode_bindings *d=&s->b;
+-    const native_qwen4_moe_batch *b=d->batch;
+-    id<MTLCommandQueue> queue=(__bridge id<MTLCommandQueue>)d->queue;
+-    id<MTLCommandBuffer> cmd=[queue commandBuffer];
+-    if (!cmd || !width || width>BulkWidth) return 0;
+-    void *cb=(__bridge void *)cmd;
++    if (!cb || !width || width>BulkWidth) return 0;
+     // The PLE history at layer one commits a token only after its GPU fence.
+     if (layer==1 && (width!=1 || !d->begin(d->ple,first,tokens[first]))) return 0;
+     for (unsigned i=0;i<width;i++) {
+@@ -232,9 +233,29 @@
+         if (layer<39 && !native_qwen4_router_encode(router,cb,r[i].x,s->gates[layer],
+                 d->logits,d->probs,r[i].ids,r[i].top,1)) return 0;
+     }
+-    if (!bulk_fence(cmd) || (layer==1 && !d->finish(d->ple,1))) return 0;
++    return 1;
++}
++
++static int bulk_group(native_qwen4_decode *s,const uint32_t *tokens,unsigned first,
++    unsigned width,unsigned layer,bulk_carry *state,bulk_row *r,
++    bulk_inputs inputs[2][BulkWidth],unsigned n,unsigned *advanced,native_qwen4_stage *stage,
++    const native_qwen4_index *index,const native_qwen4_hot_store *store,native_qwen4_router *router) {
++    const native_qwen4_decode_bindings *d=&s->b;
++    const native_qwen4_moe_batch *b=d->batch;
++    id<MTLCommandQueue> queue=(__bridge id<MTLCommandQueue>)d->queue;
++    if (!width || width>BulkWidth || first+width>n) return 0;
++    // Keep the PLE token commit protocol and final KV-only pass intact.
++    int overlap=layer!=1 && layer!=39;
++    unsigned bank=overlap ? (first/BulkWidth)&1u : 0;
++    bulk_inputs *current=inputs[bank];
++    if (!first || !overlap) {
++        id<MTLCommandBuffer> prefix=[queue commandBuffer];
++        if (!bulk_prefix(s,(__bridge void *)prefix,tokens,first,width,layer,state,current,router) ||
++            !bulk_fence(prefix) || (layer==1 && !d->finish(d->ple,1))) return 0;
++    }
+     if (layer==39) return 1;
+-
++    id<MTLCommandBuffer> cmd;
++    void *cb;
+     native_qwen4_cold_stats stats;
+     const native_qwen4_hot_view *v=native_qwen4_hot_store_layer(store,layer);
+     uint32_t gu,dn,keys[BulkWidth*8];
+@@ -245,7 +266,7 @@
+         uint8_t flags[8]={0};
+         uint32_t ids[8];
+         native_qwen4_route_layout *l=&layout[i];
+-        if (!native_qwen4_pipeline_ids(r[i].ids,ids) ||
++        if (!native_qwen4_pipeline_ids(current[i].ids,ids) ||
+             native_qwen4_route_keys(index,layer,ids,flags,8,1,&stats,l) ||
+             l->plan.unique!=8 || l->plan.batches!=1 || l->plan.job_offset[1]!=8) return 0;
+         memcpy(keys+8*i,l->plan.keys,8*sizeof(*keys));
+@@ -257,7 +278,17 @@
+     cb=(__bridge void *)cmd;
+     int ready=cmd!=nil;
+     for (unsigned i=0;ready && i<width;i++)
+-        ready=native_qwen4_shared_runtime_encode(d->shared,cb,layer,r[i].x,r[i].shared);
++        ready=native_qwen4_shared_runtime_encode(d->shared,cb,layer,current[i].x,r[i].shared);
++    // Positions of this layer depend on earlier KV/GDN updates, but only
++    // the next layer uses this group's MoE outputs. Record the next
++    // prefix in order, using its own carry and router destinations.
++    unsigned next=first+width;
++    if (ready && overlap && next<n) {
++        unsigned count=n-next<BulkWidth ? n-next : BulkWidth;
++        ready=bulk_prefix(s,cb,tokens,next,count,layer,state+width,inputs[bank^1u],router);
++        if (ready) ++*advanced;
++    }
++    // Always join outstanding reads, including encoding failures.
+     if (ready) [cmd commit];
+     native_qwen4_stage_range ranges[BulkWidth*8];
+     int joined=native_qwen4_stage_wait(stage,ranges,8*width);
+@@ -271,10 +302,10 @@
+     for (unsigned i=0;i<width;i++) {
+         native_qwen4_route_job jobs[8];
+         if (native_qwen4_route_bind(&layout[i],ranges+8*i,8,layout[i].plan.jobs,8,jobs) ||
+-            !native_qwen4_gu_input_encode(b->gu_input,cb,jobs,8,1,r[i].x,v->gu_s_in,b->gu_in) ||
++            !native_qwen4_gu_input_encode(b->gu_input,cb,jobs,8,1,current[i].x,v->gu_s_in,b->gu_in) ||
+             native_qwen4_cold_encode(b->chain,&r[i].arena,cb,jobs,8,1,b->gu_in,slab,
+                                      &b->scratch,b->routes,gu,dn) ||
+-            !native_qwen4_reduce_encode(b->reduce,cb,b->routes,r[i].top,r[i].shared,state[i].out,1))
++            !native_qwen4_reduce_encode(b->reduce,cb,b->routes,current[i].top,r[i].shared,state[i].out,1))
+             return 0;
+     }
+     if (!bulk_fence(cmd)) return 0;
+@@ -294,6 +325,7 @@
+     __attribute__((objc_precise_lifetime)) NSMutableArray *keep=[NSMutableArray array];
+     bulk_carry carry[BulkMax]={0};
+     bulk_row rows[BulkWidth]={0};
++    bulk_inputs inputs[2][BulkWidth]={0};
+ #define BULK_GET(dst,len) do { if (!((dst)=bulk_buffer(keep,dev,(len)))) return 0; } while (0)
+     for (unsigned i=0;i<n;i++) {
+         BULK_GET(carry[i].hyper,16384);
+@@ -302,9 +334,11 @@
+     }
+     for (unsigned i=0;i<BulkWidth;i++) {
+         bulk_row *r=&rows[i];
+-        BULK_GET(r->ids,32);
+-        BULK_GET(r->x,4096);
+-        BULK_GET(r->top,32);
++        for (unsigned j=0;j<2;j++) {
++            BULK_GET(inputs[j][i].ids,32);
++            BULK_GET(inputs[j][i].x,4096);
++            BULK_GET(inputs[j][i].top,32);
++        }
+         BULK_GET(r->shared,4096);
+         for (unsigned j=0;j<2;j++) for (unsigned k=0;k<5;k++)
+             BULK_GET(r->slots[j].buffers[k],k==4?16:32);
+@@ -315,12 +349,12 @@
+         a->files,a->records,a->count,BulkWidth*8*1318912u,4);
+     if (!stage) return 0;
+     int ok=native_qwen4_token_prefill_begin(s->b.prefix->cache,n);
+-    unsigned groups=0;
++    unsigned groups=0,advanced=0;
+     for (unsigned l=0;ok && l<40;l++) {
+         unsigned width=l==1?1:BulkWidth;
+         for (unsigned j=0;ok && j<n;j+=width) @autoreleasepool {
+             unsigned count=n-j<width ? n-j : width;
+-            ok=bulk_group(s,tokens,j,count,l,carry+j,rows,stage,index,store,router);
++            ok=bulk_group(s,tokens,j,count,l,carry+j,rows,inputs,n,&advanced,stage,index,store,router);
+             if (!ok) fprintf(stderr,"q4bulk failure layer=%u position=%u\n",l,j);
+             ++groups;
+         }
+@@ -330,6 +364,8 @@
+         stats.hits+stats.misses==39*8*n && native_qwen4_token_prefill_finish(s->b.prefix->cache);
+     native_qwen4_stage_destroy(stage);
+     if (!ok) return 0;
++    if (advanced!=38*((n-1)/BulkWidth)) return 0;
++    fprintf(stderr,"q4overlap prefixes=%u\n",advanced);
+     fprintf(stderr,"q4bulk n=%u width=%u groups=%u hits=%llu misses=%llu bytes=%llu\n",
+         n,BulkWidth,groups,(unsigned long long)stats.hits,(unsigned long long)stats.misses,
+         (unsigned long long)stats.read_bytes);

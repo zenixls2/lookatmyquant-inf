@@ -1,0 +1,122 @@
+--- a/native_qwen4_full_attention.m
++++ b/native_qwen4_full_attention.m
+@@ -15,7 +15,7 @@
+         if (!text) return NULL;
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opt error:NULL];
+         id<MTLFunction> a=[lib newFunctionWithName:@"q4_append"];
+-        id<MTLFunction> b=[lib newFunctionWithName:@"q4_attend"];
++        id<MTLFunction> b=[lib newFunctionWithName:@"q4_attend_pair32"];
+         if (!a || !b) return NULL;
+         id<MTLComputePipelineState> p=[dev newComputePipelineStateWithFunction:a error:NULL];
+         id<MTLComputePipelineState> q=[dev newComputePipelineStateWithFunction:b error:NULL];
+@@ -62,7 +62,7 @@
+     const unsigned bindings[]={9,7,8,0,10};
+     for (unsigned i=0;i<5;i++) [e setBuffer:buf[bindings[i]] offset:0 atIndex:i];
+     [e setBytes:&pos length:sizeof(pos) atIndex:5];
+-    [e dispatchThreadgroups:MTLSizeMake(16,1,1) threadsPerThreadgroup:MTLSizeMake(1024,1,1)];
++    [e dispatchThreadgroups:MTLSizeMake(8,1,1) threadsPerThreadgroup:MTLSizeMake(1024,1,1)];
+     [e endEncoding];
+     return 1;
+ }
+--- a/qwen4_full_attention.metal
++++ b/qwen4_full_attention.metal
+@@ -38,43 +38,66 @@
+     }
+ }
+ 
+-// Grouped-query, single-token online softmax. Keep 32 interleaved
+-// streams per head and merge in FP32 before BF16 output and gating.
+-kernel void q4_attend(device const bfloat *query, device const bfloat *keys,
+-    device const bfloat *values, device const bfloat *qg, device bfloat *output,
+-    constant uint &pos, uint h [[threadgroup_position_in_grid]],
+-    uint stream [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+-    threadgroup float2 stats[32];
+-    threadgroup float tile[32][32];
+-    float acc[8]={0}, q[8];
+-    for (uint j=0;j<8;j++) q[j]=float(query[256*h+8*lane+j])*0.0625f;
+-    float peak=-FLT_MAX, mass=0;
+-    for (uint t=stream;t<=pos;t+=32) {
+-        uint base=512*t+256*(h/8)+8*lane;
+-        float dotp=0;
+-        for (uint j=0;j<8;j++) dotp+=q[j]*float(keys[base+j]);
+-        float score=simd_sum(dotp);
+-        float next=max(peak,score);
+-        float keep=fast::exp(peak-next), add=fast::exp(score-next);
+-        mass=mass*keep+add;
+-        peak=next;
+-        for (uint j=0;j<8;j++) acc[j]=acc[j]*keep+add*float(values[base+j]);
++#define STRIPES 32
++#define WIDTH 4
++#define ADDR(i,j) (i)
++// Each group owns two adjacent query heads in the same KV group.
++kernel void q4_attend_pair32(device const bfloat *query,device const bfloat *keys,
++    device const bfloat *values,device const bfloat *qg,device bfloat *output,
++    constant uint &pos,
++    uint pair [[threadgroup_position_in_grid]],uint s [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]]) {
++    threadgroup float2 stats[STRIPES];
++    threadgroup float tile[WIDTH][32][33];
++    float q[2][8],acc[2][8]={};
++    float peak[2]={-FLT_MAX,-FLT_MAX},mass[2]={0,0};
++    #pragma unroll
++    for (uint r=0;r<2;r++)
++        for (uint j=0;j<8;j++) q[r][j]=float(query[(pair*2+r)*256+8*lane+j])*0.0625f;
++    for (uint t=s;t<=pos;t+=STRIPES) {
++        uint head=pair/4;
++        bfloat k[8],v[8];
++        uint base=512*t+256*head+8*lane;
++        for (uint j=0;j<8;j++) { k[j]=keys[base+j]; v[j]=values[base+j]; }
++        #pragma unroll
++        for (uint r=0;r<2;r++) {
++            float dotp=0;
++            for (uint j=0;j<8;j++) dotp+=q[r][j]*float(k[j]);
++            float score=simd_sum(dotp),next=max(peak[r],score);
++            float keep=fast::exp(peak[r]-next),add=fast::exp(score-next);
++            mass[r]=mass[r]*keep+add;
++            peak[r]=next;
++            for (uint j=0;j<8;j++) acc[r][j]=acc[r][j]*keep+add*float(v[j]);
++        }
+     }
+-    if (!lane) stats[stream]=float2(peak,mass);
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
+-    float2 part=stats[lane];
+-    float factor=fast::exp(part.x-simd_max(part.x));
+-    float denom=simd_sum(part.y*factor);
+-    for (uint j=0;j<8;j++) {
+-        tile[lane][stream]=acc[j];
++    #pragma unroll
++    for (uint r=0;r<2;r++) {
++        if (r) threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (!lane) stats[s]=float2(peak[r],mass[r]);
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+-        float total=simd_sum(tile[stream][lane]*factor);
++        float2 part=stats[lane];
++        float factor=fast::exp(part.x-simd_max(part.x));
++        float denom=simd_sum(part.y*factor);
++        uint stream=s, h=pair*2+r;
++    // One stream owns a time stripe, one lane owns eight output channels.
++    // Exchange these axes before simd_sum, keeping the lane order fixed.
++    for (uint j=0;j<8;j+=WIDTH) {
++        #pragma unroll
++        for (uint k=0;k<WIDTH;k++) tile[k][stream][ADDR(lane,stream)]=acc[r][j+k];
+         threadgroup_barrier(mem_flags::mem_threadgroup);
++        float sums[WIDTH];
++        #pragma unroll
++        for (uint k=0;k<WIDTH;k++) sums[k]=simd_sum(tile[k][lane][ADDR(stream,lane)]*factor);
++        if (j+WIDTH<8) threadgroup_barrier(mem_flags::mem_threadgroup);
+         if (!lane) {
+-            uint d=stream*8+j;
+-            float gate=float(qg[h*512+256+d]);
+-            bfloat sigmoid=bfloat(1.f/(1.f+exp(-gate)));
+-            output[h*256+d]=bfloat(total/denom)*sigmoid;
++            #pragma unroll
++            for (uint k=0;k<WIDTH;k++) {
++                uint d=stream*8+j+k;
++                float gate=float(qg[h*512+256+d]);
++                bfloat sigmoid=bfloat(1.f/(1.f+exp(-gate)));
++                output[h*256+d]=bfloat(sums[k]/denom)*sigmoid;
++            }
+         }
+     }
+ }
++}

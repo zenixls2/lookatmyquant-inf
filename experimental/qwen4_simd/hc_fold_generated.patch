@@ -1,0 +1,775 @@
+diff --git a/attn_2048_4096_1024.metal b/attn_2048_4096_1024.metal
+--- a/attn_2048_4096_1024.metal
++++ b/attn_2048_4096_1024.metal
+@@ -77,32 +77,18 @@
+ const uint tg = threadgroup_position_in_grid.x;
+ const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+ const uint hw = lane >> 4, hl = lane & 15u;
+-const uint tid = simd * 32u + lane;
+-const uint total_out = meta[0], n_mats = meta[1], ntg = meta[2];
++
++if (tg>=128u) return;
+ threadgroup half4 tg_ht1[1];
+ threadgroup half4 tg_ht2[1];
+ threadgroup half2 tg_ht3[1];
+ const device half4* tv_rtr1 = (const device half4*)lut_rtr1;
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
+-uint tot_blocks = 0u;
+-uint mat_blk_end[N_MATS];
+-for (uint mi = 0; mi < n_mats; mi++) {
+-    tot_blocks += (dims[mi * 8u + 1u] + RPS - 1u) / RPS;
+-    mat_blk_end[mi] = tot_blocks;
+-}
+-const uint blocks_per_tg = SG * 2u;
+-for (uint rb = tg; rb * blocks_per_tg < tot_blocks; rb += ntg) {
+-    const uint gb = rb * blocks_per_tg + simd * 2u + hw;
+-    if (gb >= tot_blocks) continue;
+-    uint mi = 0u, blk_base = 0u;
+-    while (gb >= mat_blk_end[mi]) { blk_base = mat_blk_end[mi]; mi++; }
+-    const auto d = dims + mi * 8u;
+-    const uint fid = d[0], m_rows = d[1], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5], r_out_off = d[6], in_idx = d[7];
+-    const uint r0 = (gb - blk_base) * RPS;
+-    const device half* xin = x + (ulong)in_idx * TBLK * 2048u;
+-    switch (fid) {
+-        case 10u: dstage_f10(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+-    }
++
++for (uint g=tg;g<128u;g+=160u) {
++    uint row=(g*16u+simd*2u+hw)*RPS;
++    dstage_f10(x,codes,scales,levels,tg_ht1,tg_ht2,tg_ht3,tv_rtr1,tv_rtr2,tv_rtr3,
++                  scalar_luts,y,row,4096u,384u,0u,4096u,hl);
+ }
+ }
+diff --git a/attn_2048_4096_64.metal b/attn_2048_4096_64.metal
+--- a/attn_2048_4096_64.metal
++++ b/attn_2048_4096_64.metal
+@@ -6,7 +6,7 @@
+ #define RPS 2u
+ #define TBLK 1u
+ 
+-template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
++template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const threadgroup half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
+     float acc[RPS][TBLK];
+     for (uint r = 0; r < RPS; r++) for (uint t = 0; t < TBLK; t++) acc[r][t] = 0.0f;
+     for (uint it = 0; it < 8u; it++) {
+@@ -95,31 +95,23 @@
+ const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+ const uint hw = lane >> 4, hl = lane & 15u;
+ const uint tid = simd * 32u + lane;
+-const uint total_out = meta[0], n_mats = meta[1], ntg = meta[2];
++if (tg>=128u) return;
+ threadgroup half4 tg_ht1[1];
+ threadgroup half4 tg_ht2[1];
+ threadgroup half2 tg_ht3[1];
+ const device half4* tv_rtr1 = (const device half4*)lut_rtr1;
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
+-uint tot_blocks = 0u;
+-uint mat_blk_end[N_MATS];
+-for (uint mi = 0; mi < n_mats; mi++) {
+-    tot_blocks += (dims[mi * 8u + 1u] + RPS - 1u) / RPS;
+-    mat_blk_end[mi] = tot_blocks;
+-}
+-const uint blocks_per_tg = SG * 2u;
+-for (uint rb = tg; rb * blocks_per_tg < tot_blocks; rb += ntg) {
+-    const uint gb = rb * blocks_per_tg + simd * 2u + hw;
+-    if (gb >= tot_blocks) continue;
+-    uint mi = 0u, blk_base = 0u;
+-    while (gb >= mat_blk_end[mi]) { blk_base = mat_blk_end[mi]; mi++; }
+-    const auto d = dims + mi * 8u;
+-    const uint fid = d[0], m_rows = d[1], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5], r_out_off = d[6], in_idx = d[7];
+-    const uint r0 = (gb - blk_base) * RPS;
+-    const device half* xin = x + (ulong)in_idx * TBLK * 2048u;
+-    switch (fid) {
+-        case 6u: dstage_f6(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+-    }
++
++threadgroup half2 cache[2048];
++for (uint i=tid;i<2048u;i+=256u)
++    cache[i]=((device const half2 *)scalar_luts)[i];
++threadgroup_barrier(mem_flags::mem_threadgroup);
++threadgroup const half *table=(threadgroup const half *)cache;
++
++for (uint g=tg;g<128u;g+=160u) {
++    uint row=(g*16u+simd*2u+hw)*RPS;
++    dstage_f6(x,codes,scales,levels,tg_ht1,tg_ht2,tg_ht3,tv_rtr1,tv_rtr2,tv_rtr3,
++                  table,y,row,4096u,256u,0u,4096u,hl);
+ }
+ }
+diff --git a/attn_2048_512_1024.metal b/attn_2048_512_1024.metal
+--- a/attn_2048_512_1024.metal
++++ b/attn_2048_512_1024.metal
+@@ -3,7 +3,7 @@
+ using namespace metal;
+ #define N_MATS 1
+ #define SG 4u
+-#define RPS 2u
++#define RPS 1u
+ #define TBLK 1u
+ 
+ template <typename Scales> inline void dstage_f10(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
+@@ -77,32 +77,18 @@
+ const uint tg = threadgroup_position_in_grid.x;
+ const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+ const uint hw = lane >> 4, hl = lane & 15u;
+-const uint tid = simd * 32u + lane;
+-const uint total_out = meta[0], n_mats = meta[1], ntg = meta[2];
++
++if (tg>=64u) return;
+ threadgroup half4 tg_ht1[1];
+ threadgroup half4 tg_ht2[1];
+ threadgroup half2 tg_ht3[1];
+ const device half4* tv_rtr1 = (const device half4*)lut_rtr1;
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
+-uint tot_blocks = 0u;
+-uint mat_blk_end[N_MATS];
+-for (uint mi = 0; mi < n_mats; mi++) {
+-    tot_blocks += (dims[mi * 8u + 1u] + RPS - 1u) / RPS;
+-    mat_blk_end[mi] = tot_blocks;
+-}
+-const uint blocks_per_tg = SG * 2u;
+-for (uint rb = tg; rb * blocks_per_tg < tot_blocks; rb += ntg) {
+-    const uint gb = rb * blocks_per_tg + simd * 2u + hw;
+-    if (gb >= tot_blocks) continue;
+-    uint mi = 0u, blk_base = 0u;
+-    while (gb >= mat_blk_end[mi]) { blk_base = mat_blk_end[mi]; mi++; }
+-    const auto d = dims + mi * 8u;
+-    const uint fid = d[0], m_rows = d[1], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5], r_out_off = d[6], in_idx = d[7];
+-    const uint r0 = (gb - blk_base) * RPS;
+-    const device half* xin = x + (ulong)in_idx * TBLK * 2048u;
+-    switch (fid) {
+-        case 10u: dstage_f10(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+-    }
++
++for (uint g=tg;g<64u;g+=160u) {
++    uint row=(g*8u+simd*2u+hw)*RPS;
++    dstage_f10(x,codes,scales,levels,tg_ht1,tg_ht2,tg_ht3,tv_rtr1,tv_rtr2,tv_rtr3,
++                  scalar_luts,y,row,512u,384u,0u,512u,hl);
+ }
+ }
+diff --git a/attn_2048_512_2048.metal b/attn_2048_512_2048.metal
+--- a/attn_2048_512_2048.metal
++++ b/attn_2048_512_2048.metal
+@@ -3,7 +3,7 @@
+ using namespace metal;
+ #define N_MATS 1
+ #define SG 4u
+-#define RPS 2u
++#define RPS 1u
+ #define TBLK 1u
+ 
+ template <typename Scales> inline void dstage_f11(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
+@@ -73,32 +73,18 @@
+ const uint tg = threadgroup_position_in_grid.x;
+ const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+ const uint hw = lane >> 4, hl = lane & 15u;
+-const uint tid = simd * 32u + lane;
+-const uint total_out = meta[0], n_mats = meta[1], ntg = meta[2];
++
++if (tg>=64u) return;
+ threadgroup half4 tg_ht1[1];
+ threadgroup half4 tg_ht2[1];
+ threadgroup half2 tg_ht3[1];
+ const device half4* tv_rtr1 = (const device half4*)lut_rtr1;
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
+-uint tot_blocks = 0u;
+-uint mat_blk_end[N_MATS];
+-for (uint mi = 0; mi < n_mats; mi++) {
+-    tot_blocks += (dims[mi * 8u + 1u] + RPS - 1u) / RPS;
+-    mat_blk_end[mi] = tot_blocks;
+-}
+-const uint blocks_per_tg = SG * 2u;
+-for (uint rb = tg; rb * blocks_per_tg < tot_blocks; rb += ntg) {
+-    const uint gb = rb * blocks_per_tg + simd * 2u + hw;
+-    if (gb >= tot_blocks) continue;
+-    uint mi = 0u, blk_base = 0u;
+-    while (gb >= mat_blk_end[mi]) { blk_base = mat_blk_end[mi]; mi++; }
+-    const auto d = dims + mi * 8u;
+-    const uint fid = d[0], m_rows = d[1], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5], r_out_off = d[6], in_idx = d[7];
+-    const uint r0 = (gb - blk_base) * RPS;
+-    const device half* xin = x + (ulong)in_idx * TBLK * 2048u;
+-    switch (fid) {
+-        case 11u: dstage_f11(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+-    }
++
++for (uint g=tg;g<64u;g+=160u) {
++    uint row=(g*8u+simd*2u+hw)*RPS;
++    dstage_f11(x,codes,scales,levels,tg_ht1,tg_ht2,tg_ht3,tv_rtr1,tv_rtr2,tv_rtr3,
++                  scalar_luts,y,row,512u,512u,0u,512u,hl);
+ }
+ }
+diff --git a/attn_2048_8192_64.metal b/attn_2048_8192_64.metal
+--- a/attn_2048_8192_64.metal
++++ b/attn_2048_8192_64.metal
+@@ -6,7 +6,7 @@
+ #define RPS 2u
+ #define TBLK 1u
+ 
+-template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
++template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const threadgroup half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
+     float acc[RPS][TBLK];
+     for (uint r = 0; r < RPS; r++) for (uint t = 0; t < TBLK; t++) acc[r][t] = 0.0f;
+     for (uint it = 0; it < 8u; it++) {
+@@ -95,31 +95,23 @@
+ const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+ const uint hw = lane >> 4, hl = lane & 15u;
+ const uint tid = simd * 32u + lane;
+-const uint total_out = meta[0], n_mats = meta[1], ntg = meta[2];
++if (tg>=256u) return;
+ threadgroup half4 tg_ht1[1];
+ threadgroup half4 tg_ht2[1];
+ threadgroup half2 tg_ht3[1];
+ const device half4* tv_rtr1 = (const device half4*)lut_rtr1;
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
+-uint tot_blocks = 0u;
+-uint mat_blk_end[N_MATS];
+-for (uint mi = 0; mi < n_mats; mi++) {
+-    tot_blocks += (dims[mi * 8u + 1u] + RPS - 1u) / RPS;
+-    mat_blk_end[mi] = tot_blocks;
+-}
+-const uint blocks_per_tg = SG * 2u;
+-for (uint rb = tg; rb * blocks_per_tg < tot_blocks; rb += ntg) {
+-    const uint gb = rb * blocks_per_tg + simd * 2u + hw;
+-    if (gb >= tot_blocks) continue;
+-    uint mi = 0u, blk_base = 0u;
+-    while (gb >= mat_blk_end[mi]) { blk_base = mat_blk_end[mi]; mi++; }
+-    const auto d = dims + mi * 8u;
+-    const uint fid = d[0], m_rows = d[1], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5], r_out_off = d[6], in_idx = d[7];
+-    const uint r0 = (gb - blk_base) * RPS;
+-    const device half* xin = x + (ulong)in_idx * TBLK * 2048u;
+-    switch (fid) {
+-        case 6u: dstage_f6(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+-    }
++
++threadgroup half2 cache[2048];
++for (uint i=tid;i<2048u;i+=256u)
++    cache[i]=((device const half2 *)scalar_luts)[i];
++threadgroup_barrier(mem_flags::mem_threadgroup);
++threadgroup const half *table=(threadgroup const half *)cache;
++
++for (uint g=tg;g<256u;g+=160u) {
++    uint row=(g*16u+simd*2u+hw)*RPS;
++    dstage_f6(x,codes,scales,levels,tg_ht1,tg_ht2,tg_ht3,tv_rtr1,tv_rtr2,tv_rtr3,
++                  table,y,row,8192u,256u,0u,8192u,hl);
+ }
+ }
+diff --git a/attn_4096_2048_1024.metal b/attn_4096_2048_1024.metal
+--- a/attn_4096_2048_1024.metal
++++ b/attn_4096_2048_1024.metal
+@@ -3,7 +3,7 @@
+ using namespace metal;
+ #define N_MATS 1
+ #define SG 4u
+-#define RPS 2u
++#define RPS 1u
+ #define TBLK 1u
+ 
+ template <typename Scales> inline void dstage_f10(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
+@@ -77,32 +77,18 @@
+ const uint tg = threadgroup_position_in_grid.x;
+ const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+ const uint hw = lane >> 4, hl = lane & 15u;
+-const uint tid = simd * 32u + lane;
+-const uint total_out = meta[0], n_mats = meta[1], ntg = meta[2];
++
++if (tg>=256u) return;
+ threadgroup half4 tg_ht1[1];
+ threadgroup half4 tg_ht2[1];
+ threadgroup half2 tg_ht3[1];
+ const device half4* tv_rtr1 = (const device half4*)lut_rtr1;
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
+-uint tot_blocks = 0u;
+-uint mat_blk_end[N_MATS];
+-for (uint mi = 0; mi < n_mats; mi++) {
+-    tot_blocks += (dims[mi * 8u + 1u] + RPS - 1u) / RPS;
+-    mat_blk_end[mi] = tot_blocks;
+-}
+-const uint blocks_per_tg = SG * 2u;
+-for (uint rb = tg; rb * blocks_per_tg < tot_blocks; rb += ntg) {
+-    const uint gb = rb * blocks_per_tg + simd * 2u + hw;
+-    if (gb >= tot_blocks) continue;
+-    uint mi = 0u, blk_base = 0u;
+-    while (gb >= mat_blk_end[mi]) { blk_base = mat_blk_end[mi]; mi++; }
+-    const auto d = dims + mi * 8u;
+-    const uint fid = d[0], m_rows = d[1], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5], r_out_off = d[6], in_idx = d[7];
+-    const uint r0 = (gb - blk_base) * RPS;
+-    const device half* xin = x + (ulong)in_idx * TBLK * 4096u;
+-    switch (fid) {
+-        case 10u: dstage_f10(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+-    }
++
++for (uint g=tg;g<256u;g+=160u) {
++    uint row=(g*8u+simd*2u+hw)*RPS;
++    dstage_f10(x,codes,scales,levels,tg_ht1,tg_ht2,tg_ht3,tv_rtr1,tv_rtr2,tv_rtr3,
++                  scalar_luts,y,row,2048u,768u,0u,2048u,hl);
+ }
+ }
+diff --git a/attn_4096_2048_2048.metal b/attn_4096_2048_2048.metal
+--- a/attn_4096_2048_2048.metal
++++ b/attn_4096_2048_2048.metal
+@@ -3,10 +3,10 @@
+ using namespace metal;
+ #define N_MATS 1
+ #define SG 4u
+-#define RPS 2u
++#define RPS 4u
+ #define TBLK 1u
+ 
+-template <typename Scales> inline void dstage_f11(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
++template <typename Scales> inline void dstage_f11(const device half* xin, const device uint* mcodes, Scales mscales, const threadgroup half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
+     float acc[RPS][TBLK];
+     for (uint r = 0; r < RPS; r++) for (uint t = 0; t < TBLK; t++) acc[r][t] = 0.0f;
+     for (uint it = 0; it < 16u; it++) {
+@@ -74,31 +74,23 @@
+ const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+ const uint hw = lane >> 4, hl = lane & 15u;
+ const uint tid = simd * 32u + lane;
+-const uint total_out = meta[0], n_mats = meta[1], ntg = meta[2];
++if (tg>=64u) return;
+ threadgroup half4 tg_ht1[1];
+ threadgroup half4 tg_ht2[1];
+ threadgroup half2 tg_ht3[1];
+ const device half4* tv_rtr1 = (const device half4*)lut_rtr1;
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
+-uint tot_blocks = 0u;
+-uint mat_blk_end[N_MATS];
+-for (uint mi = 0; mi < n_mats; mi++) {
+-    tot_blocks += (dims[mi * 8u + 1u] + RPS - 1u) / RPS;
+-    mat_blk_end[mi] = tot_blocks;
+-}
+-const uint blocks_per_tg = SG * 2u;
+-for (uint rb = tg; rb * blocks_per_tg < tot_blocks; rb += ntg) {
+-    const uint gb = rb * blocks_per_tg + simd * 2u + hw;
+-    if (gb >= tot_blocks) continue;
+-    uint mi = 0u, blk_base = 0u;
+-    while (gb >= mat_blk_end[mi]) { blk_base = mat_blk_end[mi]; mi++; }
+-    const auto d = dims + mi * 8u;
+-    const uint fid = d[0], m_rows = d[1], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5], r_out_off = d[6], in_idx = d[7];
+-    const uint r0 = (gb - blk_base) * RPS;
+-    const device half* xin = x + (ulong)in_idx * TBLK * 4096u;
+-    switch (fid) {
+-        case 11u: dstage_f11(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+-    }
++
++threadgroup half2 cache[128];
++for (uint i=tid;i<128u;i+=128u)
++    cache[i]=((device const half2 *)levels)[i];
++threadgroup_barrier(mem_flags::mem_threadgroup);
++threadgroup const half *table=(threadgroup const half *)cache;
++
++for (uint g=tg;g<64u;g+=160u) {
++    uint row=(g*8u+simd*2u+hw)*RPS;
++    dstage_f11(x,codes,scales,table,tg_ht1,tg_ht2,tg_ht3,tv_rtr1,tv_rtr2,tv_rtr3,
++                  scalar_luts,y,row,2048u,1024u,0u,2048u,hl);
+ }
+ }
+diff --git a/attn_4096_2048_64.metal b/attn_4096_2048_64.metal
+--- a/attn_4096_2048_64.metal
++++ b/attn_4096_2048_64.metal
+@@ -6,7 +6,7 @@
+ #define RPS 2u
+ #define TBLK 1u
+ 
+-template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
++template <typename Scales> inline void dstage_f6(const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const threadgroup half* scalar_luts, device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {
+     float acc[RPS][TBLK];
+     for (uint r = 0; r < RPS; r++) for (uint t = 0; t < TBLK; t++) acc[r][t] = 0.0f;
+     for (uint it = 0; it < 16u; it++) {
+@@ -95,31 +95,23 @@
+ const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+ const uint hw = lane >> 4, hl = lane & 15u;
+ const uint tid = simd * 32u + lane;
+-const uint total_out = meta[0], n_mats = meta[1], ntg = meta[2];
++if (tg>=128u) return;
+ threadgroup half4 tg_ht1[1];
+ threadgroup half4 tg_ht2[1];
+ threadgroup half2 tg_ht3[1];
+ const device half4* tv_rtr1 = (const device half4*)lut_rtr1;
+ const device half2* tv_rtr2 = (const device half2*)lut_rtr2;
+ const device half2* tv_rtr3 = (const device half2*)lut_rtr3;
+-uint tot_blocks = 0u;
+-uint mat_blk_end[N_MATS];
+-for (uint mi = 0; mi < n_mats; mi++) {
+-    tot_blocks += (dims[mi * 8u + 1u] + RPS - 1u) / RPS;
+-    mat_blk_end[mi] = tot_blocks;
+-}
+-const uint blocks_per_tg = SG * 2u;
+-for (uint rb = tg; rb * blocks_per_tg < tot_blocks; rb += ntg) {
+-    const uint gb = rb * blocks_per_tg + simd * 2u + hw;
+-    if (gb >= tot_blocks) continue;
+-    uint mi = 0u, blk_base = 0u;
+-    while (gb >= mat_blk_end[mi]) { blk_base = mat_blk_end[mi]; mi++; }
+-    const auto d = dims + mi * 8u;
+-    const uint fid = d[0], m_rows = d[1], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5], r_out_off = d[6], in_idx = d[7];
+-    const uint r0 = (gb - blk_base) * RPS;
+-    const device half* xin = x + (ulong)in_idx * TBLK * 4096u;
+-    switch (fid) {
+-        case 6u: dstage_f6(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;
+-    }
++
++threadgroup half2 cache[2048];
++for (uint i=tid;i<2048u;i+=128u)
++    cache[i]=((device const half2 *)scalar_luts)[i];
++threadgroup_barrier(mem_flags::mem_threadgroup);
++threadgroup const half *table=(threadgroup const half *)cache;
++
++for (uint g=tg;g<128u;g+=160u) {
++    uint row=(g*8u+simd*2u+hw)*RPS;
++    dstage_f6(x,codes,scales,levels,tg_ht1,tg_ht2,tg_ht3,tv_rtr1,tv_rtr2,tv_rtr3,
++                  table,y,row,2048u,512u,0u,2048u,hl);
+ }
+ }
+diff --git a/project_dn.metal b/project_dn.metal
+--- a/project_dn.metal
++++ b/project_dn.metal
+@@ -251,3 +251,131 @@
+     if (rb+ntg < total) threadgroup_barrier(mem_flags::mem_threadgroup);
+ }
+ }
++
++#define Q4_PAIR_COLUMNS 512
++// Q4_PAIR_COLUMNS is fixed per projection module. A packet is either
++// one route or two at distinct positions with the same packed binding.
++struct Q4Pair { uint format, code, scale, first, second; };
++
++template<uint Bits>
++inline uint q4_value(uint lo,uint hi,uint extra,uint i) {
++    uint bit=(15-i)*Bits;
++    uint offset=bit&31u;
++    uint value=(bit<32 ? lo : hi)>>offset;
++    if (offset>20) value|=(bit<32 ? hi : extra)<<(32-offset);
++    return value&4095u;
++}
++
++inline float q4_sum(float s) {
++    s+=simd_shuffle_xor(s,8);
++    s+=simd_shuffle_xor(s,4);
++    s+=simd_shuffle_xor(s,2);
++    s+=simd_shuffle_xor(s,1);
++    return s;
++}
++
++template<uint Bits, bool Two>
++inline void q4_dual(device const uint *codes,device const half *scales,
++                    threadgroup const half *lut,uint row,uint lane,
++                    device const half4 *x,device const half4 *z,
++                    device float *y,device float *v) {
++    constexpr uint columns=Q4_PAIR_COLUMNS, words=columns*Bits/32;
++    float a[4]={}, b[4]={};
++    for (uint c=lane;c<columns/16;c+=16) {
++        half4 u[4],w[4];
++        #pragma unroll
++        for (uint i=0;i<4;++i) {
++            u[i]=x[c*4+i];
++            if (Two) w[i]=z[c*4+i];
++        }
++        uint base=(columns-16*(c+1))*Bits;
++        uint word=base>>5;
++        #pragma unroll
++        for (uint r=0;r<4;++r) {
++            device const uint *p=codes+(row+r)*words+word;
++            uint lo=p[0],hi=word+1<words?p[1]:0;
++            uint extra=Bits>2 && word+2<words?p[2]:0;
++            if (Bits==3 && (base&16)) {
++                lo=(lo>>16)|(hi<<16);
++                hi=(hi>>16)|(extra<<16);
++            }
++            half ha=0, hb=0;
++            #pragma unroll
++            for (uint j=0;j<4;++j) {
++                const uint k=j*4;
++                half4 d=half4(lut[q4_value<Bits>(lo,hi,extra,k)],
++                              lut[q4_value<Bits>(lo,hi,extra,k+1)],
++                              lut[q4_value<Bits>(lo,hi,extra,k+2)],
++                              lut[q4_value<Bits>(lo,hi,extra,k+3)]);
++                if (Bits==4) {
++                    ha+=dot(d,u[j]);
++                    if (Two) hb+=dot(d,w[j]);
++                } else {
++                    ha+=dot(d.xy,u[j].xy);
++                    ha+=dot(d.zw,u[j].zw);
++                    if (Two) {
++                        hb+=dot(d.xy,w[j].xy);
++                        hb+=dot(d.zw,w[j].zw);
++                    }
++                }
++            }
++            a[r]+=float(ha);
++            if (Two) b[r]+=float(hb);
++        }
++    }
++    #pragma unroll
++    for (uint r=0;r<4;++r) {
++        float sa=q4_sum(a[r]);
++        float sb=Two ? q4_sum(b[r]) : 0.0f;
++        if (lane==0) {
++            float scale=float(scales[row+r]);
++            y[row+r]=sa*scale;
++            if (Two) v[row+r]=sb*scale;
++        }
++    }
++}
++
++kernel void qwen4_prompt_pairs(
++    device const uint *slab [[buffer(0)]],
++    device const half4 *two [[buffer(1)]],
++    device const half4 *three [[buffer(2)]],
++    device const half4 *four [[buffer(3)]],
++    constant const Q4Pair *packets [[buffer(4)]],
++    device const half4 *x0 [[buffer(5)]], device const half4 *x1 [[buffer(6)]],
++    device const half4 *x2 [[buffer(7)]], device const half4 *x3 [[buffer(8)]],
++    device const half4 *x4 [[buffer(9)]], device const half4 *x5 [[buffer(10)]],
++    device const half4 *x6 [[buffer(11)]],device const half4 *x7 [[buffer(12)]],
++    device float *y0 [[buffer(13)]],device float *y1 [[buffer(14)]],
++    device float *y2 [[buffer(15)]],device float *y3 [[buffer(16)]],
++    device float *y4 [[buffer(17)]],device float *y5 [[buffer(18)]],
++    device float *y6 [[buffer(19)]],device float *y7 [[buffer(20)]],
++    uint g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
++    constexpr uint columns=Q4_PAIR_COLUMNS, rows=columns==2048?1024:2048;
++    const Q4Pair p=packets[g/(rows/64)];
++    threadgroup half4 table[1024];
++    for (uint i=tid;i<1024;i+=256) {
++        if (columns==512 && p.format==6) table[i]=four[i];
++        else {
++            device const half4 *src=p.format==4?two:three;
++            table[i]=half4(src[2*i].yw,src[2*i+1].yw);
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    threadgroup const half *lut=(threadgroup const half *)table;
++    device const half4 *xs[]={x0,x1,x2,x3,x4,x5,x6,x7};
++    device float *ys[]={y0,y1,y2,y3,y4,y5,y6,y7};
++    bool paired=p.second!=UINT_MAX;
++    uint i=p.first,j=paired?p.second:i;
++    uint row=(g%(rows/64))*64+(tid/16)*4;
++    device const uint *codes=slab+p.code;
++    device const half *scales=(device const half *)slab+p.scale;
++    device const half4 *x=xs[i/8]+(i%8)*(columns/4);
++    device const half4 *z=xs[j/8]+(j%8)*(columns/4);
++    device float *y=ys[i/8]+(i%8)*rows;
++    device float *v=ys[j/8]+(j%8)*rows;
++#define Q4_RUN(B) do { if (paired) q4_dual<B,true>(codes,scales,lut,row,tid%16,x,z,y,v); else q4_dual<B,false>(codes,scales,lut,row,tid%16,x,z,y,v); } while (false)
++    if (p.format==4) Q4_RUN(2);
++    else if (p.format==5) Q4_RUN(3);
++    else if (columns==512) Q4_RUN(4);
++#undef Q4_RUN
++}
+diff --git a/project_gu.metal b/project_gu.metal
+--- a/project_gu.metal
++++ b/project_gu.metal
+@@ -182,3 +182,131 @@
+     if (rb+ntg < total) threadgroup_barrier(mem_flags::mem_threadgroup);
+ }
+ }
++
++#define Q4_PAIR_COLUMNS 2048
++// Q4_PAIR_COLUMNS is fixed per projection module. A packet is either
++// one route or two at distinct positions with the same packed binding.
++struct Q4Pair { uint format, code, scale, first, second; };
++
++template<uint Bits>
++inline uint q4_value(uint lo,uint hi,uint extra,uint i) {
++    uint bit=(15-i)*Bits;
++    uint offset=bit&31u;
++    uint value=(bit<32 ? lo : hi)>>offset;
++    if (offset>20) value|=(bit<32 ? hi : extra)<<(32-offset);
++    return value&4095u;
++}
++
++inline float q4_sum(float s) {
++    s+=simd_shuffle_xor(s,8);
++    s+=simd_shuffle_xor(s,4);
++    s+=simd_shuffle_xor(s,2);
++    s+=simd_shuffle_xor(s,1);
++    return s;
++}
++
++template<uint Bits, bool Two>
++inline void q4_dual(device const uint *codes,device const half *scales,
++                    threadgroup const half *lut,uint row,uint lane,
++                    device const half4 *x,device const half4 *z,
++                    device float *y,device float *v) {
++    constexpr uint columns=Q4_PAIR_COLUMNS, words=columns*Bits/32;
++    float a[4]={}, b[4]={};
++    for (uint c=lane;c<columns/16;c+=16) {
++        half4 u[4],w[4];
++        #pragma unroll
++        for (uint i=0;i<4;++i) {
++            u[i]=x[c*4+i];
++            if (Two) w[i]=z[c*4+i];
++        }
++        uint base=(columns-16*(c+1))*Bits;
++        uint word=base>>5;
++        #pragma unroll
++        for (uint r=0;r<4;++r) {
++            device const uint *p=codes+(row+r)*words+word;
++            uint lo=p[0],hi=word+1<words?p[1]:0;
++            uint extra=Bits>2 && word+2<words?p[2]:0;
++            if (Bits==3 && (base&16)) {
++                lo=(lo>>16)|(hi<<16);
++                hi=(hi>>16)|(extra<<16);
++            }
++            half ha=0, hb=0;
++            #pragma unroll
++            for (uint j=0;j<4;++j) {
++                const uint k=j*4;
++                half4 d=half4(lut[q4_value<Bits>(lo,hi,extra,k)],
++                              lut[q4_value<Bits>(lo,hi,extra,k+1)],
++                              lut[q4_value<Bits>(lo,hi,extra,k+2)],
++                              lut[q4_value<Bits>(lo,hi,extra,k+3)]);
++                if (Bits==4) {
++                    ha+=dot(d,u[j]);
++                    if (Two) hb+=dot(d,w[j]);
++                } else {
++                    ha+=dot(d.xy,u[j].xy);
++                    ha+=dot(d.zw,u[j].zw);
++                    if (Two) {
++                        hb+=dot(d.xy,w[j].xy);
++                        hb+=dot(d.zw,w[j].zw);
++                    }
++                }
++            }
++            a[r]+=float(ha);
++            if (Two) b[r]+=float(hb);
++        }
++    }
++    #pragma unroll
++    for (uint r=0;r<4;++r) {
++        float sa=q4_sum(a[r]);
++        float sb=Two ? q4_sum(b[r]) : 0.0f;
++        if (lane==0) {
++            float scale=float(scales[row+r]);
++            y[row+r]=sa*scale;
++            if (Two) v[row+r]=sb*scale;
++        }
++    }
++}
++
++kernel void qwen4_prompt_pairs(
++    device const uint *slab [[buffer(0)]],
++    device const half4 *two [[buffer(1)]],
++    device const half4 *three [[buffer(2)]],
++    device const half4 *four [[buffer(3)]],
++    constant const Q4Pair *packets [[buffer(4)]],
++    device const half4 *x0 [[buffer(5)]], device const half4 *x1 [[buffer(6)]],
++    device const half4 *x2 [[buffer(7)]], device const half4 *x3 [[buffer(8)]],
++    device const half4 *x4 [[buffer(9)]], device const half4 *x5 [[buffer(10)]],
++    device const half4 *x6 [[buffer(11)]],device const half4 *x7 [[buffer(12)]],
++    device float *y0 [[buffer(13)]],device float *y1 [[buffer(14)]],
++    device float *y2 [[buffer(15)]],device float *y3 [[buffer(16)]],
++    device float *y4 [[buffer(17)]],device float *y5 [[buffer(18)]],
++    device float *y6 [[buffer(19)]],device float *y7 [[buffer(20)]],
++    uint g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
++    constexpr uint columns=Q4_PAIR_COLUMNS, rows=columns==2048?1024:2048;
++    const Q4Pair p=packets[g/(rows/64)];
++    threadgroup half4 table[1024];
++    for (uint i=tid;i<1024;i+=256) {
++        if (columns==512 && p.format==6) table[i]=four[i];
++        else {
++            device const half4 *src=p.format==4?two:three;
++            table[i]=half4(src[2*i].yw,src[2*i+1].yw);
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    threadgroup const half *lut=(threadgroup const half *)table;
++    device const half4 *xs[]={x0,x1,x2,x3,x4,x5,x6,x7};
++    device float *ys[]={y0,y1,y2,y3,y4,y5,y6,y7};
++    bool paired=p.second!=UINT_MAX;
++    uint i=p.first,j=paired?p.second:i;
++    uint row=(g%(rows/64))*64+(tid/16)*4;
++    device const uint *codes=slab+p.code;
++    device const half *scales=(device const half *)slab+p.scale;
++    device const half4 *x=xs[i/8]+(i%8)*(columns/4);
++    device const half4 *z=xs[j/8]+(j%8)*(columns/4);
++    device float *y=ys[i/8]+(i%8)*rows;
++    device float *v=ys[j/8]+(j%8)*rows;
++#define Q4_RUN(B) do { if (paired) q4_dual<B,true>(codes,scales,lut,row,tid%16,x,z,y,v); else q4_dual<B,false>(codes,scales,lut,row,tid%16,x,z,y,v); } while (false)
++    if (p.format==4) Q4_RUN(2);
++    else if (p.format==5) Q4_RUN(3);
++    else if (columns==512) Q4_RUN(4);
++#undef Q4_RUN
++}
+diff --git a/qwen4_shared_post.metal b/qwen4_shared_post.metal
+--- a/qwen4_shared_post.metal
++++ b/qwen4_shared_post.metal
+@@ -50,27 +50,54 @@
+     constant uint &scaled [[buffer(5)]],
+     uint3 group [[threadgroup_position_in_grid]],
+     uint lane [[thread_index_in_simdgroup]]) {
+-    threadgroup float xs[128], ws[128];
+-    const uint row = group.x * 8;
+-    for (uint i = lane; i < 128; i += 32) {
+-        xs[i] = i < 16 ? dx[i] : 0.0f;
+-        ws[i] = float(b[row * 16 + i]);
++#define POST_LAYOUT 1
++// The 32 lanes own pairs of an 8x8 matrix. Each lane operates
++    // on one pair of adjacent columns in a single matrix row.
++    const uint fm=((lane>>2)&4u)+((lane>>1)&3u);
++    const uint fn=((lane>>2)&2u)*2u+(lane&1u)*2u;
++    const uint row=group.x*8;
++    simdgroup_float8x8 acc=simdgroup_float8x8(0.0f);
++    #pragma unroll
++    for (uint k=0; k<16; k+=8) {
++        simdgroup_float8x8 lhs,rhs;
++#if POST_LAYOUT == 2
++        // The control computes dx times the transposed weight tile.
++        lhs.thread_elements()[0]=fm==0 ? dx[k+fn] : 0.0f;
++        lhs.thread_elements()[1]=fm==0 ? dx[k+fn+1] : 0.0f;
++        rhs.thread_elements()[0]=float(b[(row+fn)*16+k+fm]);
++        rhs.thread_elements()[1]=float(b[(row+fn+1)*16+k+fm]);
++#else
++        uint j=(row+fm)*16+k+fn;
++        half2 w=*(device const half2 *)(b+j);
++        lhs.thread_elements()[0]=float(w.x);
++        lhs.thread_elements()[1]=float(w.y);
++        rhs.thread_elements()[0]=fn==0 ? dx[k+fm] : 0.0f;
++        rhs.thread_elements()[1]=0.0f;
++#endif
++        simdgroup_multiply_accumulate(acc,lhs,rhs,acc);
+     }
+-    simdgroup_barrier(mem_flags::mem_threadgroup);
+-    simdgroup_float8x8 acc = simdgroup_float8x8(0.0f);
+-    for (uint k = 0; k < 16; k += 8) {
+-        simdgroup_float8x8 lhs, rhs;
+-        simdgroup_load(lhs, xs + k, 16);
+-        simdgroup_load(rhs, ws + k, 16, ulong2(0), true);
+-        simdgroup_multiply_accumulate(acc, lhs, rhs, acc);
++#if POST_LAYOUT == 2
++    if (fm==0) {
++        for (uint j=0;j<2;++j) {
++            uint i=row+fn+j;
++            bfloat y=bfloat(base[i]);
++            if (scaled) y=bfloat(float(y)*float(scale[i]));
++            out[i]=y+bfloat(acc.thread_elements()[j]);
++        }
+     }
+-    simdgroup_barrier(mem_flags::mem_threadgroup);
+-    simdgroup_store(acc, xs, 8);
+-    simdgroup_barrier(mem_flags::mem_threadgroup);
+-    if (lane < 8) {
+-        const uint i = row + lane;
+-        bfloat y = bfloat(base[i]);
+-        if (scaled) y = bfloat(float(y) * float(scale[i]));
+-        out[i] = y + bfloat(xs[lane]);
++#else
++    float c=acc.thread_elements()[0];
++#if POST_LAYOUT == 3
++    c=simd_shuffle(c,ushort((lane&3u)*2u+(lane&4u)*4u));
++    uint i=row+lane;
++    if (lane<8) {
++#else
++    uint i=row+fm;
++    if (fn==0) {
++#endif
++        bfloat y=bfloat(base[i]);
++        if (scaled) y=bfloat(float(y)*float(scale[i]));
++        out[i]=y+bfloat(c);
+     }
++#endif
+ }

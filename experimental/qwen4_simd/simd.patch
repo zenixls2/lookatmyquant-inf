@@ -1,0 +1,140 @@
+--- a/native_qwen4_shared_post.m
++++ b/native_qwen4_shared_post.m
+@@ -37,7 +37,7 @@
+             id<MTLComputePipelineState> pipe=fn ?
+                 [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
+             if (pipe.device!=dev || pipe.threadExecutionWidth!=32 ||
+-                pipe.maxTotalThreadsPerThreadgroup<(i ? 32u : 256u)) {
++                pipe.maxTotalThreadsPerThreadgroup<(i ? 32u : 1024u)) {
+                 if (error && error_bytes) snprintf(error,error_bytes,"%s",
+                     failure.localizedDescription.UTF8String ?: "unsupported shared post pipeline");
+                 return NULL;
+@@ -98,7 +98,7 @@
+     [enc setComputePipelineState:s->a];
+     for (unsigned i=0;i<3;++i) [enc setBuffer:buffers[i] offset:0 atIndex:i];
+     [enc setBytes:&n length:sizeof(n) atIndex:3];
+-    [enc dispatchThreadgroups:MTLSizeMake(2,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
++    [enc dispatchThreadgroups:MTLSizeMake(2,1,1) threadsPerThreadgroup:MTLSizeMake(1024,1,1)];
+     [enc endEncoding];
+ 
+     enc=[cb computeCommandEncoder];
+--- a/qwen4_router.metal
++++ b/qwen4_router.metal
+@@ -25,6 +25,7 @@
+ }
+ #endif
+ 
++#ifdef QWEN4_ROUTER_HOST_TEST
+ // Scan in expert order; equal rounded probabilities never displace earlier
+ // experts. MLX Metal argpartition(-probs, 8) uses a full stable merge sort.
+ static inline void qwen4_router_select(threadgroup const float *p,
+@@ -48,6 +49,54 @@
+         weights[i] = normalize ? value / sum : value;
+     }
+ }
++
++#endif
++
++#ifndef QWEN4_ROUTER_HOST_TEST
++// Rank rounded FP32 values, keeping all NaNs tied below -infinity
++// and treating signed zeros as equal. Reserve zero for a removed entry.
++static inline uint q4_rank(float x) {
++    if (isnan(x)) return 1u;
++    if (x == 0.0f) return 0x80000000u;
++    uint bits = as_type<uint>(x);
++    return (bits & 0x80000000u) ? ~bits : bits ^ 0x80000000u;
++}
++
++// Lane l owns l, l+32, ... l+224 in increasing expert order.
++static inline uint q4_row(thread const uint *keys) {
++    uint best=0, peak=keys[0];
++    #pragma unroll
++    for (uint j=1; j<8; ++j) {
++        if (keys[j]>peak) best=j;
++        peak=max(peak,keys[j]);
++    }
++    return best;
++}
++
++static inline void q4_simd_select(threadgroup const float *p,
++    device uint *ids, device float *weights, uint normalize, uint lane) {
++    uint keys[8], best[8];
++    #pragma unroll
++    for (uint j=0; j<8; ++j) keys[j]=q4_rank(p[32*j+lane]);
++    for (uint i=0; i<8; ++i) {
++        uint row=q4_row(keys);
++        uint high=simd_max(keys[row]);
++        uint id=32*row+lane;
++        uint winner=simd_min(keys[row]==high ? id : 256u);
++        if (id==winner) keys[row]=0;
++        best[i]=winner;
++    }
++    if (!lane) {
++        float sum=0;
++        for (uint i=0; i<8; ++i) sum+=p[best[i]];
++        for (uint i=0; i<8; ++i) {
++            ids[i]=best[i];
++            float value=p[best[i]];
++            weights[i]=normalize ? value/sum : value;
++        }
++    }
++}
++#endif
+ 
+ #ifndef QWEN4_ROUTER_HOST_TEST
+ kernel void qwen4_router_softmax(
+@@ -85,6 +134,6 @@
+         probs[e] = rounded[e];
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+-    if (!tid) qwen4_router_select(rounded, ids, weights, normalize);
++    if (!simd) q4_simd_select(rounded, ids, weights, normalize, lane);
+ }
+ #endif
+--- a/qwen4_shared_post.metal
++++ b/qwen4_shared_post.metal
+@@ -13,28 +13,23 @@
+     uint sg [[simdgroup_index_in_threadgroup]],
+     uint lane [[thread_index_in_simdgroup]],
+     uint tid [[thread_index_in_threadgroup]]) {
+-    threadgroup float xs[8][64], ws[8][64], partial[32][8];
+-    const uint row = group.x * 8;
+-    const uint span = n / 32;
+-    for (uint i = lane; i < 64; i += 32) xs[sg][i] = 0.0f;
+-    for (uint part = sg; part < 32; part += 8) {
+-        simdgroup_float8x8 acc = simdgroup_float8x8(0.0f);
+-        for (uint k = part * span; k < (part + 1) * span; k += 8) {
+-            simdgroup_barrier(mem_flags::mem_threadgroup);
+-            if (lane < 8) xs[sg][lane] = float(x[k + lane]);
+-            for (uint i = lane; i < 64; i += 32)
+-                ws[sg][i] = float(a[(row + i / 8) * n + k + i % 8]);
+-            simdgroup_barrier(mem_flags::mem_threadgroup);
+-            simdgroup_float8x8 lhs, rhs;
+-            simdgroup_load(lhs, xs[sg], 8);
+-            simdgroup_load(rhs, ws[sg], 8, ulong2(0), true);
+-            simdgroup_multiply_accumulate(acc, lhs, rhs, acc);
+-        }
+-        simdgroup_barrier(mem_flags::mem_threadgroup);
+-        simdgroup_store(acc, ws[sg], 8);
+-        simdgroup_barrier(mem_flags::mem_threadgroup);
+-        if (lane < 8) partial[part][lane] = ws[sg][lane];
++    // One SIMD group for every contiguous split. Each output has
++    // 32 partials in the original K order and exactly one final writer.
++    const uint fm=((lane>>2)&4u)+((lane>>1)&3u);
++    const uint fn=((lane>>2)&2u)*2u+(lane&1u)*2u;
++    threadgroup float partial[32][8];
++    const uint row=group.x*8, span=n/32;
++    simdgroup_float8x8 acc=simdgroup_float8x8(0.0f);
++    for (uint k=sg*span;k<(sg+1)*span;k+=8) {
++        const uint j=(row+fm)*n+k+fn;
++        simdgroup_float8x8 lhs,rhs;
++        lhs.thread_elements()[0]=float(a[j]);
++        lhs.thread_elements()[1]=float(a[j+1]);
++        rhs.thread_elements()[0]=fn==0 ? float(x[k+fm]) : 0.0f;
++        rhs.thread_elements()[1]=0;
++        simdgroup_multiply_accumulate(acc,lhs,rhs,acc);
+     }
++    if (!fn) partial[sg][fm]=acc.thread_elements()[0];
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     if (tid < 8) {
+         // steel_gemm_splitk.h gemm_splitk_accum: linear, not tree reduction.

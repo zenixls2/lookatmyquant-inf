@@ -1,0 +1,71 @@
+--- a/native_qwen4_vocab.m
++++ b/native_qwen4_vocab.m
+@@ -11,7 +11,7 @@
+ _Static_assert(V==970*WIDTH,"update qwen4_vocab_greedy group count");
+ 
+ struct native_qwen4_vocab {
+-    __strong id<MTLComputePipelineState> permute,greedy;
++    __strong id<MTLComputePipelineState> permute,greedy,adjust;
+     __strong id<MTLBuffer> inverse,scratch;
+ };
+ 
+@@ -108,9 +108,9 @@
+         if (!text.length) return NULL;
+         NSError *failure=nil;
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
+-        NSString *names[]={@"qwen4_vocab_permute",@"qwen4_vocab_greedy"};
+-        id<MTLComputePipelineState> pipes[2];
+-        for (unsigned i=0;i<2;++i) {
++        NSString *names[]={@"qwen4_vocab_permute",@"qwen4_vocab_greedy",@"qwen4_vocab_calibrate"};
++        id<MTLComputePipelineState> pipes[3];
++        for (unsigned i=0;i<3;++i) {
+             id<MTLFunction> fn=[lib newFunctionWithName:names[i]];
+             pipes[i]=fn ? [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
+             if (pipes[i].device!=dev || pipes[i].threadExecutionWidth!=32 ||
+@@ -122,12 +122,12 @@
+         }
+         id<MTLBuffer> inverse=[dev newBufferWithBytes:map.bytes length:map.length
+             options:MTLResourceStorageModeShared|MTLResourceHazardTrackingModeTracked];
+-        id<MTLBuffer> scratch=[dev newBufferWithLength:8*GROUPS
++        id<MTLBuffer> scratch=[dev newBufferWithLength:16*(GROUPS+1)
+             options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
+         if (!inverse || !scratch) return NULL;
+         native_qwen4_vocab *s=calloc(1,sizeof(*s));
+         if (s) {
+-            s->permute=pipes[0]; s->greedy=pipes[1];
++            s->permute=pipes[0]; s->greedy=pipes[1]; s->adjust=pipes[2];
+             s->inverse=inverse; s->scratch=scratch;
+         }
+         return s;
+@@ -136,7 +136,7 @@
+ 
+ void native_qwen4_vocab_destroy(native_qwen4_vocab *s) {
+     if (!s) return;
+-    s->permute=nil; s->greedy=nil;
++    s->permute=nil; s->greedy=nil; s->adjust=nil;
+     s->inverse=nil; s->scratch=nil;
+     free(s);
+ }
+@@ -153,7 +153,7 @@
+     if (cb.device!=dev) return 0;
+     id<MTLBuffer> buffers[]={(__bridge id<MTLBuffer>)packed,s->inverse,
+         (__bridge id<MTLBuffer>)logits,s->scratch,(__bridge id<MTLBuffer>)token};
+-    size_t bytes[]={4*V,4*V,4*V,8*GROUPS,4};
++    size_t bytes[]={4*V,4*V,4*V,16*(GROUPS+1),4};
+     uint64_t host[5]={0},gpu[5]={0};
+     for (unsigned i=0;i<5;++i) {
+         id<MTLBuffer> b=buffers[i];
+@@ -178,5 +178,13 @@
+             threadsPerThreadgroup:MTLSizeMake(WIDTH,1,1)];
+         [enc endEncoding];
+     }
++    id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
++    if (!enc) return 0;
++    [enc setComputePipelineState:s->adjust];
++    [enc setBuffer:buffers[2] offset:0 atIndex:0];
++    [enc setBuffer:buffers[3] offset:0 atIndex:1];
++    [enc dispatchThreadgroups:MTLSizeMake(GROUPS,1,1)
++        threadsPerThreadgroup:MTLSizeMake(WIDTH,1,1)];
++    [enc endEncoding];
+     return 1;
+ }

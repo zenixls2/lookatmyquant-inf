@@ -1,0 +1,217 @@
+--- a/native_qwen4_embed.h
++++ b/native_qwen4_embed.h
+@@ -17,6 +17,9 @@
+  * resident MTLBuffer lengths, excluding driver overhead and caller buffers. */
+ native_qwen4_embed *native_qwen4_embed_create(void *device, const char *root,
+     size_t budget, const char *source, char *error, size_t error_bytes);
++/* Host tokens only. Keep the same budget upper bound. */
++native_qwen4_embed *native_qwen4_embed_stream_create(void *device,const char *root,
++    size_t budget,const char *source,char *error,size_t error_bytes);
+ void native_qwen4_embed_destroy(native_qwen4_embed *state);
+ 
+ /* B=T=1. Write contiguous BF16 hidden[4][2048] at offset zero. Caller owns
+--- a/native_qwen4_model.m
++++ b/native_qwen4_model.m
+@@ -125,7 +125,7 @@
+     m->lookup=sources[@"ple_lookup"];
+     m->project_src=sources[@"ple_project"];
+     m->conv=sources[@"ple_conv"];
+-    CHECK((w->prefix.embed=native_qwen4_embed_create(device,root,NATIVE_QWEN4_EMBED_BYTES,
++    CHECK((w->prefix.embed=native_qwen4_embed_stream_create(device,root,NATIVE_QWEN4_EMBED_BYTES,
+                                                      SRC(embed),err,sizeof err)));
+     CHECK((w->prefix.hc=native_qwen4_hc_combine_create(device,SRC(hc_combine),err,sizeof err)));
+     CHECK((w->tail.mix=native_qwen4_hc_mix_create(device,SRC(hc_mix),err,sizeof err)));
+--- a/native_qwen4_embed.m
++++ b/native_qwen4_embed.m
+@@ -8,6 +8,7 @@
+ #include <stdlib.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#include "q4_embed_row.h"
+ 
+ #if !__has_feature(objc_arc)
+ #error "Compile native_qwen4_embed.m with -fobjc-arc"
+@@ -18,6 +19,7 @@
+ struct native_qwen4_embed {
+     __strong id<MTLComputePipelineState> pipeline;
+     __strong id<MTLBuffer> packed, luts;
++    q4_archive *archive;
+ };
+ 
+ // Verify the exact bytes bound to Metal, including headers, row maps and
+@@ -51,7 +53,7 @@
+     return b;
+ }
+ 
+-static int weights(native_qwen4_embed *s,id<MTLDevice> dev,const char *root) {
++static int weights(native_qwen4_embed *s,id<MTLDevice> dev,const char *root,int stream) {
+     int dir=open(root,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+     if (dir<0) return errno;
+     char meta[920];
+@@ -62,7 +64,11 @@
+         rc=s->luts ? load(dir,"luts.safetensors",s->luts.contents,LutBytes,
+             "5b8d2e822e8591983aa987b8727449f2824f452ccec63f72b72d153bc77996e1") : ENOMEM;
+     }
+-    if (!rc) {
++    if (!rc && stream) {
++        rc=q4_open_archive(dir,&s->archive);
++        if (!rc) fprintf(stderr,"q4row metadata=%zu saved=%zu\n",
++                         sizeof(q4_archive),PackedBytes-sizeof(q4_archive));
++    } else if (!rc) {
+         s->packed=allocate(dev,PackedBytes);
+         rc=s->packed ? load(dir,"embed_packed.safetensors",s->packed.contents,PackedBytes,
+             "9e377b2f4174a69ae2a33db9cbca81d4c4f86fa90f79040307edc543acd75879") : ENOMEM;
+@@ -73,13 +79,14 @@
+ 
+ void native_qwen4_embed_destroy(native_qwen4_embed *s) {
+     if (!s) return;
++    q4_close_archive(s->archive);
+     s->packed=nil;
+     s->luts=nil;
+     s->pipeline=nil;
+     free(s);
+ }
+ 
+-native_qwen4_embed *native_qwen4_embed_create(void *device,const char *root,
++static native_qwen4_embed *create(int stream,void *device,const char *root,
+     size_t budget,const char *source,char *error,size_t error_bytes) {
+     @autoreleasepool {
+         if (!device || !root || !*root || !source || !*source) { errno=EINVAL; return NULL; }
+@@ -102,7 +109,7 @@
+         }
+         NSError *failure=nil;
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
+-        id<MTLFunction> fn=[lib newFunctionWithName:@"qwen4_embed"];
++        id<MTLFunction> fn=[lib newFunctionWithName:(stream ? @"qwen4_embed_row" : @"qwen4_embed")];
+         id<MTLComputePipelineState> pipeline=fn ?
+             [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
+         if (pipeline.device!=dev || pipeline.maxTotalThreadsPerThreadgroup<Threads) {
+@@ -114,13 +121,22 @@
+         native_qwen4_embed *s=calloc(1,sizeof(*s));
+         if (!s) return NULL;
+         s->pipeline=pipeline;
+-        int rc=weights(s,dev,root);
++        int rc=weights(s,dev,root,stream);
+         if (!rc) return s;
+         if (error && error_bytes) snprintf(error,error_bytes,"Qwen4 embedding: %s",strerror(rc));
+         native_qwen4_embed_destroy(s);
+         errno=rc;
+         return NULL;
+     }
++}
++
++native_qwen4_embed *native_qwen4_embed_create(void *device,const char *root,
++    size_t budget,const char *source,char *error,size_t error_bytes) {
++    return create(0,device,root,budget,source,error,error_bytes);
++}
++native_qwen4_embed *native_qwen4_embed_stream_create(void *device,const char *root,
++    size_t budget,const char *source,char *error,size_t error_bytes) {
++    return create(1,device,root,budget,source,error,error_bytes);
+ }
+ 
+ static int overlap(uint64_t a,uint64_t b,size_t n,size_t m) {
+@@ -138,7 +154,8 @@
+     uint64_t gpu[4]={0},host[4]={0};
+     for (unsigned i=0;i<4;++i) {
+         id<MTLBuffer> b=args[i];
+-        if (i==2 && !ids) continue;
++        if (s->archive && ids) return 0;
++        if ((i==2 && !ids) || (i==0 && s->archive)) continue;
+         if (b.device!=dev || b.length<sizes[i] ||
+             b.hazardTrackingMode!=MTLHazardTrackingModeTracked) return 0;
+         if (@available(macOS 13.0,*)) gpu[i]=b.gpuAddress;
+@@ -150,10 +167,20 @@
+             if (b==args[j] || overlap(gpu[i],gpu[j],sizes[i],sizes[j]) ||
+                 overlap(host[i],host[j],sizes[i],sizes[j])) return 0;
+     }
++    q4_row row;
++    if (s->archive && q4_fetch(s->archive,token,&row)) return 0;
+     id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+     if (!e) return 0;
+     [e setComputePipelineState:s->pipeline];
+-    for (unsigned i=0;i<4;++i) {
++    if (s->archive) {
++        uint32_t metadata[2]={row.bucket,row.scale};
++        size_t bytes=row.bucket?q4_slices[row.bucket].bits*256:2048;
++        [e setBytes:row.codes length:bytes atIndex:0];
++        [e setBuffer:s->luts offset:0 atIndex:1];
++        [e setBytes:metadata length:sizeof(metadata) atIndex:2];
++        [e setBuffer:args[3] offset:0 atIndex:3];
++        [e setBytes:row.extra length:sizeof(row.extra) atIndex:4];
++    } else for (unsigned i=0;i<4;++i) {
+         if (args[i]) [e setBuffer:args[i] offset:0 atIndex:i];
+         else [e setBytes:&token length:sizeof(token) atIndex:i];
+     }
+--- a/qwen4_embed.metal
++++ b/qwen4_embed.metal
+@@ -30,21 +30,12 @@
+     return state & (bits == 5 ? 31u : 4095u);
+ }
+ 
+-kernel void qwen4_embed(device const uchar *packed [[buffer(0)]],
+-                        device const uchar *tables [[buffer(1)]],
+-                        device const uint *token [[buffer(2)]],
+-                        device ushort *hidden [[buffer(3)]],
+-                        uint tid [[thread_index_in_threadgroup]]) {
+-    threadgroup float y[2048];
+-    uint t = token[0];
+-    device const uchar *data = packed + 3816;
+-    uint b = t < 248320 ? data[190581182 + t] : 0;
+-    uint row = t < 248320 ? ((device const uint *)(data + 172156416))[t] : 0;
+-    EmbedBucket desc = buckets[b];
++inline void embed_eval(device const uchar *codes,device const uchar *extra,
++                       device const uchar *tables,device ushort *hidden,
++                       uint b,float scale,uint tid,threadgroup float *y) {
++    EmbedBucket desc=buckets[b];
+     if (b != 0) {
+-        device const uchar *codes = data + desc.codes + row * desc.bits * 256;
+         device const float *lut = (device const float *)(tables + 520 + desc.lut);
+-        float scale = float(((device const half *)(data + desc.scales))[row]);
+         for (uint i = tid; i < 2048; i += 256)
+             y[i] = lut[embed_index(codes, desc.bits, i)] * scale;
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+@@ -62,11 +53,41 @@
+     for (uint i = tid; i < 2048; i += 256) {
+         ushort value = 0;
+         if (b != 0) {
+-            float sign = float(((device const char *)(data + desc.signs))[i]);
++            float sign = float(((device const char *)extra)[i]);
+             value = as_type<ushort>(bfloat((y[i] * 0x1.6a09e6p-6f) * sign));
+-        } else if (t < 248320) {
+-            value = ((device const ushort *)(data + desc.codes))[row * 2048 + i];
++        } else {
++            value = ((device const ushort *)(i<1024 ? codes : extra))[i & 1023];
+         }
+         for (uint k = 0; k < 4; ++k) hidden[k * 2048 + i] = value;
+     }
+ }
++
++kernel void qwen4_embed(device const uchar *packed [[buffer(0)]],
++                        device const uchar *tables [[buffer(1)]],
++                        device const uint *token [[buffer(2)]],
++                        device ushort *hidden [[buffer(3)]],
++                        uint tid [[thread_index_in_threadgroup]]) {
++    threadgroup float y[2048];
++    uint t=token[0];
++    if (t>=248320) {
++        for (uint i=tid;i<8192;i+=256) hidden[i]=0;
++        return;
++    }
++    device const uchar *data=packed+3816;
++    uint b=data[190581182+t];
++    uint row=((device const uint *)(data+172156416))[t];
++    EmbedBucket d=buckets[b];
++    device const uchar *codes=data+d.codes+row*(b ? d.bits*256 : 4096);
++    float scale=b ? float(((device const half *)(data+d.scales))[row]) : 0.0f;
++    embed_eval(codes,b ? data+d.signs : codes+2048,tables,hidden,b,scale,tid,y);
++}
++
++kernel void qwen4_embed_row(device const uchar *codes [[buffer(0)]],
++                            device const uchar *tables [[buffer(1)]],
++                            constant uint2 &meta [[buffer(2)]],
++                            device ushort *hidden [[buffer(3)]],
++                            device const uchar *extra [[buffer(4)]],
++                            uint tid [[thread_index_in_threadgroup]]) {
++    threadgroup float y[2048];
++    embed_eval(codes,extra,tables,hidden,meta.x,float(as_type<half>(ushort(meta.y))),tid,y);
++}

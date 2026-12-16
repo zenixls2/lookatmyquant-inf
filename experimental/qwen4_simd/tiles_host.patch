@@ -1,0 +1,53 @@
+--- a/native_qwen4_route_project.m
++++ b/native_qwen4_route_project.m
+@@ -40,6 +40,8 @@
+     if (a->used>=a->capacity) return ENOSPC;
+     const int dn=side==NATIVE_QWEN4_DN;
+     const unsigned rows=dn ? 2048 : 1024;
++    // Sixteen half-warps per group, each projecting four consecutive rows.
++    groups=(unsigned)count*(rows/64u);
+     const size_t bytes=buffer(slab).length;
+     uint32_t seen=0;
+     for (size_t i=0; i<count; ++i) {
+--- a/native_qwen4_head.m
++++ b/native_qwen4_head.m
+@@ -18,7 +18,7 @@
+ struct native_qwen4_head {
+     __strong id<MTLComputePipelineState> pipeline, prepare;
+     __strong id<MTLBuffer> packed, luts, scratch;
+-    uint32_t lanes;
++    uint32_t lanes, four_rows;
+ };
+ 
+ // Verify the exact bytes bound to Metal, including headers, row maps and
+@@ -108,7 +108,9 @@
+         }
+         NSError *failure=nil;
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
+-        id<MTLFunction> fn=[lib newFunctionWithName:@"qwen4_head"];
++        id<MTLFunction> fn=[lib newFunctionWithName:@"qwen4_head_four"];
++        const int four_rows=fn!=nil;
++        if (!fn) fn=[lib newFunctionWithName:@"qwen4_head"];
+         id<MTLComputePipelineState> pipeline=fn ?
+             [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
+         fn=[lib newFunctionWithName:@"qwen4_head_prepare"];
+@@ -124,6 +126,7 @@
+         }
+         native_qwen4_head *s=calloc(1,sizeof(*s));
+         if (!s) return NULL;
++        s->four_rows=four_rows;
+         s->pipeline=pipeline;
+         s->prepare=prepare;
+         s->lanes=[dev supportsFamily:(MTLGPUFamily)1010] ? 8 : 16; // Apple10 (M5)
+@@ -171,7 +174,10 @@
+     [e dispatchThreadgroups:MTLSizeMake(16,1,1) threadsPerThreadgroup:MTLSizeMake(Threads,1,1)];
+     [e setComputePipelineState:s->pipeline];
+     [e setBytes:&s->lanes length:sizeof(s->lanes) atIndex:5];
+-    NSUInteger groups=((248320-33)*s->lanes+Threads-1)/Threads;
++    // The first 33 logits come from prepare. Head rows 33..16416 are
++    // single-row. Only the four-row kernel can skip the surplus groups.
++    NSUInteger rows=s->four_rows && s->lanes==16 ? 16384u+(248320u-16417u+3u)/4u : 248320u-33u;
++    NSUInteger groups=(rows*s->lanes+Threads-1)/Threads;
+     [e dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:MTLSizeMake(Threads,1,1)];
+     [e endEncoding];
+     return 1;

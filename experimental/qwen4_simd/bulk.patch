@@ -1,0 +1,367 @@
+--- a/native_qwen4_decode.h
++++ b/native_qwen4_decode.h
+@@ -30,6 +30,8 @@
+                             uint32_t *next);
+ int native_qwen4_decode_drain(native_qwen4_decode *s);
+ int native_qwen4_decode_destroy(native_qwen4_decode *s);
++int native_qwen4_decode_prefill(native_qwen4_decode *, const uint32_t *,unsigned,
++    const native_qwen4_index *,const native_qwen4_hot_store *,native_qwen4_router *);
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -179,3 +179,161 @@
+         return 0;
+     }
+ }
++
++
++// Evaluate the known prefix layer by layer. Scratch stays on one tracked
++// queue. Each position carries only hyper, injection and reduced MoE output
++// between layers. Metadata and input activations live through each fence.
++enum { BulkWidth=8, BulkMax=64 };
++typedef struct { void *hyper,*inj,*out; } bulk_carry;
++typedef struct {
++    void *ids,*x,*top,*shared;
++    native_qwen4_project_slot slots[2];
++    native_qwen4_project_arena arena;
++} bulk_row;
++
++static void *bulk_buffer(NSMutableArray *keep,id<MTLDevice> d,size_t bytes) {
++    id<MTLBuffer> buf=[d newBufferWithLength:bytes options:
++        MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked];
++    if (!buf.contents || buf.length<bytes) return NULL;
++    [keep addObject:buf];
++    return (__bridge void *)buf;
++}
++
++static int bulk_fence(id<MTLCommandBuffer> cmd) {
++    [cmd commit];
++    [cmd waitUntilCompleted];
++    if (cmd.status==MTLCommandBufferStatusCompleted) return 1;
++    fprintf(stderr,"q4bulk command failed %s\n",cmd.error.localizedDescription.UTF8String ?: "unknown");
++    return 0;
++}
++
++static int bulk_group(native_qwen4_decode *s,const uint32_t *tokens,unsigned first,
++    unsigned width,unsigned layer,bulk_carry *state,bulk_row *r,native_qwen4_stage *stage,
++    const native_qwen4_index *index,const native_qwen4_hot_store *store,native_qwen4_router *router) {
++    const native_qwen4_decode_bindings *d=&s->b;
++    const native_qwen4_moe_batch *b=d->batch;
++    id<MTLCommandQueue> queue=(__bridge id<MTLCommandQueue>)d->queue;
++    id<MTLCommandBuffer> cmd=[queue commandBuffer];
++    if (!cmd || !width || width>BulkWidth) return 0;
++    void *cb=(__bridge void *)cmd;
++    // The PLE history at layer one commits a token only after its GPU fence.
++    if (layer==1 && (width!=1 || !d->begin(d->ple,first,tokens[first]))) return 0;
++    for (unsigned i=0;i<width;i++) {
++        native_qwen4_prefix p=*d->prefix;
++        p.position=first+i;
++        p.token=tokens[first+i];
++        p.hyper=state[i].hyper;
++        p.inj=state[i].inj;
++        p.moe_output=state[i].out;
++        if (!native_qwen4_prefix_encode(&p,cb,layer,r[i].x)) return 0;
++        // The final layer has already written its KV state. Its token-local
++        // MoE is only consumed by the head, which no known input needs.
++        if (layer<39 && !native_qwen4_router_encode(router,cb,r[i].x,s->gates[layer],
++                d->logits,d->probs,r[i].ids,r[i].top,1)) return 0;
++    }
++    if (!bulk_fence(cmd) || (layer==1 && !d->finish(d->ple,1))) return 0;
++    if (layer==39) return 1;
++
++    native_qwen4_cold_stats stats;
++    const native_qwen4_hot_view *v=native_qwen4_hot_store_layer(store,layer);
++    uint32_t gu,dn,keys[BulkWidth*8];
++    if (!v || v->slab || v->count || !native_qwen4_index_rotation_masks(index,layer,&gu,&dn) ||
++        gu!=v->gu_disabled || dn!=v->dn_disabled || !native_qwen4_stage_stats(stage,&stats)) return 0;
++    native_qwen4_route_layout layout[BulkWidth];
++    for (unsigned i=0;i<width;i++) {
++        uint8_t flags[8]={0};
++        uint32_t ids[8];
++        native_qwen4_route_layout *l=&layout[i];
++        if (!native_qwen4_pipeline_ids(r[i].ids,ids) ||
++            native_qwen4_route_keys(index,layer,ids,flags,8,1,&stats,l) ||
++            l->plan.unique!=8 || l->plan.batches!=1 || l->plan.job_offset[1]!=8) return 0;
++        memcpy(keys+8*i,l->plan.keys,8*sizeof(*keys));
++    }
++    // Pin the union in one request. Duplicate keys receive identical views.
++    // No GPU reader touches the stage until every read has joined.
++    if (!native_qwen4_stage_submit(stage,keys,8*width)) return 0;
++    cmd=[queue commandBuffer];
++    cb=(__bridge void *)cmd;
++    int ready=cmd!=nil;
++    for (unsigned i=0;ready && i<width;i++)
++        ready=native_qwen4_shared_runtime_encode(d->shared,cb,layer,r[i].x,r[i].shared);
++    if (ready) [cmd commit];
++    native_qwen4_stage_range ranges[BulkWidth*8];
++    int joined=native_qwen4_stage_wait(stage,ranges,8*width);
++    if (!ready) return 0;
++    [cmd waitUntilCompleted];
++    if (!joined || cmd.status!=MTLCommandBufferStatusCompleted) return 0;
++    void *slab=native_qwen4_stage_buffer(stage);
++    cmd=[queue commandBuffer];
++    if (!cmd) return 0;
++    cb=(__bridge void *)cmd;
++    for (unsigned i=0;i<width;i++) {
++        native_qwen4_route_job jobs[8];
++        if (native_qwen4_route_bind(&layout[i],ranges+8*i,8,layout[i].plan.jobs,8,jobs) ||
++            !native_qwen4_gu_input_encode(b->gu_input,cb,jobs,8,1,r[i].x,v->gu_s_in,b->gu_in) ||
++            native_qwen4_cold_encode(b->chain,&r[i].arena,cb,jobs,8,1,b->gu_in,slab,
++                                     &b->scratch,b->routes,gu,dn) ||
++            !native_qwen4_reduce_encode(b->reduce,cb,b->routes,r[i].top,r[i].shared,state[i].out,1))
++            return 0;
++    }
++    if (!bulk_fence(cmd)) return 0;
++    for (unsigned i=0;i<width;i++) native_qwen4_project_after_fence(&r[i].arena);
++    return 1;
++}
++
++int native_qwen4_decode_prefill(native_qwen4_decode *s,const uint32_t *tokens,unsigned n,
++    const native_qwen4_index *index,const native_qwen4_hot_store *store,native_qwen4_router *router) {
++    if (!s || s->position || s->invalid || s->pending || !tokens || !n || n>BulkMax ||
++        n>s->b.capacity || !index || !store || !router || !native_qwen4_routed_moe_drain(s->b.moe)) return 0;
++    for (unsigned i=0;i<n;i++) if (tokens[i]>=NATIVE_QWEN4_EMBED_VOCAB) return 0;
++    const native_qwen4_archive *a=native_qwen4_index_archive(index);
++    if (!a || a->count!=10240 || a->files!=80) return 0;
++    s->invalid=1;
++    id<MTLDevice> dev=[(__bridge id<MTLCommandQueue>)s->b.queue device];
++    __attribute__((objc_precise_lifetime)) NSMutableArray *keep=[NSMutableArray array];
++    bulk_carry carry[BulkMax]={0};
++    bulk_row rows[BulkWidth]={0};
++#define BULK_GET(dst,len) do { if (!((dst)=bulk_buffer(keep,dev,(len)))) return 0; } while (0)
++    for (unsigned i=0;i<n;i++) {
++        BULK_GET(carry[i].hyper,16384);
++        BULK_GET(carry[i].inj,8);
++        BULK_GET(carry[i].out,4096);
++    }
++    for (unsigned i=0;i<BulkWidth;i++) {
++        bulk_row *r=&rows[i];
++        BULK_GET(r->ids,32);
++        BULK_GET(r->x,4096);
++        BULK_GET(r->top,32);
++        BULK_GET(r->shared,4096);
++        for (unsigned j=0;j<2;j++) for (unsigned k=0;k<5;k++)
++            BULK_GET(r->slots[j].buffers[k],k==4?16:32);
++        if (native_qwen4_project_arena_init(&r->arena,r->slots,2)) return 0;
++    }
++#undef BULK_GET
++    native_qwen4_stage *stage=native_qwen4_stage_create((__bridge void *)dev,a->fds,
++        a->files,a->records,a->count,BulkWidth*8*1318912u,4);
++    if (!stage) return 0;
++    int ok=native_qwen4_token_prefill_begin(s->b.prefix->cache,n);
++    unsigned groups=0;
++    for (unsigned l=0;ok && l<40;l++) {
++        unsigned width=l==1?1:BulkWidth;
++        for (unsigned j=0;ok && j<n;j+=width) @autoreleasepool {
++            unsigned count=n-j<width ? n-j : width;
++            ok=bulk_group(s,tokens,j,count,l,carry+j,rows,stage,index,store,router);
++            if (!ok) fprintf(stderr,"q4bulk failure layer=%u position=%u\n",l,j);
++            ++groups;
++        }
++    }
++    native_qwen4_cold_stats stats;
++    ok=ok && native_qwen4_stage_stats(stage,&stats) && stats.slots==BulkWidth*8 &&
++        stats.hits+stats.misses==39*8*n && native_qwen4_token_prefill_finish(s->b.prefix->cache);
++    native_qwen4_stage_destroy(stage);
++    if (!ok) return 0;
++    fprintf(stderr,"q4bulk n=%u width=%u groups=%u hits=%llu misses=%llu bytes=%llu\n",
++        n,BulkWidth,groups,(unsigned long long)stats.hits,(unsigned long long)stats.misses,
++        (unsigned long long)stats.read_bytes);
++    s->position=n;
++    s->invalid=0;
++    return 1;
++}
+--- a/native_qwen4_gdn_cache.h
++++ b/native_qwen4_gdn_cache.h
+@@ -26,6 +26,9 @@
+ /* Publish only after the entire token (including non-GDN work) succeeds.
+  * Invalid/partial acceptance leaves the transaction open for discard. */
+ int native_qwen4_gdn_cache_finish(native_qwen4_gdn_cache *cache,uint64_t position,int accept);
++/* Fresh-window layer-major mode. Only the token cache can advance this. */
++int native_qwen4_gdn_prefill_row(native_qwen4_gdn_cache *,unsigned,unsigned,native_qwen4_gdn_buffers *);
++int native_qwen4_gdn_prefill_done(native_qwen4_gdn_cache *,unsigned);
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/native_qwen4_gdn_cache.m
++++ b/native_qwen4_gdn_cache.m
+@@ -83,3 +83,18 @@
+     return 1;
+ }
+ #endif
++
++int native_qwen4_gdn_prefill_row(native_qwen4_gdn_cache *c,unsigned pos,
++    unsigned layer,native_qwen4_gdn_buffers *b) {
++    if (!c || !b || c->pending || c->position || layer>=40 || layer%4==3 || pos>=64) return 0;
++    unsigned i=layer-layer/4, s=pos&1;
++    void **in=c->slots[s][i], **out=c->slots[s^1][i];
++    *b=(native_qwen4_gdn_buffers){in[0],out[0],in[1],out[1]};
++    return 1;
++}
++
++int native_qwen4_gdn_prefill_done(native_qwen4_gdn_cache *c,unsigned count) {
++    if (!c || c->pending || c->position || !count || count>64) return 0;
++    c->position=count;
++    return 1;
++}
+--- a/native_qwen4_main.m
++++ b/native_qwen4_main.m
+@@ -18,13 +18,17 @@
+ static int run(native_qwen4_model *m,const uint32_t *prompt,uint32_t *ids,
+                unsigned outputs,double *seconds,float *logits) {
+     uint32_t pick=0;
+-    for (unsigned i=0;i<Prompt;i++) {
++    struct timespec p0,p1;
++    if (clock_gettime(CLOCK_MONOTONIC,&p0) || !native_qwen4_model_prefill(m,prompt,Prompt-1)) return 0;
++    for (unsigned i=Prompt-1;i<Prompt;i++) {
+         if (!native_qwen4_model_step(m,i,prompt[i],&pick,i+1==Prompt?logits:NULL) ||
+             pick>=Vocab) {
+             fprintf(stderr,"Prompt step failed at %u\n",i);
+             return 0;
+         }
+     }
++    if (clock_gettime(CLOCK_MONOTONIC,&p1)) return 0;
++    fprintf(stderr,"q4bulk ttft=%.8f\n",(p1.tv_sec-p0.tv_sec)+(p1.tv_nsec-p0.tv_nsec)*1e-9);
+     ids[0]=pick;
+     struct timespec start,end;
+     if (clock_gettime(CLOCK_MONOTONIC,&start)) return 0;
+--- a/native_qwen4_model.h
++++ b/native_qwen4_model.h
+@@ -10,4 +10,7 @@
+  * Returns 1 on success. On failure only close is permitted (retry until drained). */
+ int native_qwen4_model_reset(native_qwen4_model *m);
+ int native_qwen4_model_close(native_qwen4_model *model);
++/* Evaluate a known prefix of 1..64 IDs at position zero, without logits.
++ * Start step at position n afterwards. On failure close the model. */
++int native_qwen4_model_prefill(native_qwen4_model *,const uint32_t *,unsigned);
+ #endif
+--- a/native_qwen4_model.m
++++ b/native_qwen4_model.m
+@@ -172,3 +172,13 @@
+     }
+     return 1;
+ }
++
++int native_qwen4_model_prefill(native_qwen4_model *m,const uint32_t *ids,unsigned n) {
++    @autoreleasepool {
++        if (!m || m->retired) return 0;
++        m->retired=1;
++        if (!native_qwen4_moe_prefill(m->experts,m->decoder,ids,n)) return 0;
++        m->retired=0;
++        return 1;
++    }
++}
+--- a/native_qwen4_moe_init.h
++++ b/native_qwen4_moe_init.h
+@@ -11,6 +11,7 @@
+     const char *root,const char *shaders,native_qwen4_workspace *w,char *err,size_t n);
+ /* After decoder destruction. On failure all bindings remain live; retry. */
+ int native_qwen4_moe_init_destroy(native_qwen4_moe_init *s);
++int native_qwen4_moe_prefill(native_qwen4_moe_init *,native_qwen4_decode *,const uint32_t *,unsigned);
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/native_qwen4_moe_init.m
++++ b/native_qwen4_moe_init.m
+@@ -221,3 +221,7 @@
+         return NULL;
+     }
+ }
++
++int native_qwen4_moe_prefill(native_qwen4_moe_init *s,native_qwen4_decode *d,const uint32_t *ids,unsigned n) {
++    return s && native_qwen4_decode_prefill(d,ids,n,s->index,s->hot,s->router);
++}
+--- a/native_qwen4_stage.h
++++ b/native_qwen4_stage.h
+@@ -18,7 +18,7 @@
+     const int *fds, size_t files, const native_qwen4_cold_record *records,
+     size_t count, size_t budget_bytes, unsigned workers);
+ void native_qwen4_stage_destroy(native_qwen4_stage *stage);
+-/* One outstanding batch of 1..8 keys. Wait with the same count. Invalid
++/* One outstanding batch of 1..64 keys. Preview supports up to eight. Wait with the same count. Invalid
+  * wait arguments leave the batch pending; read errors consume it without
+  * publishing ranges. Returns 1 on success or 0 with errno on failure. */
+ int native_qwen4_stage_submit(native_qwen4_stage *stage,
+--- a/native_qwen4_stage.m
++++ b/native_qwen4_stage.m
+@@ -9,7 +9,7 @@
+ #error "Compile native_qwen4_stage.m with -fobjc-arc"
+ #endif
+ 
+-enum { max_batch = 8 };
++enum { max_batch = 64 };
+ 
+ struct native_qwen4_stage {
+     void *buffer;
+--- a/native_qwen4_token_cache.h
++++ b/native_qwen4_token_cache.h
+@@ -29,6 +29,9 @@
+  * resets reservations for retry at position. Failure leaves state intact. */
+ int native_qwen4_token_cache_finish(native_qwen4_token_cache *cache,
+     unsigned position,int drained,int accept);
++/* Fresh window only. On failure retire the session. Publish after the last fence. */
++int native_qwen4_token_prefill_begin(native_qwen4_token_cache *,unsigned);
++int native_qwen4_token_prefill_finish(native_qwen4_token_cache *);
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/native_qwen4_token_cache.m
++++ b/native_qwen4_token_cache.m
+@@ -7,7 +7,7 @@
+ struct native_qwen4_token_cache {
+     native_qwen4_gdn_cache *gdn;
+     void *kv[FullLayers][2];
+-    unsigned capacity,position,pending;
++    unsigned capacity,position,pending,prefill;
+ };
+ 
+ size_t native_qwen4_token_cache_bytes(unsigned capacity) {
+@@ -54,6 +54,20 @@
+ 
+ int native_qwen4_token_cache_next(native_qwen4_token_cache *c,
+     unsigned position,unsigned layer,native_qwen4_token_buffers *buffers) {
++    if (c && c->prefill) {
++        // The per-layer recurrent banks are independent. Within each layer
++        // only the next sequential position may reserve buffers.
++        if (!buffers || layer>=Layers || position>=c->prefill ||
++            c->pending!=layer*c->prefill+position) return 0;
++        native_qwen4_token_buffers row={0};
++        if (layer%4==3) {
++            row.keys=c->kv[layer/4][0];
++            row.values=c->kv[layer/4][1];
++        } else if (!native_qwen4_gdn_prefill_row(c->gdn,position,layer,&row.gdn)) return 0;
++        *buffers=row;
++        ++c->pending;
++        return 1;
++    }
+     if (!c || !buffers || position!=c->position || position>=c->capacity ||
+         layer!=c->pending || layer>=Layers) return 0;
+     native_qwen4_token_buffers b={0};
+@@ -68,10 +82,24 @@
+ 
+ int native_qwen4_token_cache_finish(native_qwen4_token_cache *c,
+     unsigned position,int drained,int accept) {
+-    if (!c || drained!=1 || position!=c->position || position>=c->capacity ||
++    if (!c || c->prefill || drained!=1 || position!=c->position || position>=c->capacity ||
+         (accept && c->pending!=Layers)) return 0;
+     if (!native_qwen4_gdn_cache_finish(c->gdn,position,accept)) return 0;
+     c->position+=accept;
+     c->pending=0;
+     return 1;
+ }
++
++int native_qwen4_token_prefill_begin(native_qwen4_token_cache *c,unsigned n) {
++    if (!c || c->prefill || c->pending || c->position || !n || n>64 || n>c->capacity) return 0;
++    c->prefill=n;
++    return 1;
++}
++
++int native_qwen4_token_prefill_finish(native_qwen4_token_cache *c) {
++    if (!c || !c->prefill || c->pending!=Layers*c->prefill ||
++        !native_qwen4_gdn_prefill_done(c->gdn,c->prefill)) return 0;
++    c->position=c->prefill;
++    c->pending=c->prefill=0;
++    return 1;
++}

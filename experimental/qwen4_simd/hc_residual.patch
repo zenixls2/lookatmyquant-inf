@@ -1,0 +1,250 @@
+--- a/native_qwen4_attn_block.c
++++ b/native_qwen4_attn_block.c
+@@ -24,12 +24,13 @@
+     return !out || native_qwen4_shared_post_encode(s->post,cmd,p,x,s->raw,0,s->dx,out,0);
+ }
+ 
++extern int q4_residual_block(int,void *,void *,unsigned,void *,void *,void *,void *);
+ static int input(void *ctx,void *cmd,unsigned layer,unsigned pos,
+-                 void *hidden,void *hyper,void *inj) {
++                 void *hidden,void *hyper,void *inj,int add) {
+     native_qwen4_attn_block *s=ctx;
+-    if (!s || layer!=s->layer || !cmd || !hidden ||
++    if (!s || layer!=s->layer || !cmd || !hidden || add!=(layer>=2) ||
+         (layer==1 && !s->ple(s->ple_context,cmd,pos,hidden)) ||
+-        !native_qwen4_hc_block_encode(&s->attn,cmd,layer,hidden,s->x,hyper,inj)) return 0;
++        !q4_residual_block(add,&s->attn,cmd,layer,hidden,s->x,hyper,inj)) return 0;
+     const native_qwen4_attn_view *v=s->view;
+     if (s->full)
+         return project(s,cmd,0,&v->q_proj,s->x,s->full->q_gate) &&
+@@ -47,7 +48,7 @@
+ static int mixer(void *ctx,void *cmd,unsigned layer,void *hidden,void *x,void *hyper,void *inj) {
+     native_qwen4_attn_block *s=ctx;
+     return s && layer==s->layer &&
+-        native_qwen4_hc_block_encode(&s->mlp,cmd,layer,hidden,x,hyper,inj);
++        q4_residual_block(1,&s->mlp,cmd,layer,hidden,x,hyper,inj);
+ }
+ int native_qwen4_attn_block_bind(native_qwen4_prefix_layer *dst,native_qwen4_attn_block *s) {
+     if (!dst || !s || s->layer>=40 || !s->view || !s->post ||
+@@ -99,13 +100,11 @@
+     // No embedding lookup or PLE on these layers. Each preceding residual
+     // and the attention mixer use private per-position carry buffers.
+     for (unsigned i=0;i<width;i++) {
+-        if (!native_qwen4_hc_combine_encode(p->hc,cmd,w->hyper[i],w->moe[i],
+-                w->inj[i],p->hidden)) return -1;
+         if (s->full && !q) {
+-            if (!input(s,cmd,layer,first+i,p->hidden,w->hyper[i],w->inj[i]) ||
++            if (!input(s,cmd,layer,first+i,w->moe[i],w->hyper[i],w->inj[i],1) ||
+                 !native_qwen4_attention_encode(p->cache,p->chain,p->attention,cmd,
+                     first+i,layer,NULL,s->full,w->core[i])) return -1;
+-        } else if (!native_qwen4_hc_block_encode(&s->attn,cmd,layer,p->hidden,w->x[i],
++        } else if (!q4_residual_block(1,&s->attn,cmd,layer,w->moe[i],w->x[i],
+                        w->hyper[i],w->inj[i])) return -1;
+     }
+     if (q && !q4_wide_project(s,cmd,0,&v->q_proj,w->x,w->aux,width,w)) return -1;
+@@ -132,9 +131,7 @@
+     if (o && !q4_wide_project(s,cmd,3,&v->o_proj,w->core,w->aux,width,w)) return -1;
+     for (unsigned i=0;i<width;i++) {
+         if (!o && !output(s,cmd,layer,w->core[i],p->delta)) return -1;
+-        if (!native_qwen4_hc_combine_encode(p->hc,cmd,w->hyper[i],o?w->aux[i]:p->delta,
+-                w->inj[i],p->hidden) ||
+-            !mixer(s,cmd,layer,p->hidden,w->result[i],w->hyper[i],w->inj[i])) return -1;
++        if (!mixer(s,cmd,layer,o?w->aux[i]:p->delta,w->result[i],w->hyper[i],w->inj[i])) return -1;
+     }
+     return 1;
+ }
+--- a/native_qwen4_hc_block.m
++++ b/native_qwen4_hc_block.m
+@@ -9,7 +9,8 @@
+     return a && b && (a<b ? b-a<n : a-b<m);
+ }
+ 
+-int native_qwen4_hc_block_encode(void *context,void *command,unsigned layer,
++extern int q4_save_update(native_qwen4_hc_mix *,void *,void *,void *,void *,void *,void *);
++int q4_residual_block(int add,void *context,void *command,unsigned layer,
+     void *hidden,void *x,void *hyper,void *inj) {
+     const native_qwen4_hc_block *b=context;
+     if (!b || !command || layer>=40 || !b->mix || !b->down_project || !b->up_project)
+@@ -21,7 +22,7 @@
+     /* Validate across stages: e.g. up must not clobber saved hyper or
+      * the injection tail of down, even though no dispatch binds both. */
+     const struct { void *ptr; size_t elements; } args[]={
+-        {hidden,8192},{hyper,8192},{x,2048},{inj,4},{b->weight,8192},
++        {hidden,add?2048u:8192u},{hyper,8192},{x,2048},{inj,4},{b->weight,8192},
+         {b->norm,8192},{b->down,b->down_rows},{b->mix_w,256},{b->up,8192},
+         {b->inject_weight,4*8192},{b->raw,4}
+     };
+@@ -47,13 +48,7 @@
+                 overlap(gpu[i],gpu[j],bytes[i],bytes[j])) return 0;
+     }
+ 
+-    id<MTLBlitCommandEncoder> copy=[cb blitCommandEncoder];
+-    if (!copy) return 0;
+-    [copy copyFromBuffer:(__bridge id<MTLBuffer>)hidden sourceOffset:0
+-        toBuffer:(__bridge id<MTLBuffer>)hyper destinationOffset:0 size:8192*2];
+-    [copy endEncoding];
+-
+-    return native_qwen4_hc_mix_norm_encode(b->mix,command,hyper,b->weight,b->norm) &&
++    return q4_save_update(b->mix,command,hidden,b->weight,b->norm,hyper,add?inj:NULL) &&
+         b->down_project(b->project_context,command,layer,b->norm,b->down,b->down_rows) &&
+         native_qwen4_hc_mix_activate_encode(b->mix,command,b->down,b->mix_w) &&
+         b->up_project(b->project_context,command,layer,b->mix_w,b->up,8192) &&
+@@ -63,3 +58,8 @@
+         native_qwen4_hc_mix_inject_encode(b->mix,command,fused ? b->down : b->raw,
+                                          fused ? 256 : 0,inj);
+ }
++
++int native_qwen4_hc_block_encode(void *context,void *command,unsigned layer,
++    void *hidden,void *x,void *hyper,void *inj) {
++    return q4_residual_block(0,context,command,layer,hidden,x,hyper,inj);
++}
+--- a/native_qwen4_hc_mix.m
++++ b/native_qwen4_hc_mix.m
+@@ -7,8 +7,8 @@
+ #error "Compile with -fobjc-arc"
+ #endif
+ 
+-enum { NORM, ACTIVATE, FINISH, INJECT, DENSE, COUNT };
+-static const unsigned threads[COUNT]={512,256,256,4,256};
++enum { NORM, ACTIVATE, FINISH, INJECT, DENSE, SAVE, UPDATE, COUNT };
++static const unsigned threads[COUNT]={512,256,256,4,256,512,512};
+ struct native_qwen4_hc_mix {
+     __strong id<MTLComputePipelineState> pipe[COUNT];
+ };
+@@ -33,7 +33,7 @@
+         NSError *failure=nil;
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
+         NSString *names[]={@"qwen4_hc_mix_norm",@"qwen4_hc_mix_activate",
+-            @"qwen4_hc_mix_finish",@"qwen4_hc_mix_inject",@"qwen4_hc_mix_dense"};
++            @"qwen4_hc_mix_finish",@"qwen4_hc_mix_inject",@"qwen4_hc_mix_dense",@"q4_hc_save",@"q4_hc_update"};
+         id<MTLComputePipelineState> pipes[COUNT];
+         for (unsigned i=0;i<COUNT;++i) {
+             id<MTLFunction> fn=[lib newFunctionWithName:names[i]];
+@@ -74,9 +74,9 @@
+     id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
+     id<MTLDevice> dev=s->pipe[op].device;
+     if (cb.device!=dev) return 0;
+-    const unsigned count=(op==ACTIVATE || op==INJECT) ? 2 : 3;
+-    id<MTLBuffer> buffers[3];
+-    uint64_t host[3]={0},gpu[3]={0};
++    const unsigned count=op==UPDATE ? 5 : op==SAVE ? 4 : (op==ACTIVATE || op==INJECT) ? 2 : 3;
++    id<MTLBuffer> buffers[5];
++    uint64_t host[5]={0},gpu[5]={0};
+     for (unsigned i=0;i<count;++i) {
+         id<MTLBuffer> b=(__bridge id<MTLBuffer>)args[i].buffer;
+         if (!b || b.device!=dev || b.length<2*(args[i].elements+args[i].offset) ||
+@@ -136,3 +136,11 @@
+     return encode(s,command,DENSE,m/(n==8192 ? 4 : 32),
+         (binding[]){{x,n,0},{weight,m*n,0},{out,m,0}},n);
+ }
++
++int q4_save_update(native_qwen4_hc_mix *s,void *command,void *source,void *weight,
++                   void *norm,void *hyper,void *gain) {
++    if (gain) return encode(s,command,UPDATE,4,(binding[]){
++        {source,2048,0},{weight,8192,0},{norm,8192,0},{hyper,8192,0},{gain,4,0}},0);
++    return encode(s,command,SAVE,4,(binding[]){
++        {source,8192,0},{weight,8192,0},{norm,8192,0},{hyper,8192,0}},0);
++}
+--- a/native_qwen4_prefix.c
++++ b/native_qwen4_prefix.c
+@@ -18,13 +18,12 @@
+     }
+     /* Carry the preceding MLP combine onto this router command. No separate
+      * submission or host fence between routed output and the next prefix. */
+-    if (layer) {
++    if (layer==1) {
+         if (!native_qwen4_prefix_final(p,cmd)) return 0;
+-    } else if (!native_qwen4_embed_encode(p->embed,cmd,p->token,p->hidden)) return 0;
+-    return l->input(l->context,cmd,layer,p->position,p->hidden,p->hyper,p->inj) &&
++    } else if (!layer && !native_qwen4_embed_encode(p->embed,cmd,p->token,p->hidden)) return 0;
++    return l->input(l->context,cmd,layer,p->position,layer<2?p->hidden:p->moe_output,p->hyper,p->inj,layer>=2) &&
+         native_qwen4_attention_encode(p->cache,p->chain,p->attention,cmd,p->position,
+                                       layer,l->linear,l->full,p->core) &&
+         l->output(l->context,cmd,layer,p->core,p->delta) &&
+-        native_qwen4_hc_combine_encode(p->hc,cmd,p->hyper,p->delta,p->inj,p->hidden) &&
+-        l->mixer(l->context,cmd,layer,p->hidden,x,p->hyper,p->inj);
++        l->mixer(l->context,cmd,layer,p->delta,x,p->hyper,p->inj);
+ }
+--- a/native_qwen4_prefix.h
++++ b/native_qwen4_prefix.h
+@@ -6,16 +6,19 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+-/* Per-layer encoder bindings. No callback submits or waits. input must
++/* With add=1 the input source is a 2048-value MoE delta, consumed with
++ * the existing hyper and inj. With add=0 it is the 8192-value hidden state.
++ * Mixer always consumes the 2048-value attention delta.
++ * Per-layer encoder bindings. No callback submits or waits. input must
+  * include PLE where configured, then attention HC and input projections.
+  * output projects core to delta. mixer writes the MLP input and replaces
+  * hyper/inj only after the attention residual has consumed them. */
+ typedef struct {
+     void *context;
+     int (*input)(void *,void *command,unsigned layer,unsigned position,
+-                 void *hidden,void *hyper,void *inj);
++                 void *source,void *hyper,void *inj,int add);
+     int (*output)(void *,void *command,unsigned layer,void *core,void *delta);
+-    int (*mixer)(void *,void *command,unsigned layer,void *hidden,
++    int (*mixer)(void *,void *command,unsigned layer,void *delta,
+                  void *x,void *hyper,void *inj);
+     const native_qwen4_gdn_inputs *linear;
+     const native_qwen4_full_io *full;
+--- a/qwen4_hc_mix.metal
++++ b/qwen4_hc_mix.metal
+@@ -102,3 +102,55 @@
+     }
+     if (!lane) for (uint r = 0; r < 4; ++r) out[row+r] = bfloat(acc[r]);
+ }
++
++// One thread owns four distinct elements. Preserve the original grouped
++// FP32 RMS reduction and both BF16 boundaries of the residual operation.
++inline void q4_save_norm(thread float *v,device const bfloat *weight,
++        device bfloat *norm,device bfloat *hyper,threadgroup float *partial,
++        uint tid,uint i,uint sg,uint lane) {
++    float sum=0;
++    for (uint k=0;k<4;k++) {
++        hyper[4*i+k]=bfloat(v[k]);
++        sum+=v[k]*v[k];
++    }
++    sum=simd_sum(sum);
++    if (!lane) partial[sg]=sum;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (!sg) {
++        sum=simd_sum(lane<16 ? partial[lane] : 0.0f);
++        if (!tid) partial[16]=metal::precise::rsqrt(sum*(1.0f/2048)+1e-6f);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const float scale=partial[16];
++    for (uint k=0;k<4;k++) {
++        uint j=4*i+k;
++        norm[j]=bfloat((v[k]*scale)*(1.0f+float(weight[j])));
++    }
++}
++
++kernel void q4_hc_save(device const bfloat *source [[buffer(0)]],
++        device const bfloat *weight [[buffer(1)]],device bfloat *norm [[buffer(2)]],
++        device bfloat *hyper [[buffer(3)]],uint tid [[thread_index_in_threadgroup]],
++        uint i [[thread_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],
++        uint lane [[thread_index_in_simdgroup]]) {
++    threadgroup float partial[17];
++    float v[4];
++    for (uint k=0;k<4;k++) v[k]=float(source[4*i+k]);
++    q4_save_norm(v,weight,norm,hyper,partial,tid,i,sg,lane);
++}
++
++kernel void q4_hc_update(device const bfloat *delta [[buffer(0)]],
++        device const bfloat *weight [[buffer(1)]],device bfloat *norm [[buffer(2)]],
++        device bfloat *hyper [[buffer(3)]],device const bfloat *inj [[buffer(4)]],
++        uint tid [[thread_index_in_threadgroup]],uint i [[thread_position_in_grid]],
++        uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
++    threadgroup float partial[17];
++    float v[4];
++    const float gain=float(inj[i/512]);
++    for (uint k=0;k<4;k++) {
++        uint j=4*i+k;
++        bfloat update=bfloat(float(delta[j%2048])*gain);
++        v[k]=float(bfloat(float(hyper[j])+float(update)));
++    }
++    q4_save_norm(v,weight,norm,hyper,partial,tid,i,sg,lane);
++}

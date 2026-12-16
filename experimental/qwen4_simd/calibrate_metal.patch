@@ -1,0 +1,86 @@
+--- a/qwen4_vocab.metal
++++ b/qwen4_vocab.metal
+@@ -16,9 +16,33 @@
+     return {best,token};
+ }
+ 
++struct Partition { Winner top; float2 mass; };
++
++inline float2 sum_mass(float2 pair,threadgroup float2 *partial,uint tid) {
++    float2 total=float2(simd_sum(pair.x),simd_sum(pair.y));
++    if (tid%32==0) partial[tid/32]=total;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float2 p=tid%32<8 ? partial[tid%8] : float2(0);
++    return float2(simd_sum(p.x),simd_sum(p.y));
++}
++
++inline float shift_exp(float x) {
++    if (abs(x)>0.0625f) return exp(x)-1.0f;
++    return x*(1.0f+x*(0.5f+x*(1.0f/6.0f+x*(1.0f/24.0f+x/120.0f))));
++}
++
++inline float shift_log(float x) {
++    if (x>0.03125f) return log(1.0f+x);
++    return x*(1.0f+x*(-0.5f+x*(1.0f/3.0f+x*(-0.25f+x*0.2f))));
++}
++
++inline float2 weights(float delta) {
++    return exp(float2(delta,delta/1.1f));
++}
++
+ kernel void qwen4_vocab_permute(device const float *packed [[buffer(0)]],
+     device const uint *inverse [[buffer(1)]],device float *logits [[buffer(2)]],
+-    device Winner *groups [[buffer(3)]],uint token [[thread_position_in_grid]],
++    device Partition *groups [[buffer(3)]],uint token [[thread_position_in_grid]],
+     uint tid [[thread_index_in_threadgroup]],uint group [[threadgroup_position_in_grid]]) {
+     threadgroup Winner partial[8];
+     float score=packed[inverse[token]];
+@@ -27,17 +51,43 @@
+     // nonfinite. The sentinel wins both passes without a host logits scan.
+     Winner candidate=isfinite(score) ? Winner{score,token} : Winner{INFINITY,UINT_MAX};
+     Winner w=reduce_winner(candidate,partial,tid);
+-    if (tid==0) groups[group]=w;
++    threadgroup float2 sums[8];
++    float2 mass=sum_mass(weights(score-w.score),sums,tid);
++    if (tid==0) groups[group]={w,mass};
+ }
+ 
+-kernel void qwen4_vocab_greedy(device const Winner *groups [[buffer(0)]],
++kernel void qwen4_vocab_greedy(device Partition *groups [[buffer(0)]],
+     device int *token [[buffer(1)]],uint tid [[thread_index_in_threadgroup]]) {
+     threadgroup Winner partial[8];
+-    Winner w=groups[tid];
++    Winner w=groups[tid].top;
+     for (uint i=tid+256;i<970;i+=256) {
+-        Winner x=groups[i];
++        Winner x=groups[i].top;
+         if (x.score>w.score || (x.score==w.score && x.token<w.token)) w=x;
+     }
+     w=reduce_winner(w,partial,tid);
+-    if (tid==0) token[0]=int(w.token);
++    float2 sum=0;
++    for (uint i=tid;i<970;i+=256)
++        sum+=groups[i].mass*weights(groups[i].top.score-w.score);
++    threadgroup float2 sums[8];
++    float2 mass=sum_mass(sum,sums,tid);
++    if (tid==0) {
++        token[0]=int(w.token);
++        float2 z=log(mass);
++        float h=max(0.0f,11.0f*z.y-10.0f*z.x);
++        float a=2.5f/(1.0f+11.0f*shift_exp(h/11.0f));
++        float b=a*exp(z.y-z.x);
++        float factor=-b/(1.0f+a-b);
++        groups[970]={w,float2(h,factor)};
++    }
+ }
++
++// Compute log r(i) relative to log r(best) without cancellation at ties.
++kernel void qwen4_vocab_calibrate(device float *logits [[buffer(0)]],
++    device const Partition *groups [[buffer(1)]],uint token [[thread_position_in_grid]]) {
++    Partition p=groups[970];
++    if (p.top.token==UINT_MAX || p.mass.x>=1.5f) return;
++    float x=logits[token];
++    float d=x-p.top.score;
++    float y=d/1.1f+shift_log(p.mass.y*shift_exp(d/11.0f));
++    logits[token]=x==p.top.score ? 0.0f : clamp(y,-FLT_MAX,-FLT_MIN);
++}

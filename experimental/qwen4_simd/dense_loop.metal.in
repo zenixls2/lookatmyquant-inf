@@ -1,0 +1,189 @@
+#if @LM6@
+inline uint4 q4_unpack(device const uint *ptr) {
+    uint3 v=uint3(*(device const packed_uint3 *)ptr);
+    return uint4(v.x,(v.x>>24)|(v.y<<8),(v.y>>16)|(v.z<<16),v.z>>8)&0xffffffu;
+}
+#else
+inline uint4 q4_unpack(device const uint *ptr) {
+    return *(device const uint4 *)ptr;
+}
+#endif
+
+inline half4 q4_values(device const half * lut,uint u) {
+#if @LM6@
+#if 0
+    return half4(lut[u&4095u],lut[u>>12]);
+#else
+    ushort4 idx=ushort4((uint4(u)>>uint4(0,6,12,18)) & 63u);
+    return half4(lut[idx.x],lut[idx.y],lut[idx.z],lut[idx.w]);
+#endif
+#else
+    uchar4 idx=as_type<uchar4>(u);
+    return half4(lut[idx.x],lut[idx.y],lut[idx.z],lut[idx.w]);
+#endif
+}
+
+// A half SIMD group owns one output row across a tile of up to eight
+// tokens. Keep independent half subtotals and FP32 accumulators per token.
+// Ordered K and XOR reductions match the single-token entry point.
+kernel void q4_dense_loop(device const uint *packed [[buffer(0)]],
+                          device const half *row_scale [[buffer(1)]],
+                          device const half *lut [[buffer(2)]],
+                          constant uint &width [[buffer(3)]],
+                          device const half4 *x0 [[buffer(4)]], device float *y0 [[buffer(12)]],
+                          device const half4 *x1 [[buffer(5)]], device float *y1 [[buffer(13)]],
+                          device const half4 *x2 [[buffer(6)]], device float *y2 [[buffer(14)]],
+                          device const half4 *x3 [[buffer(7)]], device float *y3 [[buffer(15)]],
+                          device const half4 *x4 [[buffer(8)]], device float *y4 [[buffer(16)]],
+                          device const half4 *x5 [[buffer(9)]], device float *y5 [[buffer(17)]],
+                          device const half4 *x6 [[buffer(10)]], device float *y6 [[buffer(18)]],
+                          device const half4 *x7 [[buffer(11)]], device float *y7 [[buffer(19)]],
+                          uint gid [[thread_position_in_grid]]) {
+    const uint row=gid>>4, lane=gid&15;
+    constexpr uint cols=@N@;
+    float sums[8]={};
+    for (uint k=lane;k<cols/16;k+=16) {
+        uint4 words=q4_unpack(packed+(row*(cols/16)+k)*@WORDS@u);
+        half4 a=q4_values(lut,words.x);
+        half4 b=q4_values(lut,words.y);
+        half4 c=q4_values(lut,words.z);
+        half4 d=q4_values(lut,words.w);
+        if (0u<width) {
+            device const half4 *x=x0+4*k;
+            half h=0.0h;
+            h+=dot(a,x[0]);
+            h+=dot(b,x[1]);
+            h+=dot(c,x[2]);
+            h+=dot(d,x[3]);
+            sums[0]+=float(h);
+        }
+        if (1u<width) {
+            device const half4 *x=x1+4*k;
+            half h=0.0h;
+            h+=dot(a,x[0]);
+            h+=dot(b,x[1]);
+            h+=dot(c,x[2]);
+            h+=dot(d,x[3]);
+            sums[1]+=float(h);
+        }
+        if (2u<width) {
+            device const half4 *x=x2+4*k;
+            half h=0.0h;
+            h+=dot(a,x[0]);
+            h+=dot(b,x[1]);
+            h+=dot(c,x[2]);
+            h+=dot(d,x[3]);
+            sums[2]+=float(h);
+        }
+        if (3u<width) {
+            device const half4 *x=x3+4*k;
+            half h=0.0h;
+            h+=dot(a,x[0]);
+            h+=dot(b,x[1]);
+            h+=dot(c,x[2]);
+            h+=dot(d,x[3]);
+            sums[3]+=float(h);
+        }
+        if (4u<width) {
+            device const half4 *x=x4+4*k;
+            half h=0.0h;
+            h+=dot(a,x[0]);
+            h+=dot(b,x[1]);
+            h+=dot(c,x[2]);
+            h+=dot(d,x[3]);
+            sums[4]+=float(h);
+        }
+        if (5u<width) {
+            device const half4 *x=x5+4*k;
+            half h=0.0h;
+            h+=dot(a,x[0]);
+            h+=dot(b,x[1]);
+            h+=dot(c,x[2]);
+            h+=dot(d,x[3]);
+            sums[5]+=float(h);
+        }
+        if (6u<width) {
+            device const half4 *x=x6+4*k;
+            half h=0.0h;
+            h+=dot(a,x[0]);
+            h+=dot(b,x[1]);
+            h+=dot(c,x[2]);
+            h+=dot(d,x[3]);
+            sums[6]+=float(h);
+        }
+        if (7u<width) {
+            device const half4 *x=x7+4*k;
+            half h=0.0h;
+            h+=dot(a,x[0]);
+            h+=dot(b,x[1]);
+            h+=dot(c,x[2]);
+            h+=dot(d,x[3]);
+            sums[7]+=float(h);
+        }
+    }
+    const float scale=float(row_scale[row]);
+    if (0u<width) {
+        float s=sums[0];
+        s+=simd_shuffle_xor(s,8u);
+        s+=simd_shuffle_xor(s,4u);
+        s+=simd_shuffle_xor(s,2u);
+        s+=simd_shuffle_xor(s,1u);
+        if (!lane) y0[row]=s*scale;
+    }
+    if (1u<width) {
+        float s=sums[1];
+        s+=simd_shuffle_xor(s,8u);
+        s+=simd_shuffle_xor(s,4u);
+        s+=simd_shuffle_xor(s,2u);
+        s+=simd_shuffle_xor(s,1u);
+        if (!lane) y1[row]=s*scale;
+    }
+    if (2u<width) {
+        float s=sums[2];
+        s+=simd_shuffle_xor(s,8u);
+        s+=simd_shuffle_xor(s,4u);
+        s+=simd_shuffle_xor(s,2u);
+        s+=simd_shuffle_xor(s,1u);
+        if (!lane) y2[row]=s*scale;
+    }
+    if (3u<width) {
+        float s=sums[3];
+        s+=simd_shuffle_xor(s,8u);
+        s+=simd_shuffle_xor(s,4u);
+        s+=simd_shuffle_xor(s,2u);
+        s+=simd_shuffle_xor(s,1u);
+        if (!lane) y3[row]=s*scale;
+    }
+    if (4u<width) {
+        float s=sums[4];
+        s+=simd_shuffle_xor(s,8u);
+        s+=simd_shuffle_xor(s,4u);
+        s+=simd_shuffle_xor(s,2u);
+        s+=simd_shuffle_xor(s,1u);
+        if (!lane) y4[row]=s*scale;
+    }
+    if (5u<width) {
+        float s=sums[5];
+        s+=simd_shuffle_xor(s,8u);
+        s+=simd_shuffle_xor(s,4u);
+        s+=simd_shuffle_xor(s,2u);
+        s+=simd_shuffle_xor(s,1u);
+        if (!lane) y5[row]=s*scale;
+    }
+    if (6u<width) {
+        float s=sums[6];
+        s+=simd_shuffle_xor(s,8u);
+        s+=simd_shuffle_xor(s,4u);
+        s+=simd_shuffle_xor(s,2u);
+        s+=simd_shuffle_xor(s,1u);
+        if (!lane) y6[row]=s*scale;
+    }
+    if (7u<width) {
+        float s=sums[7];
+        s+=simd_shuffle_xor(s,8u);
+        s+=simd_shuffle_xor(s,4u);
+        s+=simd_shuffle_xor(s,2u);
+        s+=simd_shuffle_xor(s,1u);
+        if (!lane) y7[row]=s*scale;
+    }
+}

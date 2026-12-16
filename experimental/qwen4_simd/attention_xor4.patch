@@ -1,0 +1,50 @@
+--- a/qwen4_full_attention.metal
++++ b/qwen4_full_attention.metal
+@@ -1,3 +1,5 @@
++#define WIDTH 4
++#define ADDR(i,j) ((i)^(j))
+ #include <metal_stdlib>
+ using namespace metal;
+ 
+@@ -45,7 +47,7 @@
+     constant uint &pos, uint h [[threadgroup_position_in_grid]],
+     uint stream [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+     threadgroup float2 stats[32];
+-    threadgroup float tile[32][32];
++    threadgroup float tile[WIDTH][32][32];
+     float acc[8]={0}, q[8];
+     for (uint j=0;j<8;j++) q[j]=float(query[256*h+8*lane+j])*0.0625f;
+     float peak=-FLT_MAX, mass=0;
+@@ -65,16 +67,24 @@
+     float2 part=stats[lane];
+     float factor=fast::exp(part.x-simd_max(part.x));
+     float denom=simd_sum(part.y*factor);
+-    for (uint j=0;j<8;j++) {
+-        tile[lane][stream]=acc[j];
++// One stream owns a time stripe, one lane owns eight output channels.
++    // Exchange these axes before simd_sum, keeping the lane order fixed.
++    for (uint j=0;j<8;j+=WIDTH) {
++        #pragma unroll
++        for (uint k=0;k<WIDTH;k++) tile[k][stream][ADDR(lane,stream)]=acc[j+k];
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+-        float total=simd_sum(tile[stream][lane]*factor);
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
++        float sums[WIDTH];
++        #pragma unroll
++        for (uint k=0;k<WIDTH;k++) sums[k]=simd_sum(tile[k][lane][ADDR(stream,lane)]*factor);
++        if (j+WIDTH<8) threadgroup_barrier(mem_flags::mem_threadgroup);
+         if (!lane) {
+-            uint d=stream*8+j;
+-            float gate=float(qg[h*512+256+d]);
+-            bfloat sigmoid=bfloat(1.f/(1.f+exp(-gate)));
+-            output[h*256+d]=bfloat(total/denom)*sigmoid;
++            #pragma unroll
++            for (uint k=0;k<WIDTH;k++) {
++                uint d=stream*8+j+k;
++                float gate=float(qg[h*512+256+d]);
++                bfloat sigmoid=bfloat(1.f/(1.f+exp(-gate)));
++                output[h*256+d]=bfloat(sums[k]/denom)*sigmoid;
++            }
+         }
+     }
+ }

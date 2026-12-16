@@ -1,0 +1,112 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -16,6 +16,8 @@
+ struct native_qwen4_decode {
+     int early,chain;
+     __strong NSMutableArray *pool;
++    __strong NSMutableArray *head_pool;
++    unsigned head_rows;
+     native_qwen4_stage *reuse;
+     uint32_t *picks;
+     uint16_t *wide,*warm;
+@@ -44,6 +46,11 @@
+     native_qwen4_decode *s=calloc(1,sizeof(*s));
+     if (!s) return NULL;
+     s->b=*b;
++    const char *tile=getenv("Q4_JOINT_HEAD");
++    if (tile) {
++        if (strcmp(tile,"1") && strcmp(tile,"2") && strcmp(tile,"4")) { free(s); return NULL; }
++        s->head_rows=(unsigned)(tile[0]-'0');
++    }
+     for (unsigned i=0;i<40;i++) {
+         const native_qwen4_prefix_layer *l=&b->prefix->layers[i];
+         s->gates[i]=native_qwen4_router_store_layer(b->router,i);
+@@ -82,6 +89,7 @@
+     native_qwen4_stage_destroy(s->reuse);
+     s->reuse=NULL;
+     s->pool=nil;
++    s->head_pool=nil;
+ #if Q4_CHAIN_LAYERS
+     native_qwen4_pipeline_report(s->folded);
+ #endif
+@@ -495,10 +503,13 @@
+     return 1;
+ }
+ 
++#include "accept.inc"
++
+ // Called with all forty layers fenced. The first token is the verified
+ // anchor. Stop at the first mismatch and never expose suffix predictions.
+ static unsigned q4_accept(native_qwen4_decode *s,const bulk_carry *rows,
+                           const uint32_t *ids,unsigned n) {
++    if (n==3 && s->head_rows) return q4_accept_joint(s,rows,ids);
+     const native_qwen4_decode_bindings *b=&s->b;
+     id<MTLCommandQueue> q=(__bridge id<MTLCommandQueue>)b->queue;
+     id<MTLBuffer> pick=(__bridge id<MTLBuffer>)b->tail->token;
+--- a/native_qwen4_head.m
++++ b/native_qwen4_head.m
+@@ -21,6 +21,7 @@
+     uint32_t lanes, four_rows, group_count;
+     __strong id<MTLBuffer> indices;
+     __strong id<MTLComputePipelineState> ranked;
++    __strong id<MTLComputePipelineState> joint[3];
+ };
+ 
+ // Verify the exact bytes bound to Metal, including headers, row maps and
+@@ -84,6 +85,7 @@
+     s->pipeline=nil;
+     s->prepare=nil;
+     s->scratch=nil; s->indices=nil; s->ranked=nil;
++    for (unsigned i=0;i<3;i++) s->joint[i]=nil;
+     free(s);
+ }
+ 
+@@ -131,6 +133,16 @@
+         s->four_rows=four_rows;
+         s->pipeline=pipeline;
+         s->prepare=prepare;
++        for (unsigned i=0;i<3;i++) {
++            NSString *name=[NSString stringWithFormat:@"q4_joint%u",1u<<i];
++            id<MTLFunction> f=[lib newFunctionWithName:name];
++            if (f) s->joint[i]=[dev newComputePipelineStateWithFunction:f error:&failure];
++            if (!s->joint[i] || s->joint[i].threadExecutionWidth!=32 ||
++                s->joint[i].maxTotalThreadsPerThreadgroup<Threads) {
++                native_qwen4_head_destroy(s);
++                return NULL;
++            }
++        }
+         if (getenv("Q4_RANKED")) {
+             fn=[lib newFunctionWithName:@"q4_ranked"];
+             if (fn) s->ranked=[dev newComputePipelineStateWithFunction:fn error:&failure];
+@@ -199,6 +211,8 @@
+     return 1;
+ }
+ 
++#include "joint_encode.inc"
++
+ int native_qwen4_head_encode(void *context,void *command,void *mixed,void *packed) {
+     return q4_limited(context,command,mixed,packed,248320u);
+ }
+--- a/native_qwen4_tail.c
++++ b/native_qwen4_tail.c
+@@ -1,6 +1,6 @@
+ #include "native_qwen4_tail.h"
+ 
+-int native_qwen4_tail_encode(const native_qwen4_tail *t,native_qwen4_prefix *p,void *cmd) {
++int q4_tail_mix(const native_qwen4_tail *t,native_qwen4_prefix *p,void *cmd) {
+     if (!t || !p || !cmd || !t->head || !t->mix || !t->vocab) return 0;
+     void *buffers[]={p->hidden,p->hyper,p->inj,p->moe_output,t->norm_weight,
+         t->down_weight,t->up_weight,t->norm,t->down,t->activation,t->up,t->mixed,
+@@ -16,7 +16,11 @@
+         native_qwen4_hc_mix_activate_encode(t->mix,cmd,t->down,t->activation) &&
+         native_qwen4_hc_mix_dense_encode(t->mix,cmd,NATIVE_QWEN4_HC_FINAL_UP,
+                                          t->activation,t->up_weight,t->up) &&
+-        native_qwen4_hc_mix_finish_encode(t->mix,cmd,t->norm,t->up,t->mixed) &&
++        native_qwen4_hc_mix_finish_encode(t->mix,cmd,t->norm,t->up,t->mixed);
++}
++
++int native_qwen4_tail_encode(const native_qwen4_tail *t,native_qwen4_prefix *p,void *cmd) {
++    return q4_tail_mix(t,p,cmd) &&
+         t->head(t->context,cmd,t->mixed,t->packed) &&
+         native_qwen4_vocab_encode(t->vocab,cmd,t->packed,t->logits,t->token);
+ }

@@ -1,0 +1,1788 @@
+--- a/build_qwen4_native.py
++++ b/build_qwen4_native.py
+@@ -70,7 +70,8 @@
+         yield f"project_{side}", project_source(upstream, columns, sorted(routed[side]))
+ 
+ 
+-def build(out, model, upstream, shaders_only, compare_tail=False, diagnostic_dump=False):
++def build(out, model, upstream, shaders_only, compare_tail=False, diagnostic_dump=False,
++          fuse_expert_mid=False):
+     out.mkdir(parents=True, exist_ok=True)
+     shaders = out / "shaders"
+     with tempfile.TemporaryDirectory(dir=out) as tmp:
+@@ -100,12 +101,13 @@
+                                  "-DNATIVE_QWEN4_LM5_T1=1", f"-DNATIVE_QWEN4_T1_REDUCE_TAIL={tail}",
+                                  f"-DNATIVE_QWEN4_PROFILE={profile}",
+                                  f"-DNATIVE_QWEN4_DIAGNOSTIC_DUMP={int(diagnostic_dump)}",
+-                                 "-DNATIVE_QWEN4_STANDALONE=1"]
++                                 f"-DNATIVE_QWEN4_FUSE_EXPERT_MID={int(fuse_expert_mid)}",
++                                 "-DNATIVE_QWEN4_STANDALONE=1", "-DNATIVE_QWEN4_PIPELINE=1"]
+                 units = sorted(p for p in ROOT.glob("native_qwen4_*.[mc]") if p != main)
+                 subprocess.run([*flags, "-dynamiclib", "-install_name", "@loader_path/"+lib.name,
+                                 *units, "-framework", "Foundation", "-framework", "Metal",
+                                 "-o", lib], check=True)
+-                subprocess.run([*flags, main, lib, "-framework", "Foundation", "-o", exe], check=True)
++                subprocess.run([*flags, "-x", "c", main, "-x", "none", lib, "-framework", "Foundation", "-o", exe], check=True)
+             for lib in stage.glob("libqwen4_native*.dylib"):
+                 lib.replace(out / lib.name)
+             for name, _, _ in variants:
+@@ -124,6 +126,8 @@
+                       help="Also build separate reduction control and instrumented T1 diagnostic")
+     parser.add_argument("--diagnostic-dump", action="store_true",
+                         help="Enable selected full-attention tensor capture in the standalone decoder")
++    parser.add_argument("--fuse-expert-mid", action="store_true",
++                        help="Fuse routed gate/up rotation, SwiGLU and down input rotation")
+     args = parser.parse_args()
+     build(args.out, args.model, args.upstream, args.shaders_only, args.compare_tail,
+-          args.diagnostic_dump)
++          args.diagnostic_dump, args.fuse_expert_mid)
+--- a/native_qwen4_attn_bank.c
++++ b/native_qwen4_attn_bank.c
+@@ -78,6 +78,11 @@
+             pv->n_mats!=1 || pv->fid_mask!=(1u<<ids[p->format])) return EINVAL;
+         if (pv->buffer_bytes>remaining) return EFBIG;
+         bank->stats.buffer_bytes+=pv->buffer_bytes;
++        if (pv->inputs[1]==p->codes && pv->inputs[2]==p->scales) {
++            static const unsigned bits[]={5,6,8,3,4};
++            ++bank->stats.reused_projections;
++            bank->stats.reused_payload+=(size_t)p->m*(p->n*bits[p->format]/8+2);
++        }
+         stage->pack=pv;
+         int rc=resolve(bank,stage,device,source,context,error,bytes);
+         if (rc) return rc;
+--- a/native_qwen4_attn_bank.h
++++ b/native_qwen4_attn_bank.h
+@@ -16,6 +16,7 @@
+ } native_qwen4_attn_bank_view;
+ typedef struct {
+     size_t layers,projections,lm5_projections,dense_pipelines,buffer_bytes;
++    size_t reused_projections,reused_payload;
+ } native_qwen4_attn_bank_stats;
+ 
+ /* Synchronous setup of [0,layers), 1..40. Borrow the immutable store through
+--- a/native_qwen4_attn_store.h
++++ b/native_qwen4_attn_store.h
+@@ -23,6 +23,7 @@
+     size_t layers,projections,buffers,buffer_bytes;
+     size_t packed_bytes,steering_bytes,lut_bytes; /* steering includes norm_bytes */
+     size_t norm_bytes,payload_bytes,payload_preads;
++    size_t padded_projections,padding_bytes; /* included in buffer_bytes */
+ } native_qwen4_attn_stats;
+ 
+ /* Synchronous setup for [0,layers), 1..40. Device and index borrowed only
+@@ -31,6 +32,10 @@
+  * if over budget or maxBufferLength. Views, stats and tracked shared buffers
+  * are borrowed and immutable. Drain users before destroy; destroy never waits. */
+ native_qwen4_attn_store *native_qwen4_attn_store_create(void *device,
++    const native_qwen4_attn_index *index,size_t layers,size_t budget);
++/* For T1 DenseStage, append four zero words to each non-LM5 code
++ * buffer. Payload and scale spans still refer to the checkpoint bytes. */
++native_qwen4_attn_store *native_qwen4_attn_store_padded(void *device,
+     const native_qwen4_attn_index *index,size_t layers,size_t budget);
+ const native_qwen4_attn_view *native_qwen4_attn_store_layer(
+     const native_qwen4_attn_store *store,uint32_t layer);
+--- a/native_qwen4_attn_store.m
++++ b/native_qwen4_attn_store.m
+@@ -1,6 +1,7 @@
+ #import <Metal/Metal.h>
+ #include "native_qwen4_attn_store.h"
+ #include <errno.h>
++#include <string.h>
+ #include <stdlib.h>
+ #include <unistd.h>
+ 
+@@ -15,25 +16,33 @@
+     native_qwen4_attn_store *store;
+     __unsafe_unretained id<MTLDevice> device;
+     size_t remaining,max_length;
++    BOOL padded;
+     BOOL seen[NATIVE_QWEN4_SHARED_NVFP4R];
+     void *luts[NATIVE_QWEN4_SHARED_NVFP4R];
+ } Transfer;
+ 
+-static int buffer(Transfer *t,int fd,native_qwen4_part p,void **dst,size_t *category) {
++static int load_buffer(Transfer *t,int fd,native_qwen4_part p,void **dst,
++                       size_t *category,size_t pad) {
+     native_qwen4_attn_stats *s=&t->store->stats;
+     if (!p.bytes) return EINVAL;
++    if (p.bytes>SIZE_MAX-pad) return EOVERFLOW;
++    size_t length=p.bytes+pad;
+     if (!t->store->owner) {
+-        if (p.bytes>t->remaining || p.bytes>t->max_length) return EFBIG;
+-        t->remaining-=p.bytes;
++        if (length>t->remaining || length>t->max_length) return EFBIG;
++        t->remaining-=length;
++        if (pad) {
++            ++s->padded_projections;
++            s->padding_bytes+=pad;
++        }
+         ++s->buffers;
+-        s->buffer_bytes+=p.bytes;
++        s->buffer_bytes+=length;
+         *category+=p.bytes;
+         return 0;
+     }
+-    id<MTLBuffer> b=[t->device newBufferWithLength:p.bytes
++    id<MTLBuffer> b=[t->device newBufferWithLength:length
+         options:MTLResourceStorageModeShared|MTLResourceHazardTrackingModeTracked];
+     if (!b) return ENOMEM;
+-    if (b.device!=t->device || b.length!=p.bytes || b.storageMode!=MTLStorageModeShared ||
++    if (b.device!=t->device || b.length!=length || b.storageMode!=MTLStorageModeShared ||
+         b.hazardTrackingMode!=MTLHazardTrackingModeTracked || !b.contents) return EINVAL;
+     uint8_t *base=b.contents;
+     for (size_t i=0;i<p.bytes;) {
+@@ -45,9 +54,14 @@
+         i+=n;
+         s->payload_bytes+=n;
+     }
++    if (pad) memset(base+p.bytes,0,pad);
+     [(__bridge NSMutableArray *)t->store->owner addObject:b];
+     *dst=(__bridge void *)b;
+     return 0;
++}
++
++static int buffer(Transfer *t,int fd,native_qwen4_part p,void **dst,size_t *category) {
++    return load_buffer(t,fd,p,dst,category,0);
+ }
+ 
+ static int projection(Transfer *t,const native_qwen4_attn_layer *l,
+@@ -57,7 +71,8 @@
+     if (f>=NATIVE_QWEN4_SHARED_NVFP4R) return EINVAL;
+     if (!t->store->owner) ++s->projections;
+     v->format=p->format; v->m=p->m; v->n=p->n; v->lora_rank=p->lora_rank;
+-    int rc=buffer(t,l->fd,p->codes,&v->codes,&s->packed_bytes);
++    size_t pad=t->padded && f!=NATIVE_QWEN4_SHARED_LM5 ? 16 : 0;
++    int rc=load_buffer(t,l->fd,p->codes,&v->codes,&s->packed_bytes,pad);
+     if (!rc) rc=buffer(t,l->fd,p->scales,&v->scales,&s->packed_bytes);
+     if (!rc) rc=buffer(t,l->fd,p->s_in,&v->s_in,&s->packed_bytes);
+     if (!rc && p->lora_rank) rc=buffer(t,l->steering_fd,p->lora_a,&v->lora_a,&s->steering_bytes);
+@@ -95,25 +110,35 @@
+     return 0;
+ }
+ 
+-native_qwen4_attn_store *native_qwen4_attn_store_create(void *device,
+-    const native_qwen4_attn_index *index,size_t layers,size_t budget) {
++static native_qwen4_attn_store *create_store(void *device,
++    const native_qwen4_attn_index *index,size_t layers,size_t budget,BOOL padded) {
+     if (!device || !index || !layers || layers>40 ||
+         !native_qwen4_attn_index_layer(index,layers-1)) { errno=EINVAL; return NULL; }
+     native_qwen4_attn_store *s=calloc(1,sizeof(*s));
+     if (!s) return NULL;
+     s->stats.layers=layers;
+     id<MTLDevice> d=(__bridge id<MTLDevice>)device;
+-    Transfer plan={.store=s,.remaining=budget,.max_length=d.maxBufferLength};
++    Transfer plan={.store=s,.padded=padded,.remaining=budget,.max_length=d.maxBufferLength};
+     int rc=transfer(&plan,index);
+     if (!rc) {
+         s->owner=(__bridge_retained void *)[[NSMutableArray alloc] initWithCapacity:s->stats.buffers];
+-        Transfer load={.store=s,.device=d};
++        Transfer load={.store=s,.padded=padded,.device=d};
+         rc=s->owner ? transfer(&load,index) : ENOMEM;
+     }
+     if (!rc) return s;
+     native_qwen4_attn_store_destroy(s);
+     errno=rc;
+     return NULL;
++}
++
++native_qwen4_attn_store *native_qwen4_attn_store_create(void *device,
++    const native_qwen4_attn_index *index,size_t layers,size_t budget) {
++    return create_store(device,index,layers,budget,NO);
++}
++
++native_qwen4_attn_store *native_qwen4_attn_store_padded(void *device,
++    const native_qwen4_attn_index *index,size_t layers,size_t budget) {
++    return create_store(device,index,layers,budget,YES);
+ }
+ 
+ const native_qwen4_attn_view *native_qwen4_attn_store_layer(
+--- a/native_qwen4_cold.c
++++ b/native_qwen4_cold.c
+@@ -30,17 +30,43 @@
+     uint64_t age, hits, misses, read_bytes;
+ };
+ 
++static int valid_parts(const native_qwen4_cold_record *r,uint64_t length) {
++    if (!r->part_bytes[0]) {
++        for (unsigned i=0;i<7;++i)
++            if (r->part_bytes[i] || r->part_offset[i]) return 0;
++        return 1; /* contiguous extent already checked */
++    }
++    if (r->offset) return 0;
++    size_t left=r->bytes;
++    for (unsigned i=0;i<7;++i) {
++        uint64_t start=r->part_offset[i];
++        size_t n=r->part_bytes[i];
++        if (!n || n>left || start>length || n>length-start) return 0;
++        for (unsigned j=0;j<i;++j)
++            if (start<r->part_offset[j]+r->part_bytes[j] &&
++                r->part_offset[j]<start+n) return 0;
++        left-=n;
++    }
++    return left==0;
++}
++
+ static int read_record(native_qwen4_cold *s, size_t slot, size_t *read_bytes) {
+-    native_qwen4_cold_record r=s->index[s->cache[slot].key];
++    const native_qwen4_cold_record *r=&s->index[s->cache[slot].key];
++    unsigned char *dst=s->slab+slot*s->stride;
++    unsigned parts=r->part_bytes[0] ? 7u : 1u;
+     size_t done=0;
+-    while (done<r.bytes) {
+-        size_t chunk=r.bytes-done;
+-        if (chunk>INT_MAX) chunk=INT_MAX;
+-        ssize_t n=pread(s->fds[r.file],s->slab+slot*s->stride+done,
+-            chunk,(off_t)(r.offset+done));
+-        if (n<0 && errno==EINTR) continue;
+-        if (n<=0) { *read_bytes=done; return n==0?EIO:errno; }
+-        done+=(size_t)n;
++    for (unsigned i=0;i<parts;++i) {
++        uint64_t src=parts==1 ? r->offset : r->part_offset[i];
++        size_t left=parts==1 ? r->bytes : r->part_bytes[i];
++        while (left) {
++            size_t chunk=left>INT_MAX ? INT_MAX : left;
++            ssize_t n=pread(s->fds[r->file],dst+done,chunk,(off_t)src);
++            if (n<0 && errno==EINTR) continue;
++            if (n<=0) { *read_bytes=done; return n==0 ? EIO : errno; }
++            done+=(size_t)n;
++            src+=(size_t)n;
++            left-=(size_t)n;
++        }
+     }
+     *read_bytes=done;
+     return 0;
+@@ -83,7 +109,8 @@
+             r.bytes>(uint64_t)INT64_MAX-r.offset) { errno=EINVAL; return NULL; }
+         if (fstat(fds[r.file],&st)<0) return NULL;
+         if (!S_ISREG(st.st_mode) || st.st_size<0 ||
+-            r.offset+r.bytes>(uint64_t)st.st_size) { errno=EINVAL; return NULL; }
++            r.offset+r.bytes>(uint64_t)st.st_size ||
++            !valid_parts(&r,(uint64_t)st.st_size)) { errno=EINVAL; return NULL; }
+         if (r.bytes>maximum) maximum=r.bytes;
+     }
+     if (maximum>SIZE_MAX-4095) { errno=EOVERFLOW; return NULL; }
+@@ -211,6 +238,42 @@
+     pthread_mutex_unlock(&s->mutex); return 0;
+ }
+ 
++int native_qwen4_cold_preview(native_qwen4_cold *s,const uint32_t *keys,
++    size_t count,native_qwen4_cold_range *ranges,size_t *issued,size_t *pending) {
++    native_qwen4_cold_range preview[8];
++    if (!s || !keys || !count || count>8 || !ranges || !issued || !pending) {
++        errno=EINVAL; return 0;
++    }
++    pthread_mutex_lock(&s->mutex);
++    if (!s->active || count!=s->batch_count) goto invalid;
++    // Workers can be writing payload bytes or publishing validity. Neither
++    // is consulted. Only submit changes these pinned key/slot assignments.
++    for (size_t i=0;i<count;++i) {
++        size_t slot=s->order[i];
++        if (slot>=s->slots || !s->cache[slot].pinned || keys[i]>=s->records ||
++            keys[i]!=s->cache[slot].key) goto invalid;
++        size_t bytes=s->index[keys[i]].bytes;
++        if (!bytes || bytes>s->stride) goto invalid;
++        preview[i]=(native_qwen4_cold_range){slot*s->stride,bytes};
++    }
++    *issued=s->jobs_count;
++    *pending=s->pending;
++    memcpy(ranges,preview,count*sizeof(*ranges));
++    pthread_mutex_unlock(&s->mutex);
++    return 1;
++invalid:
++    pthread_mutex_unlock(&s->mutex);
++    errno=EINVAL;
++    return 0;
++}
++
++size_t native_qwen4_cold_pending(native_qwen4_cold *s) {
++    pthread_mutex_lock(&s->mutex);
++    size_t pending=s->pending;
++    pthread_mutex_unlock(&s->mutex);
++    return pending;
++}
++
+ int native_qwen4_cold_wait(native_qwen4_cold *s,native_qwen4_cold_view *views,size_t count) {
+     if (!s || !views) { errno=EINVAL; return 0; }
+     pthread_mutex_lock(&s->mutex);
+--- a/native_qwen4_cold.h
++++ b/native_qwen4_cold.h
+@@ -10,6 +10,10 @@
+     uint32_t file;
+     uint64_t offset;
+     size_t bytes;
++    /* Zero both arrays for a contiguous record. Otherwise offset must be
++     * zero and all seven positive, disjoint spans must sum to bytes. */
++    uint64_t part_offset[7];
++    size_t part_bytes[7];
+ } native_qwen4_cold_record;
+ typedef struct native_qwen4_cold native_qwen4_cold;
+ typedef struct {
+@@ -36,6 +40,13 @@
+     void *storage, size_t storage_bytes, unsigned workers);
+ void native_qwen4_cold_destroy(native_qwen4_cold *store);
+ 
++/* Metadata only for an active batch of up to eight pinned records. No
++ * payload pointer or validity guarantee. Always wait, even on failure. */
++typedef struct { uint64_t offset,bytes; } native_qwen4_cold_range;
++int native_qwen4_cold_preview(native_qwen4_cold *store,const uint32_t *keys,
++    size_t count,native_qwen4_cold_range *ranges,size_t *issued,size_t *pending);
++size_t native_qwen4_cold_pending(native_qwen4_cold *store);
++
+ /* Submit returns after scheduling, permitting independent GPU work to overlap.
+  * One outstanding batch; wait must precede another submit.
+  * Duplicate keys share a slot. An oversized unique batch fails with ENOSPC.
+--- a/native_qwen4_cold_encode.m
++++ b/native_qwen4_cold_encode.m
+@@ -87,11 +87,16 @@
+     int rc=native_qwen4_route_project(a,c->gu,NATIVE_QWEN4_GU,command,jobs,count,
+         gu_in,slab,c->gu_luts,s->gu_raw,c->groups);
+     if (rc) return rc;
++#if NATIVE_QWEN4_FUSE_EXPERT_MID
++    if (!native_qwen4_expert_mid_encode(c->rotate,command,jobs,count,gu_disabled,
++            s->gu_raw,slab,s->dn_in)) return EIO;
++#else
+     if (!native_qwen4_rotate_encode(c->rotate,command,NATIVE_QWEN4_GU_OUT,
+             jobs,count,gu_disabled,s->gu_raw,slab,s->gu_rot) ||
+         !native_qwen4_swiglu_encode(c->swiglu,command,s->gu_rot,s->mid,count) ||
+         !native_qwen4_rotate_encode(c->rotate,command,NATIVE_QWEN4_DN_IN,
+             jobs,count,0,s->mid,slab,s->dn_in)) return EIO;
++#endif
+     rc=native_qwen4_route_project(a,c->dn,NATIVE_QWEN4_DN,command,jobs,count,
+         s->dn_in,slab,c->dn_luts,s->dn_raw,c->groups);
+     if (rc) return rc;
+--- a/native_qwen4_cold_submit.m
++++ b/native_qwen4_cold_submit.m
+@@ -19,6 +19,7 @@
+     int submitted;
+     native_qwen4_tail_fn tail;
+     const void *context;
++    native_qwen4_record_stats recording;
+ };
+ 
+ static int overlaps(uint64_t a,uint64_t b,size_t na,size_t nb) {
+@@ -64,6 +65,13 @@
+     s->active=NULL;
+ }
+ 
++// Pre-commit failures never touch submitted commands. An encode error
++// may already have released the partial recording inside emit.
++static void discard_recording(void *ctx) {
++    native_qwen4_cold_submitter *s=ctx;
++    if (s->command && !s->submitted) release_batch(s);
++}
++
+ static int emit(void *ctx,void *slab,const native_qwen4_stage_range *ranges,
+     size_t views,const native_qwen4_projection *jobs,size_t count) {
+     native_qwen4_cold_submitter *s=ctx;
+@@ -158,7 +166,11 @@
+     int ok;
+     int error;
+     @autoreleasepool {
+-        ok=native_qwen4_route_stage_run(s->stage,layout->keys,count,rows);
++        // The validated T1 tail encodes the reduction and optional next
++        // prefix synchronously. No callback dereferences the cold slab.
++        ok=tail ? native_qwen4_route_stage_record(s->stage,layout->keys,count,rows,
++                                                  emit,discard_recording,&s->recording)
++                : native_qwen4_route_stage_run(s->stage,layout->keys,count,rows);
+         error=errno;
+     }
+     s->layout=NULL;
+@@ -184,6 +196,7 @@
+ int native_qwen4_cold_submit_destroy(native_qwen4_cold_submitter *s) {
+     if (!s) { errno=EINVAL; return 0; }
+     if (!native_qwen4_route_stage_destroy(s->stage)) return 0;
++    native_qwen4_record_report(&s->recording);
+     s->queue=nil;
+     free(s);
+     return 1;
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -1,5 +1,6 @@
+ #import <Metal/Metal.h>
+ #include "native_qwen4_decode.h"
++#include "native_qwen4_pipeline.h"
+ #include "native_qwen4_attn_block.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -14,6 +15,9 @@
+     void *gates[40];
+     unsigned position;
+     int pending,invalid;
++#if Q4_CHAIN_LAYERS
++    size_t folded;
++#endif
+     __strong id<MTLCommandBuffer> tail;
+ };
+ 
+@@ -66,17 +70,27 @@
+ int native_qwen4_decode_destroy(native_qwen4_decode *s) {
+     if (!s) return 1;
+     if (!native_qwen4_decode_drain(s)) return 0;
++#if Q4_CHAIN_LAYERS
++    native_qwen4_pipeline_report(s->folded);
++#endif
+     free(s);
+     return 1;
+ }
+ 
+ static int traverse(native_qwen4_decode *s,uint32_t *next) {
+     const native_qwen4_decode_bindings *b=&s->b;
++#if Q4_CHAIN_LAYERS
++    native_qwen4_pipeline pipeline={.b=b,.gates=s->gates,.folded=&s->folded};
++#endif
+     for (unsigned i=0;i<40;i++) {
+         @autoreleasepool {
++#if Q4_CHAIN_LAYERS
++            if (!native_qwen4_pipeline_layer(&pipeline,i)) return 0;
++#else
+             if (!native_qwen4_routed_moe_layer(b->moe,i,b->batch,s->gates[i],
+                     b->logits,b->probs,b->ids,native_qwen4_prefix_encode,b->prefix,
+                     native_qwen4_shared_runtime_encode,b->shared)) return 0;
++#endif
+ #if NATIVE_QWEN4_DIAGNOSTIC_DUMP
+             const char *dir=getenv("NATIVE_QWEN4_DUMP_DIR");
+             const char *wanted_position=getenv("NATIVE_QWEN4_DUMP_POSITION");
+--- a/native_qwen4_head.h
++++ b/native_qwen4_head.h
+@@ -7,7 +7,7 @@
+ typedef struct native_qwen4_head native_qwen4_head;
+ /* Pinned Qwen4-35B-A3B LookAtMyQuant 3.5-10.6GB. Requested buffer
+  * lengths including rotation scratch; excludes driver and caller buffers. */
+-enum { NATIVE_QWEN4_HEAD_BYTES = 190833318 + 67528 + 11*2048*2 };
++enum { NATIVE_QWEN4_HEAD_BYTES = 190833318 + 67528 + 11*2048*2 + 4*(16384+32768+65536) };
+ native_qwen4_head *native_qwen4_head_create(void *device,const char *root,
+     size_t budget,const char *source,char *error,size_t error_bytes);
+ void native_qwen4_head_destroy(native_qwen4_head *state);
+--- a/native_qwen4_head.m
++++ b/native_qwen4_head.m
+@@ -13,7 +13,7 @@
+ #error "Compile native_qwen4_head.m with -fobjc-arc"
+ #endif
+ 
+-enum { PackedBytes=190833318, LutBytes=67528, ScratchBytes=11*4096, Threads=256 };
++enum { PackedBytes=190833318, LutFileBytes=67528, LutBytes=LutFileBytes+4*(16384+32768+65536), ScratchBytes=11*4096, Threads=256 };
+ _Static_assert(PackedBytes+LutBytes+ScratchBytes==NATIVE_QWEN4_HEAD_BYTES,"head budget");
+ struct native_qwen4_head {
+     __strong id<MTLComputePipelineState> pipeline, prepare;
+@@ -52,6 +52,8 @@
+     return b;
+ }
+ 
++void native_qwen4_head_pairs(void *buffer);
++
+ static int weights(native_qwen4_head *s,id<MTLDevice> dev,const char *root) {
+     int dir=open(root,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+     if (dir<0) return errno;
+@@ -60,10 +62,11 @@
+         "8579f9f17e4002d18c861b93bfae94659b04d345b9b6fd1241682f96c7923de8");
+     if (!rc) {
+         s->luts=allocate(dev,LutBytes);
+-        rc=s->luts ? load(dir,"luts.safetensors",s->luts.contents,LutBytes,
++        rc=s->luts ? load(dir,"luts.safetensors",s->luts.contents,LutFileBytes,
+             "5b8d2e822e8591983aa987b8727449f2824f452ccec63f72b72d153bc77996e1") : ENOMEM;
+     }
+     if (!rc) {
++        native_qwen4_head_pairs(s->luts.contents);
+         s->packed=allocate(dev,PackedBytes);
+         rc=s->packed ? load(dir,"head_packed.safetensors",s->packed.contents,PackedBytes,
+             "a5167cbf7be68cb629fd4d80102283770c380d105d2967cc3d2e95e7992b9483") : ENOMEM;
+--- /dev/null
++++ b/native_qwen4_head_pairs.c
+@@ -0,0 +1,22 @@
++/* Expand the verified lookup tables once, without touching the checkpoint. */
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++_Static_assert(sizeof(_Float16)==2 && sizeof(float)==4,"binary16 and binary32 required");
++
++// The packed trellis stream runs in reverse activation order. For each
++// adjacent pair its second state is at the low end of the shared window.
++void native_qwen4_head_pairs(void *buffer) {
++    unsigned char *bytes=buffer;
++    _Float16 *pair=(_Float16 *)(bytes+67528);
++    const size_t offsets[]={17856,34240,50624};
++    for (unsigned bits=2;bits<=4;bits++) {
++        float table[4096];
++        memcpy(table,bytes+520+offsets[bits-2],sizeof(table));
++        for (unsigned i=0;i<(4096u<<bits);i++) {
++            *pair++=(_Float16)table[i>>bits];
++            *pair++=(_Float16)table[i&4095];
++        }
++    }
++}
+--- a/native_qwen4_hot_plan.h
++++ b/native_qwen4_hot_plan.h
+@@ -30,6 +30,11 @@
+     native_qwen4_hot_binding experts[256];
+ } native_qwen4_hot_plan;
+ 
++/* Extend a fresh cold index with every hot expert. The resulting index
++ * owns its file descriptors and keeps no plan pointers. Destroy the index
++ * on any failure. Never call after a stage has borrowed its archive. */
++int native_qwen4_index_gather(native_qwen4_index *s,const native_qwen4_hot_index *hot);
++
+ /* Reads only fmt, hot_slot and eids (<=4608 bytes/layer). No slab allocation.
+  * Copies are in ascending expert order, GU then DN: codes, scales, DN-only
+  * input signs, output signs. Load verbatim into a dedicated slab at offset
+--- a/native_qwen4_hot_store.m
++++ b/native_qwen4_hot_store.m
+@@ -7,7 +7,6 @@
+ struct native_qwen4_hot_store {
+     native_qwen4_hot_stats stats;
+     native_qwen4_hot_view views[40];
+-    native_qwen4_hot_plan *plans[40];
+ };
+ 
+ void native_qwen4_hot_store_destroy(native_qwen4_hot_store *s) {
+@@ -15,7 +14,6 @@
+     for (size_t i=0;i<s->stats.layers;++i) {
+         (void)(__bridge_transfer id)s->views[i].slab;
+         (void)(__bridge_transfer id)s->views[i].gu_s_in;
+-        native_qwen4_hot_plan_destroy(s->plans[i]);
+     }
+     free(s);
+ }
+@@ -56,38 +54,19 @@
+     if (!s) return NULL;
+     s->stats.layers=layers;
+     int rc=0;
+-    for (unsigned i=0;i<layers;++i) {
+-        native_qwen4_hot_plan *p=native_qwen4_hot_plan_create(index,i);
+-        if (!p) { rc=errno; goto fail; }
+-        s->plans[i]=p;
+-        if (p->gu_s_in.bytes!=2048) { rc=EINVAL; goto fail; }
+-        if (p->slab_bytes>d.maxBufferLength || p->gu_s_in.bytes>d.maxBufferLength ||
+-            p->slab_bytes>budget || p->gu_s_in.bytes>budget-p->slab_bytes) {
+-            rc=EFBIG;
+-            goto fail;
+-        }
+-        budget-=p->slab_bytes+p->gu_s_in.bytes;
+-        s->stats.slab_bytes+=p->slab_bytes;
+-        s->stats.sign_bytes+=p->gu_s_in.bytes;
+-        s->stats.experts+=p->count;
+-    }
++    // All packed expert records are now staged. Only layer input
++    // signs remain permanently resident in this store.
++    if (budget<layers*2048 || d.maxBufferLength<2048) { rc=EFBIG; goto fail; }
+     for (unsigned i=0;i<layers;++i) @autoreleasepool {
+-        native_qwen4_hot_plan *p=s->plans[i];
++        const native_qwen4_hot_layer *l=native_qwen4_hot_index_layer(index,i);
++        if (!l || l->gu_s_in.bytes!=2048) { rc=EINVAL; goto fail; }
+         native_qwen4_hot_view *v=&s->views[i];
+-        v->count=p->count;
+-        v->slab_bytes=p->slab_bytes;
+-        v->gu_disabled=p->gu_disabled;
+-        v->dn_disabled=p->dn_disabled;
+-        if (p->slab_bytes) rc=allocate(d,p->slab_bytes,&v->slab);
+-        if (!rc) rc=allocate(d,p->gu_s_in.bytes,&v->gu_s_in);
+-        if (!rc) rc=load(&s->stats,p->fd,v->gu_s_in,0,p->gu_s_in.offset,p->gu_s_in.bytes);
++        v->gu_disabled=l->gu.disabled;
++        v->dn_disabled=l->dn.disabled;
++        rc=allocate(d,2048,&v->gu_s_in);
++        if (!rc) rc=load(&s->stats,l->fd,v->gu_s_in,0,l->gu_s_in.offset,2048);
+         if (rc) goto fail;
+-        for (size_t j=0;j<p->copy_count;++j) {
+-            native_qwen4_hot_copy c=p->copies[j];
+-            rc=load(&s->stats,p->fd,v->slab,c.slab_offset,c.file_offset,c.bytes);
+-            if (rc) goto fail;
+-        }
+-        p->fd=-1;
++        s->stats.sign_bytes+=2048;
+     }
+     return s;
+ fail:
+@@ -107,6 +86,7 @@
+ 
+ int native_qwen4_hot_store_job(const native_qwen4_hot_store *s,uint32_t layer,
+     uint32_t expert,uint32_t scatter,size_t rows,native_qwen4_route_job *out) {
+-    if (!native_qwen4_hot_store_layer(s,layer)) return EINVAL;
+-    return native_qwen4_hot_plan_job(s->plans[layer],expert,scatter,rows,out);
++    if (!native_qwen4_hot_store_layer(s,layer) || expert>=256 || !out ||
++        !rows || rows>NATIVE_QWEN4_ROWS || scatter>=rows*8) return EINVAL;
++    return ENOENT;
+ }
+--- a/native_qwen4_index.m
++++ b/native_qwen4_index.m
+@@ -1,5 +1,6 @@
+ #import <Foundation/Foundation.h>
+ #include "native_qwen4_index.h"
++#include "native_qwen4_hot_plan.h"
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
+@@ -8,7 +9,8 @@
+ enum { Layers = 40, Experts = 256 };
+ struct native_qwen4_index {
+     native_qwen4_archive archive;
+-    int fds[Layers];
++    int fds[2*Layers];
++    size_t layers;
+     native_qwen4_cold_record records[Layers * Experts];
+     native_qwen4_expert entries[Layers][Experts];
+     uint32_t gu_disabled[Layers], dn_disabled[Layers];
+@@ -154,7 +156,7 @@
+             !projection(r, NO, &size, &entry->gu) || !projection(r, YES, &size, &entry->dn) ||
+             !number(r[@"nbytes"], size)) return NO;
+         entry->key = (uint32_t)s->archive.count++;
+-        s->records[entry->key] = (native_qwen4_cold_record){layer, offset, size};
++        s->records[entry->key] = (native_qwen4_cold_record){.file=layer, .offset=offset, .bytes=size};
+         offset += (size + 4095) & ~(size_t)4095;
+         ++found;
+     }
+@@ -167,6 +169,7 @@
+     if (dir < 0) return NULL;
+     native_qwen4_index *s = calloc(1, sizeof(*s));
+     if (s) {
++        s->layers=layers;
+         s->archive.fds = s->fds;
+         s->archive.records = s->records;
+         for (unsigned i = 0; i < layers; ++i) @autoreleasepool {
+@@ -181,13 +184,75 @@
+     return s;
+ }
+ 
++// Convert one resident packing plan into independent staged records.
++// A record retains the original seven file spans in GU then DN order.
++// Its projection offsets are relative to the beginning of its own slot.
++static int gather_layer(native_qwen4_index *s,const native_qwen4_hot_plan *plan) {
++    unsigned l=plan->layer;
++    if (l>=s->layers || s->archive.files!=s->layers+l ||
++        plan->copy_count!=7u*plan->count || !s->has_formats[l] ||
++        s->gu_disabled[l]!=plan->gu_disabled || s->dn_disabled[l]!=plan->dn_disabled)
++        return EINVAL;
++    int fd=fcntl(plan->fd,F_DUPFD_CLOEXEC,0);
++    if (fd<0) return errno;
++    uint32_t file=(uint32_t)s->archive.files;
++    s->fds[s->archive.files++]=fd;
++    size_t first=0, offset=0;
++    for (unsigned id=0;id<Experts;++id) {
++        native_qwen4_expert *e=&s->entries[l][id];
++        const native_qwen4_hot_binding *b=&plan->experts[id];
++        if (!!e->gu.rtr_bits==!!b->gu.format_id) return EINVAL;
++        if (!b->gu.format_id) continue;
++        if (b->gu.format_id<4 || b->gu.format_id>5 ||
++            b->dn.format_id<4 || b->dn.format_id>6 ||
++            first+7>plan->copy_count || s->archive.count>=Layers*Experts)
++            return EINVAL;
++        e->gu.rtr_bits=b->gu.format_id-2;
++        e->dn.rtr_bits=b->dn.format_id-2;
++        native_qwen4_part *parts[]={&e->gu.codes,&e->gu.scales,&e->gu.s_out_bits,
++            &e->dn.codes,&e->dn.scales,&e->dn.s_in_bits,&e->dn.s_out_bits};
++        size_t expected[]={262144u*e->gu.rtr_bits,2048,128,
++                           131072u*e->dn.rtr_bits,4096,64,256};
++        size_t positions[]={(size_t)b->gu.code_word*4,(size_t)b->gu.scale_half*2,
++                            b->gu.s_out_bits.offset,(size_t)b->dn.code_word*4,
++                            (size_t)b->dn.scale_half*2,b->dn.s_in_bits.offset,b->dn.s_out_bits.offset};
++        e->key=(uint32_t)s->archive.count++;
++        native_qwen4_cold_record *r=&s->records[e->key];
++        r->file=file;
++        for (unsigned j=0;j<7;++j) {
++            native_qwen4_hot_copy c=plan->copies[first++];
++            if (offset>plan->slab_bytes || c.bytes>plan->slab_bytes-offset ||
++                c.slab_offset!=offset || c.bytes!=expected[j] || positions[j]!=offset)
++                return EINVAL;
++            r->part_offset[j]=c.file_offset;
++            r->part_bytes[j]=c.bytes;
++            *parts[j]=(native_qwen4_part){r->bytes,c.bytes};
++            r->bytes+=c.bytes;
++            offset+=c.bytes;
++        }
++    }
++    return first==plan->copy_count && offset==plan->slab_bytes ? 0 : EINVAL;
++}
++
++int native_qwen4_index_gather(native_qwen4_index *s,const native_qwen4_hot_index *hot) {
++    if (!s || !hot || s->archive.files!=s->layers) return EINVAL;
++    for (unsigned l=0;l<s->layers;++l) {
++        native_qwen4_hot_plan *plan=native_qwen4_hot_plan_create(hot,l);
++        if (!plan) return errno ? errno : EIO;
++        int rc=gather_layer(s,plan);
++        native_qwen4_hot_plan_destroy(plan);
++        if (rc) return rc;
++    }
++    return s->archive.count==s->layers*Experts ? 0 : EINVAL;
++}
++
+ const native_qwen4_archive *native_qwen4_index_archive(const native_qwen4_index *s) {
+     return s ? &s->archive : NULL;
+ }
+ 
+ int native_qwen4_index_lookup(const native_qwen4_index *s, uint32_t layer,
+                              uint32_t expert, native_qwen4_expert *out) {
+-    if (!s || !out || layer >= s->archive.files || expert >= Experts ||
++    if (!s || !out || layer >= s->layers || expert >= Experts ||
+         !s->entries[layer][expert].gu.rtr_bits) return 0;
+     *out = s->entries[layer][expert];
+     return 1;
+@@ -195,7 +260,7 @@
+ 
+ int native_qwen4_index_rotation_masks(const native_qwen4_index *s, uint32_t layer,
+     uint32_t *gu_disabled, uint32_t *dn_disabled) {
+-    if (!s || layer >= s->archive.files || !s->has_formats[layer] ||
++    if (!s || layer >= s->layers || !s->has_formats[layer] ||
+         !gu_disabled || !dn_disabled || gu_disabled == dn_disabled) return 0;
+     *gu_disabled = s->gu_disabled[layer];
+     *dn_disabled = s->dn_disabled[layer];
+--- a/native_qwen4_layers_init.m
++++ b/native_qwen4_layers_init.m
+@@ -95,7 +95,7 @@
+     if (!s->shared) return fail(src,@"shared expert store");
+     native_qwen4_attn_index *a=native_qwen4_attn_index_open(root,40);
+     if (!a) return fail(src,@"attention index");
+-    s->attn=native_qwen4_attn_store_create(device,a,40,1u<<30);
++    s->attn=native_qwen4_attn_store_padded(device,a,40,1u<<30);
+     native_qwen4_attn_index_destroy(a);
+     return s->attn!=NULL || fail(src,@"attention store");
+ }
+@@ -176,6 +176,15 @@
+     if (!s->runtime) return fail(src,@"shared expert bank");
+     s->bank=native_qwen4_attn_bank_create(device,s->attn,40,&luts,attention,src,1u<<30,err,n);
+     if (!s->bank) return fail(src,@"attention bank");
++    const native_qwen4_attn_stats *store=native_qwen4_attn_store_stats(s->attn);
++    const native_qwen4_attn_bank_stats *bank=native_qwen4_attn_bank_get_stats(s->bank);
++    if (!store || !bank || !bank->reused_projections ||
++        bank->reused_projections+bank->lm5_projections!=bank->projections ||
++        bank->reused_projections!=store->padded_projections ||
++        store->padding_bytes!=bank->reused_projections*16)
++        return fail(src,@"attention payload reuse");
++    fprintf(stderr,"qwen4_reuse projections=%zu bytes=%zu padding=%zu\n",
++            bank->reused_projections,bank->reused_payload,store->padding_bytes);
+     a->bank=s->bank;
+     a->gdn=s->gdn;
+     if (!native_qwen4_attention_setup_bind(w,a)) return fail(src,@"attention workspace binding");
+--- a/native_qwen4_moe_init.m
++++ b/native_qwen4_moe_init.m
+@@ -184,7 +184,15 @@
+         native_qwen4_hot_index *hot=native_qwen4_hot_index_open(root,Layers);
+         if (!hot) goto fail;
+         failure="cannot load hot experts";
+-        s->hot=native_qwen4_hot_store_create(device,hot,Layers,(size_t)2<<30);
++        size_t original=native_qwen4_index_archive(s->index)->count;
++        int rc=native_qwen4_index_gather(s->index,hot);
++        if (rc) {
++            native_qwen4_hot_index_destroy(hot);
++            errno=rc;
++            failure="cannot build gathered expert records";
++            goto fail;
++        }
++        s->hot=native_qwen4_hot_store_create(device,hot,Layers,Layers*2048);
+         native_qwen4_hot_index_destroy(hot);
+         if (!s->hot) goto fail;
+         failure="cannot load router gates";
+@@ -192,8 +200,11 @@
+                                                   Layers*NATIVE_QWEN4_GATE_BYTES);
+         if (!s->gates) goto fail;
+         failure="cannot create routed MoE cold stage";
+-        s->moe=native_qwen4_routed_moe_create(queue,s->router,s->index,s->hot,256u<<20,4);
++        s->moe=native_qwen4_routed_moe_create(queue,s->router,s->index,s->hot,16u<<20,4);
+         if (!s->moe) goto fail;
++        const native_qwen4_archive *a=native_qwen4_index_archive(s->index);
++        fprintf(stderr,"qwen4_gather contiguous=%zu gathered=%zu files=%zu\n",
++                original,a->count-original,a->files);
+         s->workspace=w;
+         w->decode.queue=queue;
+         w->decode.moe=s->moe;
+--- a/native_qwen4_moe_submit.m
++++ b/native_qwen4_moe_submit.m
+@@ -1,8 +1,10 @@
+ #import <Metal/Metal.h>
+ #include "native_qwen4_moe_submit.h"
++#include "native_qwen4_pipeline.h"
+ #include "native_qwen4_profile.h"
+ #include <errno.h>
+ #include <stdlib.h>
++#include <stdio.h>
+ 
+ struct native_qwen4_moe_submitter {
+     __strong id<MTLCommandQueue> queue;
+@@ -10,6 +12,7 @@
+     native_qwen4_project_arena *active;
+     native_qwen4_cold_submitter *cold;
+     int cold_pending;
++    size_t batches, gathered, layers_with_gather;
+     const native_qwen4_index *index;
+     const native_qwen4_hot_store *store;
+ #if NATIVE_QWEN4_PROFILE
+@@ -80,6 +83,8 @@
+     Q4_REPORT(s,cold_stage_submit_wait);
+     Q4_REPORT(s,reduce_encode);
+     Q4_REPORT(s,reduce_wait);
++    fprintf(stderr,"qwen4_gathered batches=%zu layers=%zu jobs=%zu\n",
++            s->batches,s->layers_with_gather,s->gathered);
+     s->queue=nil;
+     free(s);
+     return 1;
+@@ -173,7 +178,8 @@
+ #endif
+ 
+ static int run(native_qwen4_moe_submitter *s,uint32_t layer,const uint32_t *ids,
+-               size_t count,size_t rows,const native_qwen4_moe_batch *b) {
++               size_t count,size_t rows,const native_qwen4_moe_batch *b,
++               native_qwen4_pipeline *pipeline) {
+     const native_qwen4_hot_view *v=native_qwen4_hot_store_layer(s->store,layer);
+     uint32_t gu,dn;
+     if (!v || !ids || !rows || rows>4 || count!=8*rows || !b || !b->chain ||
+@@ -184,7 +190,13 @@
+     if (rc) return rc;
+     native_qwen4_cold_stats stats;
+     if (!native_qwen4_cold_submit_stats(s->cold,&stats)) return errno;
+-    uint32_t mask;
++    // Every selected expert is now owned by the staged batch. A
++    // shared-only command overlaps the single pool of parallel reads.
++    if (rows!=1 || stats.slots<8 || v->slab || v->count) return EINVAL;
++    int shared=0;
++#if Q4_CHAIN_LAYERS
++    shared=pipeline && pipeline->defer_shared;
++#endif
+     // Release an empty recording before requesting another command on a
+     // bounded queue. Only a nonempty recording can survive this pool.
+     id<MTLCommandBuffer> hot=nil;
+@@ -200,21 +212,24 @@
+     @autoreleasepool {
+         id<MTLCommandBuffer> cb=[s->queue commandBuffer];
+         if (!cb) return EIO;
+-        Q4_START(encode,rows==1);
+-        rc=native_qwen4_hot_encode(s->store,layer,ids,count,rows,b->gu_input,b->chain,
+-            b->hot,(__bridge void *)cb,b->x,b->gu_in,&b->scratch,b->routes,&mask);
+-        Q4_END(encode,s->hot_encode);
+-        if (!rc && mask) hot=cb;
+-    }
+-    uint8_t flags[NATIVE_QWEN4_ROUTES];
+-    for (unsigned j=0;!rc && j<count;++j) {
+-        native_qwen4_expert e;
+-        flags[j]=(mask>>j)&1u;
+-        // route_keys skips hot IDs, so reject a hot hit in the cold index.
+-        if (flags[j] && native_qwen4_index_lookup(s->index,layer,ids[j],&e)) rc=EINVAL;
+-    }
++#if Q4_CHAIN_LAYERS
++        // Same tracked serial queue. A shared-only recording is required
++        // even if every route is cold. The preflight covered both writers.
++        if (!rc && shared && !native_qwen4_shared_runtime_encode(pipeline->b->shared,
++                (__bridge void *)cb,layer,b->x,b->shared)) rc=EIO;
++#endif
++        if (!rc && shared) hot=cb;
++    }
++    uint8_t flags[NATIVE_QWEN4_ROUTES]={0};
+     native_qwen4_route_layout layout;
+     if (!rc) rc=native_qwen4_route_keys(s->index,layer,ids,flags,count,rows,&stats,&layout);
++    size_t gathered=0;
++    if (!rc && (layout.plan.batches!=1 || layout.plan.job_offset[1]!=8)) rc=EINVAL;
++    const native_qwen4_archive *archive=native_qwen4_index_archive(s->index);
++    for (unsigned j=0;!rc && j<8;++j) {
++        if (layout.keys[j]>=archive->count) rc=EINVAL;
++        else gathered+=archive->records[layout.keys[j]].part_bytes[0]!=0;
++    }
+     for (unsigned i=0;!rc && i<layout.plan.batches;++i) {
+         unsigned jobs=layout.plan.job_offset[i+1]-layout.plan.job_offset[i];
+         if (2*((jobs+7)/8)>b->cold->capacity) rc=ENOSPC;
+@@ -222,6 +237,11 @@
+     // A single T1 batch has at most eight jobs, hence one scatter encoder.
+     // Tracked buffers on this serial queue order hot writes before cold reads.
+     int tail=!rc && NATIVE_QWEN4_T1_REDUCE_TAIL && rows==1 && layout.plan.batches<=1;
++#if Q4_CHAIN_LAYERS
++    if (tail) native_qwen4_pipeline_extend(pipeline,&encode_tail,&tail_context);
++#else
++    (void)pipeline;
++#endif
+     if (tail && !layout.plan.unique && !encode_tail((__bridge void *)hot,tail_context)) rc=EIO;
+     if (rc) {
+         // Empty on entry, never committed: discard the entire recording.
+@@ -229,7 +249,7 @@
+         native_qwen4_project_after_fence(b->hot);
+         return rc;
+     }
+-    if (mask) {
++    if (hot) {
+         s->pending=hot;
+         s->active=b->hot;
+         [hot commit];
+@@ -249,6 +269,9 @@
+     int hot_error=wait_command(s);
+     if (s->cold_pending || hot_error==EBUSY) return EBUSY;
+     if (rc || hot_error) return rc ? rc : hot_error;
++    ++s->batches;
++    s->gathered+=gathered;
++    s->layers_with_gather+=gathered!=0;
+     if (tail) return 0;
+     id<MTLCommandBuffer> reduce=[s->queue commandBuffer];
+     if (!reduce) return EIO;
+@@ -262,11 +285,20 @@
+     return wait_command(s);
+ }
+ 
++#if !Q4_CHAIN_LAYERS
++static
++#endif
++int native_qwen4_pipeline_submit(native_qwen4_moe_submitter *s,uint32_t layer,
++    const uint32_t *ids,size_t count,size_t rows,const native_qwen4_moe_batch *b,
++    native_qwen4_pipeline *pipeline) {
++    if (!native_qwen4_moe_submit_drain(s)) return 0;
++    int rc;
++    @autoreleasepool { rc=run(s,layer,ids,count,rows,b,pipeline); }
++    if (rc) errno=rc;
++    return !rc;
++}
++
+ int native_qwen4_moe_submit_run(native_qwen4_moe_submitter *s,uint32_t layer,
+     const uint32_t *ids,size_t count,size_t rows,const native_qwen4_moe_batch *b) {
+-    if (!native_qwen4_moe_submit_drain(s)) return 0;
+-    int rc;
+-    @autoreleasepool { rc=run(s,layer,ids,count,rows,b); }
+-    if (rc) errno=rc;
+-    return !rc;
+-}
++    return native_qwen4_pipeline_submit(s,layer,ids,count,rows,b,NULL);
++}
+--- /dev/null
++++ b/native_qwen4_pipeline.c
+@@ -0,0 +1,63 @@
++#include "native_qwen4_pipeline.h"
++#if Q4_CHAIN_LAYERS
++#include <errno.h>
++#include <stdio.h>
++
++// Complete the next router before reading its IDs. Its shared expert
++// is deferred until the following hot submission to overlap cold staging.
++static int chained_tail(void *command,const void *context) {
++    native_qwen4_pipeline *p=(native_qwen4_pipeline *)context;
++    const native_qwen4_decode_bindings *b=p->b;
++    const native_qwen4_moe_batch *batch=b->batch;
++    unsigned next=p->next;
++    if (p->recorded || !p->reduce(command,p->reduce_context) ||
++        !native_qwen4_prefix_encode(b->prefix,command,next,batch->x) ||
++        !native_qwen4_router_encode(p->router,command,batch->x,p->gates[next],
++                                    b->logits,b->probs,b->ids,batch->top_w,1))
++        return 0;
++    p->recorded=next;
++    return 1;
++}
++
++void native_qwen4_pipeline_extend(native_qwen4_pipeline *p,native_qwen4_tail_fn *tail,
++                                  const void **context) {
++    if (!p || p->next>=40) return;
++    p->reduce=*tail;
++    p->reduce_context=*context;
++    *tail=chained_tail;
++    *context=p;
++}
++
++int native_qwen4_pipeline_layer(native_qwen4_pipeline *p,unsigned layer) {
++    const native_qwen4_decode_bindings *b=p->b;
++    if (layer>=40 || (p->ready && p->ready!=layer)) { errno=EINVAL; return 0; }
++    if (!native_qwen4_routed_moe_drain(b->moe)) return 0;
++    // Initial layer and fallback after a multi-batch or non-tail reduction.
++    if (!p->ready && !native_qwen4_pipeline_start(p,layer)) return 0;
++    p->defer_shared=p->ready!=0;
++    p->ready=0;
++    p->next=layer+1;
++    p->recorded=0;
++    // Check all next-layer buffers before the current submission reserves
++    // metadata. No weakening of the ordinary empty-arena precondition.
++    if (p->next<40 && !native_qwen4_pipeline_check(p,p->next)) return 0;
++    uint32_t experts[8];
++    if (!native_qwen4_pipeline_ids(b->ids,experts)) return 0;
++    int ok=native_qwen4_pipeline_submit(p->submitter,layer,experts,8,1,b->batch,p);
++    p->reduce=NULL;
++    p->reduce_context=NULL;
++    // All-hot uses the hot fence. Mixed and all-cold use the cold fence,
++    // including the T1 reduction. On failure decode_drain rolls back KV/PLE.
++    if (!ok) return 0;
++    if (p->defer_shared) ++*p->folded;
++    if (p->recorded) {
++        p->ready=p->recorded;
++        // Count this boundary when the deferred shared work is fenced.
++    }
++    return 1;
++}
++
++void native_qwen4_pipeline_report(size_t folded) {
++    fprintf(stderr,"qwen4_pipeline folded=%zu\n",folded);
++}
++#endif
+--- /dev/null
++++ b/native_qwen4_pipeline.h
+@@ -0,0 +1,37 @@
++#pragma once
++
++typedef struct native_qwen4_pipeline native_qwen4_pipeline;
++
++// Diagnostics inspect live per-layer scratch, which must not be overwritten.
++#if NATIVE_QWEN4_PIPELINE && !NATIVE_QWEN4_DIAGNOSTIC_DUMP
++#define Q4_CHAIN_LAYERS 1
++#include "native_qwen4_decode.h"
++
++// Local to one token. No pointers to this state survive a synchronous call.
++// ready is a layer index > 0 only after a successful command fence.
++struct native_qwen4_pipeline {
++    const native_qwen4_decode_bindings *b;
++    void *const *gates;
++    size_t *folded;
++    native_qwen4_router *router;
++    native_qwen4_moe_submitter *submitter;
++    unsigned ready,next,recorded,defer_shared;
++    native_qwen4_tail_fn reduce;
++    const void *reduce_context;
++};
++
++int native_qwen4_pipeline_layer(native_qwen4_pipeline *p,unsigned layer);
++void native_qwen4_pipeline_extend(native_qwen4_pipeline *p,native_qwen4_tail_fn *tail,
++                                  const void **context);
++void native_qwen4_pipeline_report(size_t folded);
++
++// Private Metal bridges. ID reads require a completed prefix command.
++int native_qwen4_pipeline_start(native_qwen4_pipeline *p,unsigned layer);
++int native_qwen4_pipeline_check(const native_qwen4_pipeline *p,unsigned layer);
++int native_qwen4_pipeline_ids(void *ids,uint32_t *experts);
++int native_qwen4_pipeline_submit(native_qwen4_moe_submitter *s,uint32_t layer,
++    const uint32_t *ids,size_t count,size_t rows,const native_qwen4_moe_batch *b,
++    native_qwen4_pipeline *pipeline);
++#else
++#define Q4_CHAIN_LAYERS 0
++#endif
+--- a/native_qwen4_rotate.h
++++ b/native_qwen4_rotate.h
+@@ -11,6 +11,10 @@
+     NATIVE_QWEN4_DN_IN  = 1, /*  512 BF16 after SwiGLU -> FP16 for projection */
+     NATIVE_QWEN4_DN_OUT = 2  /* 2048 FP32 -> FP32 for scatter */
+ } native_qwen4_rotation;
++
++int native_qwen4_rotate_offsets(native_qwen4_rotation mode,
++    const native_qwen4_route_job *jobs, size_t count, uint32_t disabled, size_t slab_bytes,
++    uint64_t *offsets, uint64_t *down_offsets);
+ 
+ native_qwen4_rotate *native_qwen4_rotate_create(void *device, const char *source,
+     char *error, size_t error_bytes);
+@@ -26,6 +30,12 @@
+ int native_qwen4_rotate_encode(native_qwen4_rotate *rotate, void *command,
+     native_qwen4_rotation mode, const native_qwen4_route_job *jobs, size_t count,
+     uint32_t disabled, void *input, void *slab, void *output);
++#if NATIVE_QWEN4_FUSE_EXPERT_MID
++/* FP32 [count,1024] to FP16 [count,512]. Same job order and slab lifetime. */
++int native_qwen4_expert_mid_encode(native_qwen4_rotate *rotate, void *command,
++    const native_qwen4_route_job *jobs, size_t count, uint32_t gu_disabled,
++    void *input, void *slab, void *output);
++#endif
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/native_qwen4_rotate.m
++++ b/native_qwen4_rotate.m
+@@ -10,6 +10,9 @@
+ 
+ struct native_qwen4_rotate {
+     __strong id<MTLComputePipelineState> pipeline;
++#if NATIVE_QWEN4_FUSE_EXPERT_MID
++    __strong id<MTLComputePipelineState> mid;
++#endif
+ };
+ 
+ native_qwen4_rotate *native_qwen4_rotate_create(void *device, const char *source,
+@@ -40,8 +43,24 @@
+                          "unsupported rotation pipeline");
+             return NULL;
+         }
++#if NATIVE_QWEN4_FUSE_EXPERT_MID
++        id<MTLFunction> mid_fn=[lib newFunctionWithName:@"qwen4_expert_mid"];
++        id<MTLComputePipelineState> mid=mid_fn ?
++            [dev newComputePipelineStateWithFunction:mid_fn error:&failure] : nil;
++        if (!mid || mid.threadExecutionWidth!=32 || mid.maxTotalThreadsPerThreadgroup<256) {
++            if (error && error_bytes)
++                snprintf(error,error_bytes,"%s",failure.localizedDescription.UTF8String ?:
++                         "unsupported fused expert pipeline");
++            return NULL;
++        }
++#endif
+         native_qwen4_rotate *s=calloc(1,sizeof(*s));
+-        if (s) s->pipeline=pipeline;
++        if (s) {
++            s->pipeline=pipeline;
++#if NATIVE_QWEN4_FUSE_EXPERT_MID
++            s->mid=mid;
++#endif
++        }
+         return s;
+     }
+ }
+@@ -49,6 +68,9 @@
+ void native_qwen4_rotate_destroy(native_qwen4_rotate *s) {
+     if (!s) return;
+     s->pipeline=nil;
++#if NATIVE_QWEN4_FUSE_EXPERT_MID
++    s->mid=nil;
++#endif
+     free(s);
+ }
+ 
+@@ -56,22 +78,20 @@
+     return a<b ? b-a<na : a-b<nb;
+ }
+ 
+-int native_qwen4_rotate_encode(native_qwen4_rotate *s, void *command,
++static int encode(native_qwen4_rotate *s, void *command,
+     native_qwen4_rotation mode, const native_qwen4_route_job *jobs, size_t count,
+-    uint32_t disabled, void *input, void *slab, void *output) {
++    uint32_t disabled, void *input, void *slab, void *output, int fused) {
+     if (!s || !command || !jobs || !count || count>NATIVE_QWEN4_TOPK ||
+         (unsigned)mode>NATIVE_QWEN4_DN_OUT) return 0;
+     const int gu=mode==NATIVE_QWEN4_GU_OUT, forward=mode==NATIVE_QWEN4_DN_IN;
+     const unsigned width=gu ? 1024 : forward ? 512 : 2048;
+-    const unsigned formats=gu ? 0x30u : 0x70u;
+-    if ((disabled & ~formats) || (forward && disabled)) return 0;
+     id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
+     id<MTLDevice> dev=s->pipeline.device;
+     if (cb.device!=dev) return 0;
+     id<MTLBuffer> b[]={(__bridge id<MTLBuffer>)input,(__bridge id<MTLBuffer>)slab,
+                        (__bridge id<MTLBuffer>)output};
+     size_t bytes[]={count*width*(forward ? 2 : 4),b[1].length,
+-                    count*width*(mode==NATIVE_QWEN4_DN_OUT ? 4 : 2)};
++                    fused ? count*512*2 : count*width*(mode==NATIVE_QWEN4_DN_OUT ? 4 : 2)};
+     for (unsigned i=0;i<3;++i)
+         if (!b[i] || b[i].device!=dev || !bytes[i] || b[i].length<bytes[i]) return 0;
+     for (unsigned i=0;i<2;++i) {
+@@ -84,33 +104,37 @@
+             overlap((uintptr_t)b[i].contents,(uintptr_t)b[2].contents,bytes[i],bytes[2]))
+             return 0;
+     }
+-    uint64_t offsets[NATIVE_QWEN4_TOPK];
+-    uint32_t seen=0, op=mode;
+-    for (size_t i=0;i<count;++i) {
+-        unsigned j=jobs[i].scatter;
+-        if (j>=NATIVE_QWEN4_ROUTES || jobs[i].token!=j/NATIVE_QWEN4_TOPK ||
+-            (seen & (1u<<j))) return 0;
+-        seen|=1u<<j;
+-        const native_qwen4_binding *side=gu ? &jobs[i].gu : &jobs[i].dn;
+-        unsigned f=side->format_id;
+-        if (f>=32 || !(formats & (1u<<f))) return 0;
+-        native_qwen4_part part=forward ? side->s_in_bits : side->s_out_bits;
+-        if (!forward && !part.bytes && !part.offset) {
+-            offsets[i]=UINT64_MAX;
+-            continue;
+-        }
+-        if (part.bytes!=width/8 || part.offset>bytes[1] ||
+-            part.bytes>bytes[1]-part.offset) return 0;
+-        offsets[i]=(disabled & (1u<<f)) ? UINT64_MAX : part.offset;
+-    }
++    uint64_t offsets[NATIVE_QWEN4_TOPK], down_offsets[NATIVE_QWEN4_TOPK];
++    uint32_t op=mode;
++    if (!native_qwen4_rotate_offsets(mode,jobs,count,disabled,bytes[1],offsets,
++                                     fused ? down_offsets : NULL)) return 0;
+     id<MTLComputeCommandEncoder> encoder=[cb computeCommandEncoder];
+     if (!encoder) return 0;
+-    [encoder setComputePipelineState:s->pipeline];
++    id<MTLComputePipelineState> pipeline=s->pipeline;
++#if NATIVE_QWEN4_FUSE_EXPERT_MID
++    if (fused) pipeline=s->mid;
++#endif
++    [encoder setComputePipelineState:pipeline];
+     for (unsigned i=0;i<3;++i) [encoder setBuffer:b[i] offset:0 atIndex:i];
+     [encoder setBytes:offsets length:count*sizeof(*offsets) atIndex:3];
+-    [encoder setBytes:&op length:sizeof(op) atIndex:4];
++    if (fused) [encoder setBytes:down_offsets length:count*sizeof(*down_offsets) atIndex:4];
++    else [encoder setBytes:&op length:sizeof(op) atIndex:4];
+     [encoder dispatchThreadgroups:MTLSizeMake(count,1,1)
+             threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+     [encoder endEncoding];
+     return 1;
+ }
++
++int native_qwen4_rotate_encode(native_qwen4_rotate *s, void *command,
++    native_qwen4_rotation mode, const native_qwen4_route_job *jobs, size_t count,
++    uint32_t disabled, void *input, void *slab, void *output) {
++    return encode(s,command,mode,jobs,count,disabled,input,slab,output,0);
++}
++
++#if NATIVE_QWEN4_FUSE_EXPERT_MID
++int native_qwen4_expert_mid_encode(native_qwen4_rotate *s, void *command,
++    const native_qwen4_route_job *jobs, size_t count, uint32_t gu_disabled,
++    void *input, void *slab, void *output) {
++    return encode(s,command,NATIVE_QWEN4_GU_OUT,jobs,count,gu_disabled,input,slab,output,1);
++}
++#endif
+--- /dev/null
++++ b/native_qwen4_rotate_offsets.c
+@@ -0,0 +1,41 @@
++#include "native_qwen4_rotate.h"
++
++// Prepare the two sign tables in routed order before encoding the Metal command.
++// A null down_offsets pointer selects the original, single rotation path.
++int native_qwen4_rotate_offsets(native_qwen4_rotation mode,
++    const native_qwen4_route_job *jobs, size_t count, uint32_t disabled, size_t slab_bytes,
++    uint64_t *offsets, uint64_t *down_offsets) {
++    if (!offsets || !jobs || !count || count>NATIVE_QWEN4_TOPK ||
++        (unsigned)mode>NATIVE_QWEN4_DN_OUT) return 0;
++    const int gu=mode==NATIVE_QWEN4_GU_OUT, forward=mode==NATIVE_QWEN4_DN_IN;
++    const unsigned width=gu ? 1024 : forward ? 512 : 2048;
++    const unsigned formats=gu ? 0x30u : 0x70u;
++    if ((disabled & ~formats) || (forward && disabled)) return 0;
++    if (down_offsets && !gu) return 0;
++    uint32_t seen=0;
++    for (size_t i=0;i<count;++i) {
++        unsigned j=jobs[i].scatter;
++        if (j>=NATIVE_QWEN4_ROUTES || jobs[i].token!=j/NATIVE_QWEN4_TOPK ||
++            (seen & (1u<<j))) return 0;
++        seen|=1u<<j;
++        if (down_offsets) {
++            native_qwen4_part down=jobs[i].dn.s_in_bits;
++            if (jobs[i].dn.format_id<4 || jobs[i].dn.format_id>6 ||
++                down.bytes!=64 || down.offset>slab_bytes || down.bytes>slab_bytes-down.offset)
++                return 0;
++            down_offsets[i]=down.offset;
++        }
++        const native_qwen4_binding *side=gu ? &jobs[i].gu : &jobs[i].dn;
++        unsigned f=side->format_id;
++        if (f>=32 || !(formats & (1u<<f))) return 0;
++        native_qwen4_part part=forward ? side->s_in_bits : side->s_out_bits;
++        if (!forward && !part.bytes && !part.offset) {
++            offsets[i]=UINT64_MAX;
++            continue;
++        }
++        if (part.bytes!=width/8 || part.offset>slab_bytes ||
++            part.bytes>slab_bytes-part.offset) return 0;
++        offsets[i]=(disabled & (1u<<f)) ? UINT64_MAX : part.offset;
++    }
++    return 1;
++}
+--- a/native_qwen4_route_stage.c
++++ b/native_qwen4_route_stage.c
+@@ -1,6 +1,7 @@
+ #include "native_qwen4_route_stage.h"
+ #include <errno.h>
+ #include <stdlib.h>
++#include <stdio.h>
+ 
+ struct native_qwen4_route_stage {
+     native_qwen4_stage *stage;
+@@ -85,6 +86,69 @@
+     return ok;
+ }
+ 
++// Enter has drained every earlier reader. This function runs only on the
++// single-owner T1 submitter whose callback cannot commit a partial command.
++static int record_t1(native_qwen4_route_stage *s,const native_qwen4_route_plan *p,
++    native_qwen4_emit record,void (*discard)(void *),native_qwen4_record_stats *stats) {
++    size_t n=p->unique,issued=0,before=0;
++    if (p->batches!=1 || !n || n>NATIVE_QWEN4_TOPK ||
++        !p->job_offset[1] || p->job_offset[1]>NATIVE_QWEN4_TOPK) {
++        errno=EINVAL; return 0;
++    }
++    if (!native_qwen4_stage_submit(s->stage,p->keys,n)) return 0;
++    native_qwen4_stage_range preview[NATIVE_QWEN4_TOPK],joined[NATIVE_QWEN4_TOPK];
++    int error=0;
++    if (!native_qwen4_stage_preview(s->stage,p->keys,n,preview,&issued,&before))
++        error=errno ? errno : EIO;
++    else
++        error=record(s->ctx,native_qwen4_stage_buffer(s->stage),preview,n,
++                     p->jobs,p->job_offset[1]);
++    // Join unconditionally. Even failed encodes and invalid previews leave
++    // an active pool batch. A failed join takes precedence over encode errors.
++    size_t after=native_qwen4_stage_pending(s->stage);
++    if (!native_qwen4_stage_wait(s->stage,joined,n)) error=errno ? errno : EIO;
++    if (!error && (after>before || before>issued || issued>n)) error=EIO;
++    for (size_t i=0;!error && i<n;++i)
++        if (preview[i].offset!=joined[i].offset || preview[i].bytes!=joined[i].bytes)
++            error=EIO;
++    if (error) {
++        discard(s->ctx);
++        errno=error;
++        return 0;
++    }
++    // Only this transition can authorize commit. Preserve pending on a
++    // nonterminal fence, so retry or destroy drains without resubmitting.
++    s->pending=1;
++    if (!drain(s)) return 0;
++    ++stats->batches;
++    stats->with_reads+=issued!=0;
++    stats->misses+=issued;
++    stats->pending_start+=before;
++    stats->pending_end+=after;
++    stats->covered+=before-after;
++    return 1;
++}
++
++int native_qwen4_route_stage_record(native_qwen4_route_stage *s,
++    const uint32_t *keys,size_t count,size_t rows,native_qwen4_emit record,
++    void (*discard)(void *),native_qwen4_record_stats *stats) {
++    if (!record || !discard || !stats || rows!=1 || count!=NATIVE_QWEN4_TOPK) {
++        errno=EINVAL; return 0;
++    }
++    if (!enter(s)) return 0;
++    native_qwen4_route_plan p;
++    int ok=native_qwen4_plan_routes(keys,count,rows,s->records,s->slots,&p)
++        && record_t1(s,&p,record,discard,stats);
++    s->busy=0;
++    return ok;
++}
++
++void native_qwen4_record_report(const native_qwen4_record_stats *s) {
++    fprintf(stderr,"qwen4_record batches=%zu with_reads=%zu misses=%zu "
++                   "pending_start=%zu pending_end=%zu covered=%zu\n",
++            s->batches,s->with_reads,s->misses,s->pending_start,s->pending_end,s->covered);
++}
++
+ int native_qwen4_route_stage_stats(native_qwen4_route_stage *s,
+     native_qwen4_cold_stats *stats) {
+     if (!s || s->busy) { errno=s?EBUSY:EINVAL; return 0; }
+--- a/native_qwen4_route_stage.h
++++ b/native_qwen4_route_stage.h
+@@ -34,6 +34,17 @@
+  * Failed destroy leaves ownership with caller; retry after readers drain. */
+ int native_qwen4_route_stage_run(native_qwen4_route_stage *s,
+     const uint32_t *keys, size_t count, size_t rows);
++/* Private single-batch T1 path. Unlike the generic emit callback, record
++ * may only encode. It must neither read the payload nor submit. Discard
++ * must be safe even when recording failed or never started. Only fence
++ * may commit, after wait and exact range validation. */
++typedef struct {
++    size_t batches,with_reads,misses,pending_start,pending_end,covered;
++} native_qwen4_record_stats;
++int native_qwen4_route_stage_record(native_qwen4_route_stage *s,
++    const uint32_t *keys,size_t count,size_t rows,native_qwen4_emit record,
++    void (*discard)(void *),native_qwen4_record_stats *stats);
++void native_qwen4_record_report(const native_qwen4_record_stats *stats);
+ int native_qwen4_route_stage_stats(native_qwen4_route_stage *s,
+     native_qwen4_cold_stats *stats);
+ int native_qwen4_route_stage_destroy(native_qwen4_route_stage *s);
+--- a/native_qwen4_routed_moe.m
++++ b/native_qwen4_routed_moe.m
+@@ -1,5 +1,6 @@
+ #import <Metal/Metal.h>
+ #include "native_qwen4_routed_moe.h"
++#include "native_qwen4_pipeline.h"
+ #include "native_qwen4_profile.h"
+ #include <errno.h>
+ #include <stdlib.h>
+@@ -139,11 +140,10 @@
+     return 0;
+ }
+ 
+-static int run(native_qwen4_routed_moe *s,uint32_t layer,
++static int route(native_qwen4_routed_moe *s,uint32_t layer,
+     const native_qwen4_moe_batch *b,void *gate,void *logits,void *probs,void *ids,
+     native_qwen4_prefix_fn prefix,void *prefix_context,
+     native_qwen4_shared_encode_fn encode,void *context) {
+-    if (!native_qwen4_routed_moe_drain(s)) return 0;
+     @autoreleasepool {
+         int rc=preflight(s,layer,b,gate,logits,probs,ids,encode!=NULL,prefix!=NULL);
+         if (rc) return fail(rc);
+@@ -161,13 +161,47 @@
+         Q4_END(submit,s->router_pipeline_submit);
+         if (!fence(s)) return 0;
+     }
+-    uint32_t experts[8];
+-    memcpy(experts,[(__bridge id<MTLBuffer>)ids contents],sizeof(experts));
++    return 1;
++}
++
++static int read_ids(void *ids,uint32_t *experts) {
++    memcpy(experts,[(__bridge id<MTLBuffer>)ids contents],8*sizeof(*experts));
+     for (unsigned i=0;i<8;++i) {
+         if (experts[i]>=256) return fail(EDOM);
+         for (unsigned j=0;j<i;++j)
+             if (experts[j]==experts[i]) return fail(EDOM);
+     }
++    return 1;
++}
++
++#if Q4_CHAIN_LAYERS
++int native_qwen4_pipeline_start(native_qwen4_pipeline *p,unsigned layer) {
++    const native_qwen4_decode_bindings *b=p->b;
++    p->router=b->moe->router;
++    p->submitter=b->moe->moe;
++    return route(b->moe,layer,b->batch,p->gates[layer],b->logits,b->probs,b->ids,
++                 native_qwen4_prefix_encode,b->prefix,native_qwen4_shared_runtime_encode,b->shared);
++}
++
++int native_qwen4_pipeline_check(const native_qwen4_pipeline *p,unsigned layer) {
++    const native_qwen4_decode_bindings *b=p->b;
++    int rc=preflight(b->moe,layer,b->batch,p->gates[layer],b->logits,b->probs,b->ids,1,1);
++    return !rc || fail(rc);
++}
++
++int native_qwen4_pipeline_ids(void *ids,uint32_t *experts) {
++    return read_ids(ids,experts);
++}
++#endif
++
++static int run(native_qwen4_routed_moe *s,uint32_t layer,
++    const native_qwen4_moe_batch *b,void *gate,void *logits,void *probs,void *ids,
++    native_qwen4_prefix_fn prefix,void *prefix_context,
++    native_qwen4_shared_encode_fn encode,void *context) {
++    uint32_t experts[8];
++    if (!native_qwen4_routed_moe_drain(s) ||
++        !route(s,layer,b,gate,logits,probs,ids,prefix,prefix_context,encode,context) ||
++        !read_ids(ids,experts)) return 0;
+     return native_qwen4_moe_submit_run(s->moe,layer,experts,8,1,b);
+ }
+ 
+--- a/native_qwen4_shared_pack.h
++++ b/native_qwen4_shared_pack.h
+@@ -32,7 +32,9 @@
+ native_qwen4_shared_pack *native_qwen4_shared_pack_create(void *device,
+     const native_qwen4_shared_projection_view *const projections[],size_t count,
+     const native_qwen4_shared_pack_luts *luts,size_t budget);
+-/* One attention matrix, same ownership, LUT, budget and error contracts.
++/* For a single immutable attention matrix from the padded store, retain
++ * its code and scale buffers. The 16-byte tail must be zero. Pack budget
++ * includes the retained spans conservatively. Unpadded inputs are copied.
+  * (n,m): (2048,512/4096/8192) or (4096,2048). Rank 16 except linear
+  * QKV (2048,8192), which has rank 0 and NULL LoRA buffers. */
+ native_qwen4_shared_pack *native_qwen4_attn_pack_create(void *device,
+--- a/native_qwen4_shared_pack.m
++++ b/native_qwen4_shared_pack.m
+@@ -36,6 +36,7 @@
+     id<MTLDevice> d=(__bridge id<MTLDevice>)device;
+     uint32_t dims[2][8],words=0,levels=0,rows=0,mask=0;
+     void *tables[2];
++    BOOL reuse=NO;
+     for (unsigned i=0;i<count;++i) {
+         const native_qwen4_shared_projection_view *v=projections[i];
+         if (!v) return fail(NULL,EINVAL);
+@@ -60,7 +61,14 @@
+                    !valid(d,v->lora_b,32*v->m)) return fail(NULL,EINVAL);
+         unsigned wpr=v->n*bits/32,nlevels=bits>=6?1u<<bits:0;
+         unsigned entries=nlevels?nlevels:4096;
+-        if (!valid(d,v->codes,4*v->m*wpr) || !valid(d,v->scales,2*v->m) ||
++        size_t payload=4u*v->m*wpr;
++        if (attention && count==1 && valid(d,v->codes,payload+16)) {
++            const unsigned char zeros[16]={0};
++            if (memcmp((const unsigned char *)contents(v->codes)+payload,zeros,16))
++                return fail(NULL,EINVAL);
++            reuse=YES;
++        }
++        if ((!reuse && !valid(d,v->codes,payload)) || !valid(d,v->scales,2*v->m) ||
+             !valid(d,v->s_in,v->n) || !valid(d,v->lut,4*entries) ||
+             !valid(d,tables[i],2*entries)) return fail(NULL,EINVAL);
+         // DenseStage offsets are in uint words, half scales, half levels and rows.
+@@ -89,6 +97,11 @@
+     for (size_t i=0;i<sizeof(slots)/sizeof(*slots);++i) {
+         unsigned slot=slots[i];
+         if (!sizes[slot]) continue;
++        if (reuse && (slot==Codes || slot==Scales)) {
++            void *handle=slot==Codes ? projections[0]->codes : projections[0]->scales;
++            inputs[slot]=(__bridge_retained void *)(__bridge id<MTLBuffer>)handle;
++            continue;
++        }
+         id<MTLBuffer> b=[d newBufferWithLength:sizes[slot]
+             options:MTLResourceStorageModeShared|MTLResourceHazardTrackingModeTracked];
+         if (!b) return fail(p,ENOMEM);
+@@ -107,11 +120,13 @@
+     for (unsigned i=0;i<count;++i) {
+         const native_qwen4_shared_projection_view *v=projections[i];
+         const uint32_t *a=dims[i];
+-        memcpy(codes+a[3],contents(v->codes),4*v->m*a[2]);
+-        memcpy(scales+a[4],contents(v->scales),2*v->m);
++        if (!reuse) {
++            memcpy(codes+a[3],contents(v->codes),4*v->m*a[2]);
++            memcpy(scales+a[4],contents(v->scales),2*v->m);
++        }
+         if (a[0]>=10) memcpy(values+a[5],contents(tables[i]),2*(a[0]==10?64:256));
+     }
+-    memset(codes+words,0,4*sizeof(*codes)); // one read-ahead tail after all matrices
++    if (!reuse) memset(codes+words,0,4*sizeof(*codes)); // one read-ahead tail after all matrices
+     return p;
+ }
+ 
+--- a/native_qwen4_stage.h
++++ b/native_qwen4_stage.h
+@@ -7,9 +7,7 @@
+ #endif
+ 
+ typedef struct native_qwen4_stage native_qwen4_stage;
+-typedef struct {
+-    uint64_t offset, bytes;
+-} native_qwen4_stage_range;
++typedef native_qwen4_cold_range native_qwen4_stage_range;
+ 
+ /* Single owner. Compile the implementation with ARC. Device and returned
+  * buffer are borrowed bridged Metal objects. The store duplicates fds and
+@@ -25,6 +23,10 @@
+  * publishing ranges. Returns 1 on success or 0 with errno on failure. */
+ int native_qwen4_stage_submit(native_qwen4_stage *stage,
+     const uint32_t *keys, size_t count);
++/* Preview conveys no permission to read, submit or recycle the slab. */
++int native_qwen4_stage_preview(native_qwen4_stage *s,const uint32_t *keys,
++    size_t count,native_qwen4_stage_range *ranges,size_t *issued,size_t *pending);
++size_t native_qwen4_stage_pending(native_qwen4_stage *s);
+ int native_qwen4_stage_wait(native_qwen4_stage *stage,
+     native_qwen4_stage_range *ranges, size_t count);
+ /* Buffer lives until destroy; payload ranges last until next submit or
+--- a/native_qwen4_stage.m
++++ b/native_qwen4_stage.m
+@@ -71,6 +71,16 @@
+     return 1;
+ }
+ 
++int native_qwen4_stage_preview(native_qwen4_stage *s,const uint32_t *keys,
++    size_t count,native_qwen4_stage_range *ranges,size_t *issued,size_t *pending) {
++    if (!s || !count || count!=s->pending) { errno=EINVAL; return 0; }
++    return native_qwen4_cold_preview(s->store,keys,count,ranges,issued,pending);
++}
++
++size_t native_qwen4_stage_pending(native_qwen4_stage *s) {
++    return native_qwen4_cold_pending(s->store);
++}
++
+ int native_qwen4_stage_wait(native_qwen4_stage *s,
+     native_qwen4_stage_range *ranges,size_t count) {
+     if (!s || !ranges || !count || count!=s->pending) { errno=EINVAL; return 0; }
+--- a/qwen4_hc_project.metal
++++ b/qwen4_hc_project.metal
+@@ -3,25 +3,63 @@
+ 
+ // runtime_mlx/qwen4/model.py @ 0abf32d8: _packed_matvec_mx, _post.
+ // Format is LM bit width, 12 for RTR4, or 0 for NVFP4R.
++// A SIMD group transforms one contiguous 32-wide vector. XOR swizzling
++// keeps both row writes and column reads distributed over the 32 banks.
++inline uint hc_slot(uint i) { return i ^ ((i >> 5) & 31u); }
++
++template<uint Width>
++inline float hc_simd_fwht(float v, uint lane) {
++    for (uint h=1; h<Width; h<<=1) {
++        float other=simd_shuffle_xor(v,h);
++        v=(lane&h) ? other-v : v+other;
++    }
++    return v;
++}
++
+ kernel void qwen4_hc_project_rotate(device const bfloat *x [[buffer(0)]],
+     device const char *signs [[buffer(1)]],device float *rot [[buffer(2)]],
+     constant uint2 &config [[buffer(3)]],uint tid [[thread_index_in_threadgroup]]) {
+     threadgroup float buf[8192];
+-    uint n=config.x, width=config.y ? n : 16;
+-    for (uint i=tid;i<n;i+=256) buf[i]=float(x[i])*float(signs[i%width]);
++    uint n=config.x, lane=tid&31u;
++    if (!config.y) {
++        for (uint i=tid; i<n; i+=256)
++            rot[i]=hc_simd_fwht<16>(float(x[i])*float(signs[i&15u]),lane)*rsqrt(16.0f);
++        return;
++    }
++    for (uint i=tid; i<n; i+=256) {
++        float v=hc_simd_fwht<32>(float(x[i])*float(signs[i]),lane);
++        buf[hc_slot(i)]=v;
++    }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+-    for (uint h=1;h<width;h*=2) {
+-        for (uint j=tid;j<n/2;j+=256) {
+-            uint i=j/h*2*h+j%h;
+-            float a=buf[i],b=buf[i+h];
+-            buf[i]=a+b;
+-            buf[i+h]=a-b;
++    if (n==256) {
++        // Four columns per SIMD group, eight entries per column.
++        uint i=(tid>>3)+32u*(tid&7u);
++        float v=hc_simd_fwht<8>(buf[hc_slot(i)],lane);
++        rot[i]=float(half(v*rsqrt(float(n))));
++        return;
++    }
++    // Eight 1024-element tiles, each a 32 x 32 matrix. The 256
++    // columns are independent. Each lane owns its input and output slot.
++    for (uint col=tid>>5; col<256; col+=8) {
++        uint i=(col>>5)*1024u+lane*32u+(col&31u);
++        uint slot=hc_slot(i);
++        buf[slot]=hc_simd_fwht<32>(buf[slot],lane);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    // The last three stages combine matching coordinates across tiles.
++    for (uint i=tid; i<1024; i+=256) {
++        float v[8];
++        for (uint j=0; j<8; ++j) v[j]=buf[hc_slot(i)+j*1024];
++        for (uint h=1; h<8; h<<=1) {
++            for (uint j=0; j<8; j+=2*h) {
++                for (uint k=j; k<j+h; ++k) {
++                    float a=v[k],b=v[k+h];
++                    v[k]=a+b;
++                    v[k+h]=a-b;
++                }
++            }
+         }
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
+-    }
+-    for (uint i=tid;i<n;i+=256) {
+-        float a=buf[i]*rsqrt(float(width));
+-        rot[i]=config.y ? float(half(a)) : a;
++        for (uint j=0; j<8; ++j) rot[i+j*1024]=float(half(v[j]*rsqrt(float(n))));
+     }
+ }
+ 
+@@ -44,6 +82,23 @@
+     return v&128 ? -a : a;
+ }
+ 
++// A 32-element step advances by exactly Bits words. Hoist the bit
++// position and the straddle check out of the FMA loop for forward LM.
++template<uint Bits>
++inline float hc_lm(device const float *rot,device const uint *p,device const float *lut,
++                   float scale,uint lane,uint n) {
++    uint word=(lane*Bits)>>5, shift=(lane*Bits)&31u;
++    float sum=0;
++    #pragma clang loop unroll_count(4)
++    for (uint i=lane; i<n; i+=32,word+=Bits) {
++        uint code=p[word]>>shift;
++        if (shift+Bits>32) code|=p[word+1]<<(32-shift);
++        float a=lut[code&((1u<<Bits)-1)];
++        sum=fma(rot[i], Bits>=6 ? float(half(a)) : a*scale, sum);
++    }
++    return sum;
++}
++
+ // One SIMD group per output. Only the activation scratch is materialized.
+ kernel void qwen4_hc_project_dot(device const float *rot [[buffer(0)]],
+     device const uint *codes [[buffer(1)]],device const uchar *scales [[buffer(2)]],
+@@ -55,11 +110,12 @@
+     if (fmt) {
+         device const uint *p=codes+row*(n/32)*(fmt==12 ? 4 : fmt);
+         float scale=float(((device const half *)scales)[row]);
+-        for (uint i=lane;i<n;i+=32) {
+-            float a=lut[hc_index(p,n,fmt,i)];
+-            if (fmt>=6) a=float(half(a));
+-            sum=fma(rot[i],fmt>=6 ? a : a*scale,sum);
+-        }
++        if (fmt==4) sum=hc_lm<4>(rot,p,lut,scale,lane,n);
++        else if (fmt==5) sum=hc_lm<5>(rot,p,lut,scale,lane,n);
++        else if (fmt==6) sum=hc_lm<6>(rot,p,lut,scale,lane,n);
++        else if (fmt==8) sum=hc_lm<8>(rot,p,lut,scale,lane,n);
++        else for (uint i=lane;i<n;i+=32)
++            sum=fma(rot[i],float(half(lut[hc_index(p,n,fmt,i)])),sum);
+         sum=simd_sum(sum);
+         if (fmt>=6) sum*=scale;
+     } else {
+--- a/qwen4_head.metal
++++ b/qwen4_head.metal
+@@ -80,6 +80,50 @@
+     return v&4095;
+ }
+ 
++// One lane consumes 16 columns. Cache the 32-bit words once and extract
++// eight overlapping trellis pairs in the original half-dot accumulation order.
++template<uint Bits>
++inline float head_pairs(device const uint *p,device const half2 *table,
++                        device const half4 *x,uint sub) {
++    float acc=0.0f;
++    for (uint c=sub;c<128u;c+=16u) {
++        const uint pos=(127u-c)*(16u*Bits);
++        const uint word=pos>>5;
++        const uint a=p[word];
++        const uint b=word+1<64*Bits ? p[word+1] : 0u;
++        const uint d=Bits>2 && word+2<64*Bits ? p[word+2] : 0u;
++        // Three-bit blocks alternate between 0 and 16 bits of offset.
++        uint lo=a, hi=b;
++        if (Bits==3 && (pos&16u)) {
++            lo=(a>>16)|(b<<16);
++            hi=(b>>16)|(d<<16);
++        }
++        half hs=0.0h;
++        #pragma unroll
++        for (uint j=0;j<4;++j) {
++            half2 pair[2];
++            #pragma unroll
++            for (uint k=0;k<2;++k) {
++                const uint shift=(14u-4u*j-2u*k)*Bits;
++                const uint u=shift<32u ? lo : hi;
++                const uint v=shift<32u ? hi : d;
++                const uint offset=shift&31u;
++                uint bits=u>>offset;
++                if (offset+(12u+Bits)>32u) bits|=v<<(32u-offset);
++                pair[k]=table[bits&((4096u<<Bits)-1u)];
++            }
++            half4 act=x[c*4+j];
++            if (Bits==4) hs+=dot(half4(pair[0],pair[1]),act);
++            else {
++                hs+=dot(pair[0],act.xy);
++                hs+=dot(pair[1],act.zw);
++            }
++        }
++        acc+=float(hs);
++    }
++    return acc;
++}
++
+ kernel void qwen4_head(device const uchar *packed [[buffer(0)]],
+                        device const uchar *tables [[buffer(1)]],
+                        device const half *rot [[buffer(2)]],
+@@ -99,7 +143,12 @@
+     // M5 specevolve_kernels._ds_vector vs fast_kernels._emit_decode_ch16.
+     float4 acc=0;
+     float v=0;
+-    for (uint c=sub;c<128;c+=lanes) {
++    device const half2 *pairs=(device const half2 *)(tables+67528);
++    device const uint *words=(device const uint *)p;
++    if (lanes==16 && d.bits==2) v=head_pairs<2>(words,pairs,x,sub);
++    else if (lanes==16 && d.bits==3) v=head_pairs<3>(words,pairs+16384,x,sub);
++    else if (lanes==16 && d.bits==4) v=head_pairs<4>(words,pairs+49152,x,sub);
++    else for (uint c=sub;c<128;c+=lanes) {
+         half hs=0;
+         #pragma unroll
+         for (uint j=0;j<4;++j) {
+--- a/qwen4_rotate.metal
++++ b/qwen4_rotate.metal
+@@ -4,6 +4,69 @@
+ // 0abf32d8cfdf runtime_cuda/qwen4/codec.py:unpack_signs_np.
+ inline float packed_sign(device const uchar *bits, uint i) {
+     return (bits[i >> 3] & (1u << (i & 7))) ? 1.0f : -1.0f;
++}
++
++// A thread owns positions tid and tid+256. The low five butterfly
++// stages stay within a SIMD group. Preserve the low-minus-high order.
++template<typename T>
++inline T expert_hadamard32(T x, uint tid) {
++    for (ushort h=1; h<32; h<<=1) {
++        T other=simd_shuffle_xor(x,h);
++        x=(tid & h) ? other-x : x+other;
++    }
++    return x;
++}
++
++template<typename T>
++inline void expert_hadamard512(threadgroup T *buf, uint tid) {
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint h=32; h<512; h<<=1) {
++        uint lo=2*(tid & ~(h-1)) + (tid & (h-1));
++        T a=buf[lo], b=buf[lo+h];
++        buf[lo]=a+b;
++        buf[lo+h]=a-b;
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++}
++
++kernel void qwen4_expert_mid(device const float *src [[buffer(0)]],
++                            device const uchar *slab [[buffer(1)]],
++                            device half *dst [[buffer(2)]],
++                            constant ulong *gu_offsets [[buffer(3)]],
++                            constant ulong *dn_offsets [[buffer(4)]],
++                            uint row [[threadgroup_position_in_grid]],
++                            uint tid [[thread_index_in_threadgroup]]) {
++#pragma clang fp contract(off)
++    threadgroup float2 gu[512];
++    threadgroup float mid[512];
++    const bool rotate=gu_offsets[row]!=~0ul;
++    device const float *input=src+row*1024;
++    device const uchar *dn_signs=slab+dn_offsets[row];
++    if (rotate) {
++        for (uint i=tid; i<512; i+=256)
++            gu[i]=expert_hadamard32(float2(input[i],input[i+512]),tid);
++        expert_hadamard512(gu,tid);
++    }
++    for (uint i=tid; i<512; i+=256) {
++        float gate=input[i], up=input[i+512];
++        if (rotate) {
++            // Last 1024-wide butterfly combines the two transformed halves.
++            device const uchar *signs=slab+gu_offsets[row];
++            float2 pair=gu[i];
++            gate=(pair.x+pair.y)*rsqrt(1024.0f)*packed_sign(signs,i);
++            up=(pair.x-pair.y)*rsqrt(1024.0f)*packed_sign(signs,i+512);
++        }
++        const bfloat x=bfloat(gate);
++        const bfloat e=bfloat(metal::precise::exp(metal::abs(float(x))));
++        const bfloat y=1/(1+e);
++        const bfloat sigmoid=x<0 ? y : 1-y;
++        const bfloat silu=x*sigmoid;
++        const bfloat activated=silu*bfloat(up);
++        mid[i]=expert_hadamard32(float(activated)*packed_sign(dn_signs,i),tid);
++    }
++    expert_hadamard512(mid,tid);
++    for (uint i=tid; i<512; i+=256)
++        dst[row*512+i]=half(mid[i]*rsqrt(512.0f));
+ }
+ 
+ // runtime_mlx/lamq.py:_ROT_SRC, specialized to A=n, p=1, Pm=[1].

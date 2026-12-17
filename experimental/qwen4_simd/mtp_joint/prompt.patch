@@ -1,0 +1,421 @@
+--- a/native_qwen4_attn_block.c
++++ b/native_qwen4_attn_block.c
+@@ -102,5 +102,5 @@
+ }
+
+-extern int q4_hc_block3(native_qwen4_hc_block *,void *,unsigned,int,q4_group *);
++extern int prompt_mix(native_qwen4_hc_block *,void *,unsigned,int,q4_group *,unsigned);
+ int q4_group_prefix(native_qwen4_prefix *p,void *cmd,unsigned layer,
+         unsigned first,unsigned width,q4_group *w) {
+@@ -120,7 +120,7 @@
+     int z=!s->full && (v->in_proj_z.format==NATIVE_QWEN4_SHARED_LM5 || (enable && tiled_format(v->in_proj_z.format,width)));
+     int qkv=!s->full && (v->in_proj_qkv.format==NATIVE_QWEN4_SHARED_LM5 || (enable && tiled_format(v->in_proj_qkv.format,width)));
+-    const int share=w->use3 && width==3;
++    const int share=(w->use3 && width==3) || (w->prompt_hc && (width==7 || width==8));
+     if (!share && !(q || o || z || qkv)) return 0;
+-    if (share && !q4_hc_block3(&s->attn,cmd,layer,0,w)) return -1;
++    if (share && !prompt_mix(&s->attn,cmd,layer,0,w,width)) return -1;
+     // No embedding lookup or PLE on these layers. Each preceding residual
+     // and the attention mixer use private per-position carry buffers.
+@@ -165,5 +165,5 @@
+         if (!mixer(s,cmd,layer,o?w->aux[i]:p->delta,w->result[i],w->hyper[i],w->inj[i])) return -1;
+     }
+-    if (share && !q4_hc_block3(&s->mlp,cmd,layer,1,w)) return -1;
++    if (share && !prompt_mix(&s->mlp,cmd,layer,1,w,width)) return -1;
+     return 1;
+ }
+--- a/native_qwen4_attn_block.h
++++ b/native_qwen4_attn_block.h
+@@ -50,6 +50,6 @@
+     void *x[8],*rotated[8],*raw[8],*aux[8],*core[8];
+     void *hyper[8],*inj[8],*moe[8],*result[8];
+-    void *hc_norm[3],*hc_down[3],*hc_act[3],*hc_up[3],*hc_rot[3];
+-    unsigned use3,hc_blocks,warm_loop,pipelined;
++    void *hc_norm[4],*hc_down[4],*hc_act[4],*hc_up[4],*hc_rot[4];
++    unsigned prompt_hc,tiles3,tiles4,use3,hc_blocks,warm_loop,pipelined;
+     unsigned dispatches,positions,tiles,tokens,rtr,rtr_rows;
+ } q4_group;
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -447,5 +447,20 @@
+     if ((!first || !overlap) && !(s->picks && layer>=(batch?1:3))) {
+         id<MTLCommandBuffer> prefix=[queue commandBuffer];
+-        if (!bulk_prefix(s,(__bridge void *)prefix,tokens,first,width,layer,state,current,router) ||
++        if(layer==1 && s->warm && width>1){
++            extern int prompt_begin(void *,void *,unsigned,unsigned);
++            extern int prompt_record(void *,unsigned,unsigned);
++            extern int prompt_finish(void *,unsigned,unsigned,int);
++            void *raw=(__bridge void *)prefix;
++            unsigned pos=s->position+first;
++            if(!prompt_begin(d->ple,raw,pos,width))return 0;
++            int good=1;
++            for(unsigned i=0;i<width && good;i++){
++                current[i].work=current[0].work;
++                good=bulk_prefix(s,raw,tokens,first+i,1,layer,state+i,current+i,router) &&
++                     prompt_record(d->ple,pos+i,i);
++            }
++            if(!prompt_finish(d->ple,pos,width,good && bulk_fence(prefix)))return 0;
++            fprintf(stderr,"q4prompt_ple %u %u\n",pos,width);
++        } else if (!bulk_prefix(s,(__bridge void *)prefix,tokens,first,width,layer,state,current,router) ||
+             !bulk_fence(prefix) || (layer==1 && !d->finish(d->ple,1))) return 0;
+     }
+@@ -667,4 +682,5 @@
+     work.use3=s->picks && n==3 && getenv("Q4_HC3")!=NULL;
+     work.warm_loop=s->warm && getenv("Q4_WARM_LOOP");
++    work.prompt_hc=work.warm_loop && n==63 && getenv("Q4_PROMPT_TILES");
+     inputs[0][0].work=inputs[1][0].work=&work;
+ #define BULK_GET(dst,len) do { if (!((dst)=q4_take(keep,dev,(len),&cursor,reuse))) return 0; } while (0)
+@@ -692,5 +708,5 @@
+             BULK_GET(inputs[j][i].top,32);
+         }
+-        if (work.use3 && i<3) {
++        if ((work.use3 && i<3) || (work.prompt_hc && i<4)) {
+             BULK_GET(work.hc_norm[i],16384);
+             BULK_GET(work.hc_down[i],512);
+@@ -733,7 +749,9 @@
+     int batch=ok && s->picks && n==3 && getenv("Q4_PLE_GROUP")!=NULL;
+     if (batch && !q4_ple_plan(s->b.ple,s->position,tokens,n)) { ok=0; batch=0; }
++    int prompt=ok && s->warm && n==63 && !s->position && getenv("Q4_PROMPT_TILES");
++    if(prompt && !q4_ple_plan(s->b.ple,0,tokens,n)){ok=0;prompt=0;}
+     unsigned groups=0,advanced=0;
+     for (unsigned l=0;ok && l<40;l++) {
+-        unsigned width=l==1 && !(s->picks && n==3 && getenv("Q4_PLE_RING")) ? 1 : BulkWidth;
++        unsigned width=l==1 && !prompt && !(s->picks && n==3 && getenv("Q4_PLE_RING")) ? 1 : BulkWidth;
+         for (unsigned j=0;ok && j<n;j+=width) @autoreleasepool {
+             unsigned count=n-j<width ? n-j : width;
+@@ -754,4 +772,9 @@
+         s->early_layer=0;
+         ok=0;
++    }
++    if(prompt){
++        int consumed=q4_ple_release(s->b.ple);
++        fprintf(stderr,"q4prompt_read %u %d\n",n,consumed);
++        ok=ok && consumed;
+     }
+     if (batch) {
+@@ -771,4 +794,5 @@
+         fprintf(stderr,"q4rtr %u %u %u %u\n",s->position,n,work.rtr,work.rtr_rows);
+         fprintf(stderr,"q4verify_tile %u %u %u\n",s->position,work.tiles,work.tokens);
++        fprintf(stderr,"q4six %s %u %u\n",getenv("Q4_PROMPT_TILES")?"F":"A",s->position,work.hc_blocks);
+         fprintf(stderr,"q4hc3 %u %u\n",s->position,work.hc_blocks);
+         if (work.hc_blocks!=(work.use3?74u:0u)) return 0;
+@@ -808,4 +832,5 @@
+         }
+     }
++    if (s->warm) fprintf(stderr,"q4prompt_hc %u %u\n",work.tiles4,work.tiles3);
+     if (s->warm) fprintf(stderr,"q4warm_schedule %u %u\n",rows[0].direct,work.pipelined);
+     fprintf(stderr,"q4rtr %u %u %u %u\n",s->position,n,work.rtr,work.rtr_rows);
+--- a/native_qwen4_hc_mix.m
++++ b/native_qwen4_hc_mix.m
+@@ -9,6 +9,6 @@
+ #endif
+
+-enum { NORM, ACTIVATE, FINISH, INJECT, DENSE, SAVE, UPDATE, COUNT };
+-static const unsigned threads[COUNT]={512,256,256,4,256,512,512};
++enum { NORM, ACTIVATE, FINISH, INJECT, DENSE, SAVE, UPDATE, START3, END3, SPIN3, START4, END4, SPIN4, COUNT };
++static const unsigned threads[COUNT]={512,256,256,4,256,512,512,512,256,1024,512,256,1024};
+ struct native_qwen4_hc_mix {
+     __strong id<MTLComputePipelineState> pipe[COUNT];
+@@ -24,8 +24,9 @@
+         MTLCompileOptions *opts=lamq_safe_options(YES);
+         if (!opts) return NULL;
++        text=[text stringByAppendingString:@HC_MIX_SOURCE];
+         NSError *failure=nil;
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
+         NSString *names[]={@"qwen4_hc_mix_norm",@"qwen4_hc_mix_activate",
+-            @"qwen4_hc_mix_finish",@"qwen4_hc_mix_inject",@"qwen4_hc_mix_dense",@"q4_hc_save",@"q4_hc_update"};
++            @"qwen4_hc_mix_finish",@"qwen4_hc_mix_inject",@"qwen4_hc_mix_dense",@"q4_hc_save",@"q4_hc_update",@"hc_start3",@"hc_end3",@"hc_spin3",@"hc_start4",@"hc_end4",@"hc_spin4"};
+         id<MTLComputePipelineState> pipes[COUNT];
+         for (unsigned i=0;i<COUNT;++i) {
+@@ -68,7 +69,7 @@
+     id<MTLDevice> dev=s->pipe[op].device;
+     if (cb.device!=dev) return 0;
+-    const unsigned count=op==UPDATE ? 5 : op==SAVE ? 4 : (op==ACTIVATE || op==INJECT) ? 2 : 3;
+-    id<MTLBuffer> buffers[5];
+-    uint64_t host[5]={0},gpu[5]={0};
++    const unsigned count=op==SPIN4 ? 9 : op>=START4 ? 17 : op==SPIN3 ? 7 : op>=START3 ? 13 : op==UPDATE ? 5 : op==SAVE ? 4 : (op==ACTIVATE || op==INJECT) ? 2 : 3;
++    id<MTLBuffer> buffers[17];
++    uint64_t host[17]={0},gpu[17]={0};
+     for (unsigned i=0;i<count;++i) {
+         id<MTLBuffer> b=(__bridge id<MTLBuffer>)args[i].buffer;
+@@ -91,6 +92,13 @@
+         [enc setBuffer:buffers[i] offset:2*args[i].offset atIndex:i];
+     if (op==DENSE) [enc setBytes:&dense_n length:sizeof(dense_n) atIndex:3];
+-    [enc dispatchThreadgroups:MTLSizeMake(groups,1,1)
+-        threadsPerThreadgroup:MTLSizeMake(threads[op],1,1)];
++    int spin=op==SPIN3 || op==SPIN4;
++    if (spin) {
++        unsigned cfg[]={dense_n&65535u,dense_n>>16};
++        [enc setBytes:cfg length:sizeof cfg atIndex:count];
++    }
++    unsigned rows=op>=START4?4:op>=START3?3:1;
++    unsigned size=spin && (dense_n&65535u)==256 ? 256 : threads[op];
++    [enc dispatchThreadgroups:MTLSizeMake(spin?rows:groups,spin?1:rows,1)
++        threadsPerThreadgroup:MTLSizeMake(size,1,1)];
+     [enc endEncoding];
+     return 1;
+@@ -138,2 +146,43 @@
+         {source,8192,0},{weight,8192,0},{norm,8192,0},{hyper,8192,0}},0);
+ }
++
++#include "native_qwen4_attn_block.h"
++int hc_edges3(native_qwen4_hc_block *b,void *cmd,q4_group *g,int mlp,int finish){
++    binding args[13]={{finish?b->inject_weight:b->weight,finish?32768:8192,0}};
++    for(unsigned i=0;i<3;i++){
++        args[i+1]=(binding){finish?g->hc_norm[i]:(mlp?g->aux[i]:g->moe[i]),finish?8192:2048,0};
++        args[i+4]=(binding){finish?g->hc_up[i]:g->hc_norm[i],8192,0};
++        args[i+7]=(binding){finish?(mlp?g->result[i]:g->x[i]):g->hyper[i],finish?2048:8192,0};
++        args[i+10]=(binding){g->inj[i],4,0};
++    }
++    return encode(b->mix,cmd,finish?END3:START3,finish?9:4,args,0);
++}
++int hc_spin3(native_qwen4_hc_mix *mix,void *cmd,q4_group *g,void *signs,unsigned n,unsigned fmt) {
++    if(n!=256 && n!=8192)return 0;
++    binding args[7]={{signs,fmt?n/2:8,0}};
++    for(unsigned i=0;i<3;i++) {
++        args[i+1]=(binding){n==256?g->hc_down[i]:g->hc_norm[i],n,0};
++        args[i+4]=(binding){g->hc_rot[i],2*n,0};
++    }
++    return encode(mix,cmd,SPIN3,1,args,(fmt<<16)|n);
++}
++
++int hc_edges4(native_qwen4_hc_block *b,void *cmd,q4_group *g,int mlp,int finish){
++    binding args[17]={{finish?b->inject_weight:b->weight,finish?32768:8192,0}};
++    for(unsigned i=0;i<4;i++){
++        args[i+1]=(binding){finish?g->hc_norm[i]:(mlp?g->aux[i]:g->moe[i]),finish?8192:2048,0};
++        args[i+5]=(binding){finish?g->hc_up[i]:g->hc_norm[i],8192,0};
++        args[i+9]=(binding){finish?(mlp?g->result[i]:g->x[i]):g->hyper[i],finish?2048:8192,0};
++        args[i+13]=(binding){g->inj[i],4,0};
++    }
++    return encode(b->mix,cmd,finish?END4:START4,finish?9:4,args,0);
++}
++int hc_spin4(native_qwen4_hc_mix *mix,void *cmd,q4_group *g,void *signs,unsigned n,unsigned fmt) {
++    if(n!=256 && n!=8192)return 0;
++    binding args[9]={{signs,fmt?n/2:8,0}};
++    for(unsigned i=0;i<4;i++) {
++        args[i+1]=(binding){n==256?g->hc_down[i]:g->hc_norm[i],n,0};
++        args[i+5]=(binding){g->hc_rot[i],2*n,0};
++    }
++    return encode(mix,cmd,SPIN4,1,args,(fmt<<16)|n);
++}
+--- a/native_qwen4_hc_project.m
++++ b/native_qwen4_hc_project.m
+@@ -14,5 +14,5 @@
+
+ struct native_qwen4_hc_project {
+-    id<MTLComputePipelineState> rotate,dot,three;
++    id<MTLComputePipelineState> rotate,dot,three,four;
+ };
+ typedef struct {
+@@ -38,9 +38,10 @@
+             return NULL;
+         }
++        text=[text stringByAppendingString:@HC_FOUR_SOURCE];
+         NSError *err=nil;
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&err];
+-        id<MTLComputePipelineState> pipes[3];
+-        for (unsigned i=0;i<3;i++) {
+-            id<MTLFunction> f=[lib newFunctionWithName:i==2 ? @"q4_hc_three" : i ? @"qwen4_hc_project_lane_dot" :
++        id<MTLComputePipelineState> pipes[4];
++        for (unsigned i=0;i<4;i++) {
++            id<MTLFunction> f=[lib newFunctionWithName:i==3 ? @"q4_hc_four" : i==2 ? @"q4_hc_three" : i ? @"qwen4_hc_project_lane_dot" :
+                                                           @"qwen4_hc_project_rotate_1024"];
+             id<MTLComputePipelineState> s=f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+@@ -54,5 +55,5 @@
+         }
+         native_qwen4_hc_project *p=calloc(1,sizeof(*p));
+-        if (p) { p->rotate=pipes[0]; p->dot=pipes[1]; p->three=pipes[2]; }
++        if (p) { p->rotate=pipes[0]; p->dot=pipes[1]; p->three=pipes[2]; p->four=pipes[3]; }
+         return p;
+     }
+@@ -60,5 +61,5 @@
+
+ void native_qwen4_hc_project_destroy(native_qwen4_hc_project *p) {
+-    if (p) { p->rotate=nil; p->dot=nil; p->three=nil; free(p); }
++    if (p) { p->rotate=nil; p->dot=nil; p->three=nil; p->four=nil; free(p); }
+ }
+
+@@ -370,5 +371,7 @@
+ // Scratch is separately allocated by the group owner. The three independent
+ // rotations finish before the dot kernel consumes them in one SIMD group.
+-static int q4_hc_mat3(native_qwen4_hc_project_weights *w,void *cmd,int up,q4_group *g) {
++extern int hc_edges3(native_qwen4_hc_block *,void *,q4_group *,int,int);
++extern int hc_spin3(native_qwen4_hc_mix *,void *,q4_group *,void *,unsigned,unsigned);
++static int q4_hc_mat3(native_qwen4_hc_mix *mix,native_qwen4_hc_project_weights *w,void *cmd,int up,q4_group *g) {
+     id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)cmd;
+     Matrix *a=up ? &w->up : &w->down;
+@@ -379,7 +382,8 @@
+         rot[i]=(__bridge id<MTLBuffer>)g->hc_rot[i];
+         out[i]=(__bridge id<MTLBuffer>)(up?g->hc_up[i]:g->hc_down[i]);
+-        id<MTLBuffer> x=(__bridge id<MTLBuffer>)(up?g->hc_act[i]:g->hc_norm[i]);
++        id<MTLBuffer> x=(__bridge id<MTLBuffer>)(up?(mix?g->hc_down[i]:g->hc_act[i]):g->hc_norm[i]);
+         if (!valid(x,cb.device,cfg[0]) || !valid(rot[i],cb.device,cfg[0]*2) ||
+             !valid(out[i],cb.device,rows)) return 0;
++        if (mix) continue;
+         id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+         if (!e) return 0;
+@@ -392,4 +396,5 @@
+         [e endEncoding];
+     }
++    if (mix && !hc_spin3(mix,cmd,g,(__bridge void *)a->signs,cfg[0],cfg[1])) return 0;
+     id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+     if (!e) return 0;
+@@ -409,12 +414,18 @@
+         !b->raw || !b->inject_weight || b->down_project!=native_qwen4_hc_project_down ||
+         b->up_project!=native_qwen4_hc_project_up || !w->pipes.three) return 0;
+-    for (unsigned i=0;i<3;i++)
++    const int edges=getenv("Q4_PROMPT_TILES")!=NULL;
++    native_qwen4_hc_mix *spin=edges?b->mix:NULL;
++    if(edges) {
++        if(!hc_edges3(b,cmd,g,mlp,0))return 0;
++    } else for (unsigned i=0;i<3;i++)
+         if (!q4_save_update(b->mix,cmd,mlp?g->aux[i]:g->moe[i],b->weight,g->hc_norm[i],
+                             g->hyper[i],g->inj[i])) return 0;
+-    if (!q4_hc_mat3(w,cmd,0,g)) return 0;
+-    for (unsigned i=0;i<3;i++)
++    if (!q4_hc_mat3(spin,w,cmd,0,g)) return 0;
++    if(!spin) for (unsigned i=0;i<3;i++)
+         if (!native_qwen4_hc_mix_activate_encode(b->mix,cmd,g->hc_down[i],g->hc_act[i])) return 0;
+-    if (!q4_hc_mat3(w,cmd,1,g)) return 0;
+-    for (unsigned i=0;i<3;i++) {
++    if (!q4_hc_mat3(spin,w,cmd,1,g)) return 0;
++    if(edges) {
++        if(!hc_edges3(b,cmd,g,mlp,1))return 0;
++    } else for (unsigned i=0;i<3;i++) {
+         void *x=mlp?g->result[i]:g->x[i];
+         if (!native_qwen4_hc_mix_finish_encode(b->mix,cmd,g->hc_norm[i],g->hc_up[i],x) ||
+@@ -426,2 +437,60 @@
+     return 1;
+ }
++extern int hc_edges4(native_qwen4_hc_block *,void *,q4_group *,int,int);
++extern int hc_spin4(native_qwen4_hc_mix *,void *,q4_group *,void *,unsigned,unsigned);
++
++static int mat4(native_qwen4_hc_block *b,void *cmd,int up,q4_group *g) {
++    native_qwen4_hc_project_weights *w=b->project_context;
++    Matrix *a=up ? &w->up : &w->down;
++    unsigned cfg[]={up?256u:8192u,a->fmt};
++    const unsigned rows=up?8192:256;
++    id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)cmd;
++    id<MTLBuffer> rot[4],out[4];
++    for(unsigned i=0;i<4;i++) {
++        rot[i]=(__bridge id<MTLBuffer>)g->hc_rot[i];
++        out[i]=(__bridge id<MTLBuffer>)(up?g->hc_up[i]:g->hc_down[i]);
++        if (!valid(rot[i],cb.device,cfg[0]*2) || !valid(out[i],cb.device,rows))return 0;
++    }
++    if(!hc_spin4(b->mix,cmd,g,(__bridge void *)a->signs,cfg[0],cfg[1]))return 0;
++    id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
++    if(!e)return 0;
++    id<MTLBuffer> bindings[]={rot[0],a->codes,a->scales,a->table,a->post,out[0],
++                              nil,rot[1],rot[2],out[1],out[2],rot[3],out[3]};
++    [e setComputePipelineState:w->pipes.four];
++    for(int i=0;i<13;i++)if(i!=6)[e setBuffer:bindings[i] offset:0 atIndex:i];
++    [e setBytes:cfg length:sizeof cfg atIndex:6];
++    [e dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
++    [e endEncoding];
++    return 1;
++}
++
++// The two tiles use distinct carry buffers. Only the transient HC scratch
++// is recycled, after its last user on the tracked serial command buffer.
++int prompt_mix(native_qwen4_hc_block *b,void *cmd,unsigned layer,int mlp,q4_group *g,unsigned width){
++    if(width==3)return q4_hc_block3(b,cmd,layer,mlp,g);
++    native_qwen4_hc_project_weights *w=b->project_context;
++    if(!g->prompt_hc || (width!=7 && width!=8) || !w || !cmd || layer!=w->layer ||
++       b->down_rows!=256 || !b->raw || !b->inject_weight || !b->mix ||
++       b->down_project!=native_qwen4_hc_project_down ||
++       b->up_project!=native_qwen4_hc_project_up || !w->pipes.four)return 0;
++    for(unsigned first=0;first<width;first+=4){
++        q4_group tile=*g;
++        for(unsigned j=0;j<4 && j+first<width;j++){
++            tile.hyper[j]=g->hyper[first+j];
++            tile.inj[j]=g->inj[first+j];
++            tile.moe[j]=g->moe[first+j];
++            tile.aux[j]=g->aux[first+j];
++            tile.x[j]=g->x[first+j];
++            tile.result[j]=g->result[first+j];
++        }
++        if(width-first==3){
++            if(!q4_hc_block3(b,cmd,layer,mlp,&tile))return 0;
++            ++g->tiles3;
++        }else{
++            if(!hc_edges4(b,cmd,&tile,mlp,0) || !mat4(b,cmd,0,&tile) ||
++               !mat4(b,cmd,1,&tile) || !hc_edges4(b,cmd,&tile,mlp,1))return 0;
++            ++g->tiles4;
++        }
++    }
++    return 1;
++}
+--- a/native_qwen4_ple_conv.m
++++ b/native_qwen4_ple_conv.m
+@@ -16,5 +16,5 @@
+     __strong id<MTLComputePipelineState> pipeline;
+     __strong id<MTLBuffer> history;
+-    uint32_t position,pending;
++    uint32_t position,pending,prompt_width;
+ };
+
+@@ -59,5 +59,5 @@
+     const native_qwen4_ple_conv_weights *w) {
+     if (!s || !command || !w ||
+-        (s->batch ? (s->batch!=(__bridge id<MTLCommandBuffer>)command || s->pending>=3) : s->pending!=0) ||
++        (s->batch ? (s->batch!=(__bridge id<MTLCommandBuffer>)command || s->pending>=(s->prompt_width?s->prompt_width:3)) : s->pending!=0) ||
+         position!=s->position+s->pending ||
+         position==UINT32_MAX) return 0;
+@@ -122,2 +122,19 @@
+
+ #include "conv.inc"
++
++int prompt_conv_start(native_qwen4_ple_conv *s,void *cmd,unsigned pos,unsigned n){
++    if(!s || !cmd || s->batch || s->pending || s->position!=pos ||
++       pos>63 || n>63-pos || (n!=7 && n!=8) || s->prompt_width)return 0;
++    s->prompt_width=n;
++    s->batch=(__bridge id<MTLCommandBuffer>)cmd;
++    return 1;
++}
++int prompt_conv_done(native_qwen4_ple_conv *s,unsigned pos,unsigned n){
++    int valid=s->batch && s->batch.status==MTLCommandBufferStatusCompleted &&
++        s->pending==n && s->position==pos && s->prompt_width==n;
++    if(valid)s->position+=n;
++    s->prompt_width=0;
++    s->pending=0;
++    s->batch=nil;
++    return valid;
++}
+--- a/native_qwen4_ple_runtime.m
++++ b/native_qwen4_ple_runtime.m
+@@ -129,2 +129,35 @@
+     return s && q4_group_release(s->lookup);
+ }
++
++// Known prompt rows require no rollback after success. Keep the rolling
++// token IDs provisional until one tracked GPU command has completed.
++// Any failed prefix retires this context. Never publish partial history.
++extern int prompt_conv_start(native_qwen4_ple_conv *,void *,unsigned,unsigned);
++extern int prompt_conv_done(native_qwen4_ple_conv *,unsigned,unsigned);
++int prompt_begin(void *ctx,void *cmd,unsigned pos,unsigned n){
++    native_qwen4_ple_runtime *s=ctx;
++    if(!s || s->invalid || s->encoded || s->history.pending ||
++       s->history.position!=pos || s->batch || !prompt_conv_start(s->conv,cmd,pos,n))return 0;
++    s->before=s->history;
++    s->batch=1;
++    return 1;
++}
++int prompt_record(void *ctx,unsigned pos,unsigned i){
++    native_qwen4_ple_runtime *s=ctx;
++    if(!s || i>=8 || s->batch!=i+1 || !s->encoded || pos!=s->before.position+i ||
++       !native_qwen4_ple_ids_finish(&s->history,pos,1))return 0;
++    s->encoded=0;
++    ++s->batch;
++    return 1;
++}
++int prompt_finish(void *ctx,unsigned pos,unsigned n,int success){
++    native_qwen4_ple_runtime *s=ctx;
++    int complete=prompt_conv_done(s->conv,pos,n);
++    if(!success || !complete || s->encoded || s->history.pending ||
++       s->batch!=n+1 || s->history.position!=pos+n){
++        s->history=s->before;
++        s->invalid=1;
++    }
++    s->batch=0;
++    return !s->invalid;
++}

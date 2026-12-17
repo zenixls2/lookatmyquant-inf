@@ -1,0 +1,65 @@
+--- a/predict.hpp
++++ b/predict.hpp
+@@ -280,8 +280,7 @@
+         return shared;
+     }
+-    F step(unsigned pos,F embedding,F h,bool features=true){
+-        assert(embedding.size()==2048 && h.size()==8192 && keys.size()+1==pos);
+-        rms(embedding.data(),en.data(),2048);
+-        F e=fe(embedding),next(8192);
++    F step(unsigned pos,const F &e,F h,bool features=true){
++        assert(e.size()==2048 && h.size()==8192 && keys.size()+1==pos);
++        F next(8192);
+         for(int j=0;j<8192;j+=2048)
+             rms(&h[j],&hn[j],2048);
+--- a/decode.cpp
++++ b/decode.cpp
+@@ -4,4 +4,5 @@
+ #include "guarded_worker.h"
+ #include "predict.hpp"
++#include "lamq_projected_cache.hpp"
+ #include <chrono>
+ #include <memory>
+@@ -46,4 +47,15 @@
+     fprintf(stderr,"q4router %s\n",mode);
+     F h(8192),emb(2048),scores(4*Vocab);
++    lamq::ProjectedCache<2048,256> projected;
++    const bool enabled=getenv("Q4_PROJECTED")!=nullptr;
++    unsigned calls=0,hits=0;
++    auto project=[&](uint32_t id){
++        ++calls;
++        hits+=projected.get(id,emb,[&](){
++            assert(embed(model,id,emb.data()));
++            mtp::rms(emb.data(),draft->en.data(),2048);
++            return draft->fe(emb);
++        },enabled);
++    };
+     std::vector<uint16_t> raw(4*8192);
+     uint32_t token=0;
+@@ -64,5 +76,5 @@
+         if(draft){
+             if(t<63){
+-                assert(embed(model,prompt[t+1],emb.data()));
++                project(prompt[t+1]);
+                 draft->step(t+1,emb,h,false);
+             }
+@@ -82,5 +94,5 @@
+         F x=h;
+         for(unsigned i=0;i+1<n;i++){
+-            assert(embed(model,input[i],emb.data()));
++            project(input[i]);
+             x=draft->step(pos+i,emb,x);
+             auto check=draft->final.mix(x);
+@@ -105,5 +117,5 @@
+                 for(unsigned j=0;j<8192;j++) h[j]=mtp::unpack(raw[i*8192+j]);
+                 if(i+1<keep){
+-                    assert(embed(model,picks[i],emb.data()));
++                    project(picks[i]);
+                     draft->step(pos+i+1,emb,h,false);
+                 }
+@@ -117,4 +129,5 @@
+     }
+     fprintf(stderr,"q4served %u %u %u\n",rounds,accepted,offered);
++    fprintf(stderr,"q4projected %d %u %u %zu\n",int(enabled),calls,hits,projected.bytes());
+     assert(close_model(model));
+     assert(fwrite(first.data(),sizeof(float),Vocab,logits)==Vocab && !fclose(logits));

@@ -6,24 +6,25 @@ by the shader generator; do not silently substitute a different kernel source.
 
 ## Tests
 
-Run the synthetic and native wiring suite from the repository root:
+The [test guide](tests/README.md) groups checks by model and subsystem.
+Run the full regression suite from the repository root with the Python
+environment used for the build.
 
 ```sh
-export INKLING_UPSTREAM="$PWD/.deps/lookatmyquant"
-export INKLING_MODEL_PY="$INKLING_UPSTREAM/runtime_mlx/inkling/model.py"
 python -m unittest discover -v
 ```
 
-The checkout defaults to `~/src/lookatmyquant` if the environment
-variables are unset. Check the unittest skip summary. GPU fixture execution is
-explicit, for example `python test_native_target_roots_metal.py --gpu`.
-Do not infer device numerical parity from successful offline compilation.
+Keep C, C++ and Objective-C fixtures beside the Python tests that build
+them. Use the repository root from `tests` for source paths and include
+that directory when compiling fixtures. GPU runs remain opt-in. Keep
+experiment-specific tests beside their experiment.
 
-The export was built and tested on Apple Silicon using Xcode 26.3, with
-74 test invocations (70 passed, four opt-in cases skipped). The local build
-used an explicit `LIBARCHIVE_PREFIX` pointing to an existing libarchive
-installation. A fresh Homebrew installation may instead use the prefix
-shown in the README.
+## Tools and reports
+
+Place new command-line tools in the [directory for their filename prefix](tools/README.md).
+Keep native harnesses beside their drivers and use package imports across
+directories. Put written findings under [docs/reports](docs/reports/README.md)
+by topic and link them from the report index.
 
 ## Changes
 

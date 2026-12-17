@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 
-from export_qwen4_project import INPUTS, REVISION, project_source
+from tools.exporters.export_qwen4_project import INPUTS, REVISION, project_source
 from qwen4_lm5_guard import supervise
 
 ROOT = Path(__file__).resolve().parent

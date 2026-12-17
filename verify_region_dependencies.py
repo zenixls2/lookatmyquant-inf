@@ -1,6 +1,6 @@
 """Whole-visit dependency DAG for rowwise speculative verification.
 
-Consumes the native traversal trace (see test_native_model_schedule.py).
+Consumes the native traversal trace (see tests/inkling/test_native_model_schedule.py).
 Nodes are (token, visit); the final visit includes final depth and head.
 Weights are unit costs: the resulting critical path is a structural bound,
 not an estimate of device throughput.

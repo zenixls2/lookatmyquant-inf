@@ -1,0 +1,49 @@
+#include "lamq_rotation.metalh"
+
+// Transform 32 consecutive values, transpose within a bank-swizzled
+// scratch tile, then finish the column dimension in SIMD registers.
+inline void matrix_rotation(device const bfloat *x,device const char *signs,
+        device half *out,uint mask,uint tid,threadgroup float *buf) {
+#pragma clang fp contract(off)
+    constexpr uint n=Q4_WIDTH;
+    for(uint i=tid;i<n;i+=256){
+        float v=float(x[i])*float(signs[i]);
+        buf[i^((i>>3)&28u)]=lamq_hadamard(v,tid,32u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#if Q4_WIDTH==512
+    uint base=(tid&15u)*32+(tid>>4)*2;
+    uint index=base^((base>>3)&28u);
+    float2 a=lamq_hadamard(*(threadgroup float2 *)(buf+index),tid,16u);
+    half2 value=half2((0.0f+a)*rsqrt(float(n)));
+    for(uint bits=mask;bits;bits&=bits-1)
+        *(device half2 *)(out+ctz(bits)*n+base)=value;
+#else
+    uint base=(tid&31u)*32+(tid>>5)*4;
+    uint index=base^((base>>3)&28u);
+    float4 a=lamq_hadamard(*(threadgroup float4 *)(buf+index),tid,32u);
+    float4 b=lamq_hadamard(*(threadgroup float4 *)(buf+index+1024),tid,32u);
+    float4 lo=a+b,hi=a-b;
+#if Q4_WIDTH==4096
+    float4 c=lamq_hadamard(*(threadgroup float4 *)(buf+index+2048),tid,32u);
+    float4 d=lamq_hadamard(*(threadgroup float4 *)(buf+index+3072),tid,32u);
+    float4 y[4]={lo+(c+d),hi+(c-d),lo-(c+d),hi-(c-d)};
+#else
+    float4 y[2]={lo,hi};
+#endif
+    for(uint i=0;i<n/1024;i++){
+        half4 value=half4((0.0f+y[i])*rsqrt(float(n)));
+        for(uint bits=mask;bits;bits&=bits-1)
+            *(device half4 *)(out+ctz(bits)*n+base+1024*i)=value;
+    }
+#endif
+}
+
+kernel void matrix_one(device const bfloat *x [[buffer(0)]],
+    device const char *signs [[buffer(1)]],device half *out [[buffer(2)]],
+    constant uint *groups [[buffer(3)]],uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float buf[Q4_WIDTH];
+    uint g=groups[row];
+    matrix_rotation(x+(g&255u)*Q4_WIDTH,signs,out,g>>8,tid,buf);
+}

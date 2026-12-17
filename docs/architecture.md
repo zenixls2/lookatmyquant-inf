@@ -39,7 +39,7 @@ larger transforms, sign bits and normalization.
 2. Include the relevant `lamq_*.metalh` file in a thin Metal entry point.
    For instance, `lamq_route_topk<64,4>` takes two keys and two scores per
    lane for a 64-expert, four-winner layer. Each token uses one 32-lane
-   SIMD group for selection. The [compile fixture](../test_lamq_ops.py)
+   SIMD group for selection. The [compile fixture](../tests/shared/test_lamq_ops.py)
    exercises this third geometry without a checkpoint or a new runtime.
 3. Use `lamq_shader_source` for runtime source compilation or include the
    same header directly in a C string initializer. The offline builder
@@ -55,10 +55,10 @@ larger transforms, sign bits and normalization.
    shaders, then compare generated IDs against the model's own reference.
    Keep benchmarks separate for different router weights and cache policies.
 
-Run the CPU and offline Metal tests with `python3 -B test_lamq_ops.py`.
+Run the CPU and offline Metal tests with `python3 -B -m tests.shared.test_lamq_ops`.
 On an idle Apple GPU, add `--gpu` to compare the SIMD and serial selectors
 and exercise both Inkling row schedules. The full Inkling vocabulary fixture
-is available through `python3 -B test_native_target_roots_metal.py --gpu`.
+is available through `python3 -B -m tests.inkling.test_native_target_roots_metal --gpu`.
 
 The shared window reader handles bounded word reads. Specialized trellis
 tiles, complete attention kernels, the Qwen4 verifier and the Inkling loop

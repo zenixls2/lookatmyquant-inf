@@ -6,7 +6,7 @@ import sys
 
 import numpy as np
 
-from eval_native_kv_accuracy import corpus_tokens
+from tools.evaluation.eval_native_kv_accuracy import corpus_tokens
 from verification_reference import ReferenceLogits, fingerprint
 
 

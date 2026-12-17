@@ -12,7 +12,7 @@ import subprocess
 
 import numpy as np
 
-from export_qwen4_project import REVISION
+from tools.exporters.export_qwen4_project import REVISION
 from parity_native_qwen4_cold_encode import MLX
 from parity_native_qwen4_project import require_guard
 

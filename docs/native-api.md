@@ -6,7 +6,7 @@ The owned checkpoint interface is declared in
 C-style interface to Metal objects, callable from Objective-C or
 Objective-C++. Build clients with ARC and link the two checkpoint dylibs,
 Foundation, and Metal. The benchmark in
-[`bench_native_target_checkpoint.m`](../bench_native_target_checkpoint.m)
+[`tools/benchmarks/bench_native_target_checkpoint.m`](../tools/benchmarks/bench_native_target_checkpoint.m)
 is the canonical complete example.
 
 ## Initialization

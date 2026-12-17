@@ -48,7 +48,7 @@ is diagnostic only.
 
 The existing parity manifest covers routed/shared expert work, GDN and several
 projection paths, but no numerical GPU comparison of the integrated full-
-attention operation. `test_native_qwen4_full_attention.py` checks offline
+attention operation. `tests/qwen4/attention/test_native_qwen4_full_attention.py` checks offline
 compilation and encoder bindings only. Full attention is therefore the next
 high-priority numerical isolation target.
 

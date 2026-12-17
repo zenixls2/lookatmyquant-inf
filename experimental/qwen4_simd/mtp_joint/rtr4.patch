@@ -1,0 +1,105 @@
+--- a/native_qwen4_attn_block.c
++++ b/native_qwen4_attn_block.c
+@@ -66,5 +66,7 @@
+ }
+
+-static int tiled_format(unsigned fmt) {
++static int tiled_format(unsigned fmt,unsigned width) {
++    if(fmt==NATIVE_QWEN4_SHARED_RTR4)
++        return getenv(width==3?"Q4_RTR4_VERIFY":"Q4_RTR4_PROMPT")!=NULL;
+     return fmt==NATIVE_QWEN4_SHARED_LM5 || fmt==NATIVE_QWEN4_SHARED_LM6 ||
+            fmt==NATIVE_QWEN4_SHARED_LM8;
+@@ -74,5 +76,5 @@
+         const native_qwen4_attn_projection_view *p,void **x,void **out,
+         unsigned width,q4_group *w) {
+-    if (!tiled_format(p->format) || p->lora_rank!=(out?16u:0u) || p->row_scale)
++    if (!tiled_format(p->format,width) || p->lora_rank!=(out?16u:0u) || p->row_scale)
+         return 0;
+     int lm5=p->format==NATIVE_QWEN4_SHARED_LM5;
+@@ -81,5 +83,5 @@
+         if (t->pack || t->dense) return 0;
+     } else {
+-        unsigned mask=p->format==NATIVE_QWEN4_SHARED_LM6 ? 1024u : 2048u;
++        unsigned mask=p->format==NATIVE_QWEN4_SHARED_RTR4 ? 64u : p->format==NATIVE_QWEN4_SHARED_LM6 ? 1024u : 2048u;
+         if (!t->pack || !t->dense || t->pack->columns!=p->n ||
+             t->pack->total_out!=p->m || t->pack->n_mats!=1 || t->pack->fid_mask!=mask) return 0;
+@@ -95,4 +97,5 @@
+             return 0;
+     if (lm5) { ++w->dispatches; w->positions+=width; }
++    else if(p->format==NATIVE_QWEN4_SHARED_RTR4){++w->rtr;w->rtr_rows+=width;}
+     else { ++w->tiles; w->tokens+=width; }
+     return 1;
+@@ -112,9 +115,9 @@
+     int enable=w->warm_loop || (w->use3 && width==3 && getenv("Q4_TILE3")!=NULL);
+     int q=s->full && (v->q_proj.format==NATIVE_QWEN4_SHARED_LM5 ||
+-                       (enable && tiled_format(v->q_proj.format)));
++                       (enable && tiled_format(v->q_proj.format,width)));
+     const native_qwen4_attn_projection_view *op=s->full ? &v->o_proj : &v->out_proj;
+-    int o=(op->format==NATIVE_QWEN4_SHARED_LM5 || (enable && tiled_format(op->format)));
+-    int z=!s->full && (v->in_proj_z.format==NATIVE_QWEN4_SHARED_LM5 || (enable && tiled_format(v->in_proj_z.format)));
+-    int qkv=!s->full && (v->in_proj_qkv.format==NATIVE_QWEN4_SHARED_LM5 || (enable && tiled_format(v->in_proj_qkv.format)));
++    int o=(op->format==NATIVE_QWEN4_SHARED_LM5 || (enable && tiled_format(op->format,width)));
++    int z=!s->full && (v->in_proj_z.format==NATIVE_QWEN4_SHARED_LM5 || (enable && tiled_format(v->in_proj_z.format,width)));
++    int qkv=!s->full && (v->in_proj_qkv.format==NATIVE_QWEN4_SHARED_LM5 || (enable && tiled_format(v->in_proj_qkv.format,width)));
+     const int share=w->use3 && width==3;
+     if (!share && !(q || o || z || qkv)) return 0;
+--- a/native_qwen4_attn_block.h
++++ b/native_qwen4_attn_block.h
+@@ -52,5 +52,5 @@
+     void *hc_norm[3],*hc_down[3],*hc_act[3],*hc_up[3],*hc_rot[3];
+     unsigned use3,hc_blocks,warm_loop,pipelined;
+-    unsigned dispatches,positions,tiles,tokens;
++    unsigned dispatches,positions,tiles,tokens,rtr,rtr_rows;
+ } q4_group;
+ // 0 means the existing scalar prefix should be used. Failure after any
+--- a/native_qwen4_shared_dense.m
++++ b/native_qwen4_shared_dense.m
+@@ -54,4 +54,9 @@
+             return NULL;
+         }
++        BOOL rtr=formats==64 && rows>512 && !strncmp(source,"// qwen4_attn_v1 ",17);
++        if(rtr){
++            text=[text stringByAppendingFormat:@"\n#define RTR_N %uu\n",columns];
++            text=[text stringByAppendingString:@RTR4_METAL_SOURCE];
++        }
+         NSError *failure=nil;
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
+@@ -68,5 +73,5 @@
+         id<MTLComputePipelineState> loop=nil,prompt=nil;
+         if (!strncmp(source,"// qwen4_attn_v1 ",17) && rows>512 &&
+-            (formats==1024 || formats==2048)) {
++            (formats==1024 || formats==2048 || rtr)) {
+             id<MTLFunction> batch=[lib newFunctionWithName:@"q4_dense_loop"];
+             if (!batch) return NULL;
+@@ -171,5 +176,5 @@
+     void *const inputs[13],unsigned width,void *const x[8],void *const raw[8]) {
+     if (!s || !s->loop || !s->prompt || !command || !inputs || !x || !raw || width<2 || width>8 ||
+-        s->count!=1 || (s->formats!=1024 && s->formats!=2048)) return 0;
++        s->count!=1 || (s->formats!=1024 && s->formats!=2048 && s->formats!=64)) return 0;
+     id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
+     if (cb.device!=s->loop.device || cb.status>MTLCommandBufferStatusEnqueued) return 0;
+@@ -200,8 +205,8 @@
+     if (!enc) return 0;
+     [enc setComputePipelineState:(width==3 ? s->loop : s->prompt)];
+-    for (unsigned i=0;i<3;i++) [enc setBuffer:b[i+1] offset:0 atIndex:i];
++    for (unsigned i=0;i<3;i++) [enc setBuffer:b[(i==2 && s->formats==64)?11:i+1] offset:0 atIndex:i];
+     [enc setBytes:&width length:sizeof(width) atIndex:3];
+     for (unsigned i=0;i<16;i++) [enc setBuffer:b[i+14] offset:0 atIndex:4+i];
+-    [enc dispatchThreadgroups:MTLSizeMake(s->rows/8,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
++    [enc dispatchThreadgroups:(s->formats==64 ? MTLSizeMake(s->rows/16,(width+3)/4,1) : MTLSizeMake(s->rows/8,1,1)) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+     [enc endEncoding];
+     return 1;
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -657,4 +657,5 @@
+         fprintf(stderr,"q4share %u %u %u\n",s->position,rows[0].jobs,rows[0].packets);
+         fprintf(stderr,"q4direct3 %u %u\n",s->position,rows[0].direct);
++        fprintf(stderr,"q4rtr %u %u %u %u\n",s->position,n,work.rtr,work.rtr_rows);
+         fprintf(stderr,"q4verify_tile %u %u %u\n",s->position,work.tiles,work.tokens);
+         fprintf(stderr,"q4hc3 %u %u\n",s->position,work.hc_blocks);
+@@ -696,4 +697,5 @@
+     }
+     if (s->warm) fprintf(stderr,"q4warm_schedule %u %u\n",rows[0].direct,work.pipelined);
++    fprintf(stderr,"q4rtr %u %u %u %u\n",s->position,n,work.rtr,work.rtr_rows);
+     fprintf(stderr,"q4tile dispatches=%u projections=%u\n",work.tiles,work.tokens);
+     fprintf(stderr,"q4group dispatches=%u projections=%u\n",work.dispatches,work.positions);

@@ -1,0 +1,37 @@
+--- a/native_qwen4_gu_input.m
++++ b/native_qwen4_gu_input.m
+@@ -5,4 +5,5 @@
+ #include <stdlib.h>
+ #include "lamq_metal.h"
++#include "lamq_shader_source.h"
+
+ #if !__has_feature(objc_arc)
+@@ -26,12 +27,16 @@
+         if (width==512) opts.preprocessorMacros=@{@"QWEN4_SHARED_DOWN_INPUT":@1};
+         if (width==4096) opts.preprocessorMacros=@{@"QWEN4_ATTN_OUT_INPUT":@1};
++        BOOL fast=getenv("Q4_FAST_ROT")!=NULL;
++        text=[text stringByAppendingString:lamq_shader_source(ROTATION_METAL_SOURCE)];
+         NSError *failure=nil;
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
+         NSString *name=width==512?@"qwen4_shared_down_input":
+                        width==4096?@"qwen4_attn_out_input":@"qwen4_gu_input";
++        if (fast) name=@"matrix_one";
+         id<MTLFunction> fn=[lib newFunctionWithName:name];
+         id<MTLComputePipelineState> pipeline=fn ?
+             [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
+-        if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup<256) {
++        if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup<256 ||
++            (fast && pipeline.threadExecutionWidth!=32)) {
+             if (error && error_bytes)
+                 snprintf(error,error_bytes,"%s",failure.localizedDescription.UTF8String?:
+@@ -40,5 +45,9 @@
+         }
+         native_qwen4_gu_input *s=calloc(1,sizeof(*s));
+-        if (s) { s->pipeline=pipeline; s->width=width; }
++        if (s) {
++            s->pipeline=pipeline;
++            s->width=width;
++            fprintf(stderr,"q4rotation %u %d\n",width,fast);
++        }
+         return s;
+     }

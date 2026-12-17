@@ -16,7 +16,7 @@ Only after the quality workers have released the GPU, use fresh output paths:
 ```sh
 export NATIVE_QWEN4_LM5_T1=1
 ../lookatmyquant/.venv/bin/python run_native_parity.py --gpu results/native-parity-001
-../lookatmyquant/.venv/bin/python bench_qwen4_standalone.py \
+../lookatmyquant/.venv/bin/python tools/benchmarks/bench_qwen4_standalone.py \
   build/qwen4/native_qwen4 models/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB \
   build/qwen4/shaders results/native-screen-001 \
   --parity-dir results/native-parity-001 --first-logits
@@ -51,7 +51,7 @@ For a new guarded replay use a separate dump-enabled build:
 
 ```sh
 python3 -B build_qwen4_native.py --diagnostic-dump --out build/qwen4-replay
-../lookatmyquant/.venv/bin/python diag_qwen4_replay.py build/qwen4-replay \
+../lookatmyquant/.venv/bin/python tools/diagnostics/diag_qwen4_replay.py build/qwen4-replay \
   results/new-expert-replay --capture
 ```
 
@@ -113,11 +113,11 @@ for the B path. After component parity, with the GPU lane free:
 ```sh
 model=models/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB
 py=../lookatmyquant/.venv/bin/python
-$py bench_qwen4_tail.py build/qwen4 "$model" results/native-parity-001 results/tail-short-001
+$py tools/benchmarks/bench_qwen4_tail.py build/qwen4 "$model" results/native-parity-001 results/tail-short-001
 # Only for a positive short screen:
-$py bench_qwen4_tail.py build/qwen4 "$model" results/native-parity-001 results/tail-long-001 \
+$py tools/benchmarks/bench_qwen4_tail.py build/qwen4 "$model" results/native-parity-001 results/tail-long-001 \
   --confirm results/tail-short-001
-$py bench_qwen4_standalone.py build/qwen4/native_qwen4_profile "$model" \
+$py tools/benchmarks/bench_qwen4_standalone.py build/qwen4/native_qwen4_profile "$model" \
   build/qwen4/shaders results/tail-profile-001 --profile --parity-dir results/native-parity-001 \
   2>results/tail-profile-001.log
 ```
@@ -163,10 +163,10 @@ Neither the head projection nor end-to-end decoding is verified here.
 
 ```sh
 QWEN4_SPLIT_MODEL="$PWD/models/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB" \
-python3 -B -m unittest test_native_qwen4_attn_index test_native_qwen4_embed \
-  test_native_qwen4_vocab test_native_qwen4_token_cache test_native_qwen4_gdn_cache \
-  test_native_qwen4_full_attention test_native_qwen4_hc_combine \
-  test_native_qwen4_prefix test_native_qwen4_routed_moe
+python3 -B -m unittest tests.qwen4.attention.test_native_qwen4_attn_index tests.qwen4.layers.test_native_qwen4_embed \
+  tests.qwen4.layers.test_native_qwen4_vocab tests.qwen4.runtime.test_native_qwen4_token_cache tests.qwen4.attention.test_native_qwen4_gdn_cache \
+  tests.qwen4.attention.test_native_qwen4_full_attention tests.qwen4.layers.test_native_qwen4_hc_combine \
+  tests.qwen4.layers.test_native_qwen4_prefix tests.qwen4.experts.test_native_qwen4_routed_moe
 ```
 
 These checks use host mocks, checkpoint metadata and offline shader compilation.
@@ -176,18 +176,18 @@ These are experimental components, not a Qwen4 decoder. Run offline and
 CPU checks from this repository on macOS with the Metal toolchain:
 
 ```sh
-python3 -B -m unittest test_native_qwen4_cold test_native_qwen4_stage test_native_qwen4_lm5
-python3 -B -m unittest test_native_qwen4_routes test_native_qwen4_route_stage test_native_qwen4_route_layout
-python3 -B -m unittest test_native_qwen4_route_project test_native_qwen4_scatter test_native_qwen4_reduce test_native_qwen4_swiglu
-python3 -B -m unittest test_native_qwen4_gu_input test_native_qwen4_cold_encode test_native_qwen4_cold_submit
-QWEN4_UPSTREAM="$HOME/qwen4-upstream-review" python3 -B -m unittest test_native_qwen4_project
-QWEN4_UPSTREAM="$HOME/qwen4-upstream-review" python3 -B -m unittest test_parity_native_qwen4_project
-QWEN4_SPLIT_MODEL="$PWD/models/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB" python3 -B -m unittest test_native_qwen4_index
-QWEN4_SPLIT_MODEL="$PWD/models/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB" python3 -B -m unittest test_native_qwen4_hot_index test_native_qwen4_hot_plan test_native_qwen4_hot_store
-python3 -B -m unittest test_run_native_parity
-python3 -B -m unittest test_native_qwen4_hot_encode test_native_qwen4_moe_submit
-../lookatmyquant/.venv/bin/python -B -m unittest test_qwen4_router_oracle test_qwen4_router_bridge test_parity_native_qwen4_router test_native_qwen4_router_store test_native_qwen4_routed_moe test_qwen4_routed_compare
-../lookatmyquant/.venv/bin/python -B -m unittest test_qwen4_moe_oracle test_parity_native_qwen4_moe test_qwen4_moe_bridge
+python3 -B -m unittest tests.qwen4.experts.test_native_qwen4_cold tests.qwen4.experts.test_native_qwen4_stage tests.qwen4.layers.test_native_qwen4_lm5
+python3 -B -m unittest tests.qwen4.experts.test_native_qwen4_routes tests.qwen4.experts.test_native_qwen4_route_stage tests.qwen4.experts.test_native_qwen4_route_layout
+python3 -B -m unittest tests.qwen4.experts.test_native_qwen4_route_project tests.qwen4.experts.test_native_qwen4_scatter tests.qwen4.experts.test_native_qwen4_reduce tests.qwen4.experts.test_native_qwen4_swiglu
+python3 -B -m unittest tests.qwen4.experts.test_native_qwen4_gu_input tests.qwen4.experts.test_native_qwen4_cold_encode tests.qwen4.experts.test_native_qwen4_cold_submit
+QWEN4_UPSTREAM="$HOME/qwen4-upstream-review" python3 -B -m unittest tests.qwen4.experts.test_native_qwen4_project
+QWEN4_UPSTREAM="$HOME/qwen4-upstream-review" python3 -B -m unittest tests.qwen4.parity.test_parity_native_qwen4_project
+QWEN4_SPLIT_MODEL="$PWD/models/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB" python3 -B -m unittest tests.qwen4.experts.test_native_qwen4_index
+QWEN4_SPLIT_MODEL="$PWD/models/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB" python3 -B -m unittest tests.qwen4.experts.test_native_qwen4_hot_index tests.qwen4.experts.test_native_qwen4_hot_plan tests.qwen4.experts.test_native_qwen4_hot_store
+python3 -B -m unittest tests.runtime.test_run_native_parity
+python3 -B -m unittest tests.qwen4.experts.test_native_qwen4_hot_encode tests.qwen4.experts.test_native_qwen4_moe_submit
+../lookatmyquant/.venv/bin/python -B -m unittest tests.qwen4.parity.test_qwen4_router_oracle tests.qwen4.parity.test_qwen4_router_bridge tests.qwen4.parity.test_parity_native_qwen4_router tests.qwen4.experts.test_native_qwen4_router_store tests.qwen4.experts.test_native_qwen4_routed_moe tests.qwen4.parity.test_qwen4_routed_compare
+../lookatmyquant/.venv/bin/python -B -m unittest tests.qwen4.parity.test_qwen4_moe_oracle tests.qwen4.parity.test_parity_native_qwen4_moe tests.qwen4.parity.test_qwen4_moe_bridge
 ```
 
 The archive reader copies packed bytes with bounded, reusable storage. The
@@ -335,7 +335,7 @@ Summing all nonempty spans including rank-16 corrections, one gate per
 layer and a separate LUT per projection gives 118,239,892 raw bytes;
 the largest layer is 3,409,408 bytes. These are header-derived storage
 sizes, excluding allocator padding, stage packing and execution scratch.
-`python3 -B -m unittest test_native_qwen4_shared_index` checks file ranges,
+`python3 -B -m unittest tests.qwen4.experts.test_native_qwen4_shared_index` checks file ranges,
 formats and rejection of corrupt layouts without loading model payloads.
 
 `native_qwen4_shared_store` keeps the encoded tensors resident and shares
@@ -370,9 +370,9 @@ through drain. Layer 8 needs `NATIVE_QWEN4_LM5_T1=1` and the separate
 propagation; numerical parity and timing still require a guarded device run.
 
 ```sh
-python3 -B -m unittest test_native_qwen4_shared_store test_native_qwen4_shared_chain test_native_qwen4_gu_input
-python3 -B -m unittest test_native_qwen4_shared_linear test_native_qwen4_shared_apply test_native_qwen4_shared_pack test_native_qwen4_shared_post
-python3 -B -m unittest test_native_qwen4_shared_bank test_native_qwen4_shared_nv test_native_qwen4_shared_lm5
+python3 -B -m unittest tests.qwen4.experts.test_native_qwen4_shared_store tests.qwen4.experts.test_native_qwen4_shared_chain tests.qwen4.experts.test_native_qwen4_gu_input
+python3 -B -m unittest tests.qwen4.experts.test_native_qwen4_shared_linear tests.qwen4.experts.test_native_qwen4_shared_apply tests.qwen4.experts.test_native_qwen4_shared_pack tests.qwen4.experts.test_native_qwen4_shared_post
+python3 -B -m unittest tests.qwen4.experts.test_native_qwen4_shared_bank tests.qwen4.experts.test_native_qwen4_shared_nv tests.qwen4.experts.test_native_qwen4_shared_lm5
 ```
 `native_qwen4_shared_runtime_create` owns the bank, specialized pipelines and
 scratch, borrowing a prepared store and consuming fenced LUTs during setup.
@@ -410,9 +410,9 @@ BF16 core. The per-step waits and host copies are for parity only.
 
 ```sh
 QWEN4_SPLIT_MODEL="$PWD/models/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB" \
-python3 -B -m unittest test_native_qwen4_gdn_cache test_native_qwen4_gdn_index \
-  test_native_qwen4_gdn_pre test_native_qwen4_gdn_step test_native_qwen4_gdn_post \
-  test_native_qwen4_shared_runtime test_native_qwen4_routed_moe
+python3 -B -m unittest tests.qwen4.attention.test_native_qwen4_gdn_cache tests.qwen4.attention.test_native_qwen4_gdn_index \
+  tests.qwen4.attention.test_native_qwen4_gdn_pre tests.qwen4.attention.test_native_qwen4_gdn_step tests.qwen4.attention.test_native_qwen4_gdn_post \
+  tests.qwen4.experts.test_native_qwen4_shared_runtime tests.qwen4.experts.test_native_qwen4_routed_moe
 ```
 
 These are offline checks. Full attention, input/output projections, mixers,
@@ -480,7 +480,7 @@ Use the Python environment containing MLX 0.32.5 for the test oracle.
 These commands assume a sibling `lookatmyquant` virtual environment:
 
 ```sh
-QWEN4_UPSTREAM="$HOME/qwen4-upstream-review" ../lookatmyquant/.venv/bin/python -B -m unittest test_parity_native_qwen4_scatter_reduce test_native_qwen4_rotate
+QWEN4_UPSTREAM="$HOME/qwen4-upstream-review" ../lookatmyquant/.venv/bin/python -B -m unittest tests.qwen4.parity.test_parity_native_qwen4_scatter_reduce tests.qwen4.experts.test_native_qwen4_rotate
 ../lookatmyquant/.venv/bin/python parity_native_qwen4_scatter_reduce.py --gpu \
   "$HOME/qwen4-upstream-review" results/scatter-reduce-001
 ```
@@ -515,7 +515,7 @@ start with already rotated inputs. The synthetic cases include repeated
 tokens, sparse jobs and untouched FP16 output tails.
 
 ```sh
-QWEN4_UPSTREAM="$HOME/qwen4-upstream-review" ../lookatmyquant/.venv/bin/python -B -m unittest test_parity_native_qwen4_gu_input test_native_qwen4_gu_input
+QWEN4_UPSTREAM="$HOME/qwen4-upstream-review" ../lookatmyquant/.venv/bin/python -B -m unittest tests.qwen4.parity.test_parity_native_qwen4_gu_input tests.qwen4.experts.test_native_qwen4_gu_input
 # Device check only when the GPU lane is free:
 ../lookatmyquant/.venv/bin/python parity_native_qwen4_gu_input.py --gpu \
   "$HOME/qwen4-upstream-review" results/gu-input-001
@@ -559,7 +559,7 @@ rows as well as the active job; the eight-job case permutes scatter order.
 
 ```sh
 QWEN4_UPSTREAM="$HOME/qwen4-upstream-review" QWEN4_PROJECT_FIXTURES="$HOME/kv-cache-validation/qwen4-project" \
-  ../lookatmyquant/.venv/bin/python -B -m unittest test_parity_native_qwen4_cold_encode
+  ../lookatmyquant/.venv/bin/python -B -m unittest tests.qwen4.parity.test_parity_native_qwen4_cold_encode
 # Device check only when the GPU lane is free:
 ../lookatmyquant/.venv/bin/python parity_native_qwen4_cold_encode.py --gpu \
   "$HOME/qwen4-upstream-review" results/cold-chain-001
@@ -584,7 +584,7 @@ enforce an OS-level cap.
 immutable attention view per layer from `native_qwen4_attn_store` (904,891,776
 bytes for 130 projections including deduplicated LUTs and full-attention norms).
 Count separate DenseStage packs, pipelines and scratch in addition. Use
-`native_qwen4_attn_pack_create` and `export_qwen4_shared.py --attn-rows M
+`native_qwen4_attn_pack_create` and `tools/exporters/export_qwen4_shared.py --attn-rows M
 --columns N --fids ID` for each non-LM5 projection. LM5 consumes its own
 raw codes. The output projection needs a 4096-wide input rotation.
 
@@ -633,10 +633,10 @@ Offline checks from this directory's parent:
 
 ```sh
 QWEN4_SPLIT_MODEL=$PWD/models/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB \
-  ../kv-cache-lab/.venv/bin/python -B -m unittest test_native_qwen4_decode \
-  test_native_qwen4_workspace test_native_qwen4_ple_runtime test_native_qwen4_ple_ids \
-  test_native_qwen4_ple_lookup test_native_qwen4_ple_project test_native_qwen4_ple_conv \
-  test_native_qwen4_attn_bank test_native_qwen4_gdn_store test_native_qwen4_token_cache
+  ../kv-cache-lab/.venv/bin/python -B -m unittest tests.qwen4.runtime.test_native_qwen4_decode \
+  tests.qwen4.runtime.test_native_qwen4_workspace tests.qwen4.layers.test_native_qwen4_ple_runtime tests.qwen4.layers.test_native_qwen4_ple_ids \
+  tests.qwen4.layers.test_native_qwen4_ple_lookup tests.qwen4.layers.test_native_qwen4_ple_project tests.qwen4.layers.test_native_qwen4_ple_conv \
+  tests.qwen4.attention.test_native_qwen4_attn_bank tests.qwen4.attention.test_native_qwen4_gdn_store tests.qwen4.runtime.test_native_qwen4_token_cache
 ```
 
 Failure injection covers each routed layer, tail encoding, failed command,

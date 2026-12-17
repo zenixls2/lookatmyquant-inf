@@ -1,0 +1,65 @@
+inline float activate3(bfloat value){
+    bfloat x=bfloat(float(value)*0.25f);
+    return float(bfloat(float(x)*float(hc_sigmoid(x))));
+}
+// TILE
+kernel void hc_startWIDTH(device const bfloat *weight [[buffer(0)]], START_ARGS,
+    uint2 group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+    uint t=group.y,i=group.x*512+tid;
+    START_BIND
+    threadgroup float partial[17];
+    float v[4];
+    float gain=float(inj[group.x]);
+    for(uint k=0;k<4;k++) {
+        uint j=4*i+k;
+        bfloat update=bfloat(float(delta[j%2048])*gain);
+        v[k]=float(bfloat(float(hyper[j])+float(update)));
+    }
+    q4_save_norm(v,weight,norm,hyper,partial,tid,i,sg,lane);
+}
+
+// The last group computes four injection coefficients. It reads only
+// the norm and weights, independent of the eight mixed output groups.
+kernel void hc_endWIDTH(device const bfloat *weight [[buffer(0)]], END_ARGS,
+    uint2 group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+    uint t=group.y;
+    END_BIND
+    threadgroup float partial[8][4];
+    if(group.x<8) {
+        uint i=group.x*256+tid;
+        bfloat sum=bfloat(0.0f);
+        for(uint j=i;j<8192;j+=2048){
+            bfloat term=bfloat(float(hc_sigmoid(up[j]))*float(norm[j]));
+            sum=bfloat(float(term)+float(sum));
+        }
+        mixed[i]=bfloat(float(sum)*0.25f);
+        return;
+    }
+    float acc[4]={};
+    for(uint k=4*tid;k<8192;k+=1024)
+        for(uint r=0;r<4;r++)
+            for(uint j=0;j<4;j++)
+                acc[r]+=float(weight[r*8192+k+j])*float(norm[k+j]);
+    for(uint r=0;r<4;r++)
+        for(ushort d=16;d;d>>=1)
+            acc[r]+=simd_shuffle_down(acc[r],d);
+    if(!lane)for(uint r=0;r<4;r++)partial[sg][r]=acc[r];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(!tid) {
+        for(uint s=1;s<8;s++)for(uint r=0;r<4;r++)acc[r]+=partial[s][r];
+        for(uint r=0;r<4;r++){
+            bfloat raw=bfloat(acc[r]);
+            bfloat x=bfloat(float(raw)*0.25f);
+            inj[r]=bfloat(2.0f*float(hc_sigmoid(x)));
+        }
+    }
+}
+
+kernel void hc_spinWIDTH(device const char *signs [[buffer(0)]], ROT_ARGS,
+    constant uint2 &config [[buffer(CONFIG_SLOT)]],uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    ROT_BIND
+    ROT_BODY
+}

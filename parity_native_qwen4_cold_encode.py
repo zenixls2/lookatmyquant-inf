@@ -19,7 +19,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 
-from export_qwen4_project import factory, INPUTS, project_source, REVISION
+from tools.exporters.export_qwen4_project import factory, INPUTS, project_source, REVISION
 from parity_native_qwen4_project import (ROOT, SHAPES, interrupted, read, require_guard,
                                          validate, validate_bridge)
 from qwen4_lm5_guard import supervise

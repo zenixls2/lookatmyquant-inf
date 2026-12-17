@@ -12,7 +12,7 @@ Markov conditioning and vocabulary picks. Original BF16 checkpoint weights
 remain immutable.
 
 ```sh
-python bench_native_target_checkpoint.py --build-dir build --skip-build \
+python tools/benchmarks/bench_native_target_checkpoint.py --build-dir build --skip-build \
     --checkpoint "$CHECKPOINT" --reference /path/to/shared-reference.json \
     --preset 128 --width 8 --dspark-checkpoint /path/to/intuit-dspark \
     --kernel-config native_kernel_speculative_config.json \
@@ -20,8 +20,8 @@ python bench_native_target_checkpoint.py --build-dir build --skip-build \
 ```
 
 The optional Core ML backend uses native Objective-C Core ML calls;
-Python is used only to export the model. See `export_dspark_coreml.py`,
-`export_dspark_shortlist.py`, and `export_dspark_markov.py` for CLI options.
+Python is used only to export the model. See `tools/exporters/export_dspark_coreml.py`,
+`tools/exporters/export_dspark_shortlist.py`, and `tools/exporters/export_dspark_markov.py` for CLI options.
 The benchmark accepts `--dspark-coreml-backbone`, `--dspark-coreml-capacity`,
 and `--dspark-coreml-markov`. These paths require compatible exported
 models and are experimental. A Core ML device selection does not prove
@@ -33,7 +33,7 @@ The native implementation supports Inco's compatible DFlash2 checkpoint
 with BF16 and group-64 affine Q4 Metal draft projections.
 
 ```sh
-python bench_native_target_checkpoint.py --build-dir build --skip-build \
+python tools/benchmarks/bench_native_target_checkpoint.py --build-dir build --skip-build \
     --checkpoint "$CHECKPOINT" --reference /path/to/shared-reference.json \
     --preset 128 --width 8 --dflash2-checkpoint /path/to/inco-dflash2 \
     --dflash2-backend metal-q4 \

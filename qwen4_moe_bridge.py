@@ -10,7 +10,7 @@ import sys
 
 import numpy as np
 
-from export_qwen4_project import project_source
+from tools.exporters.export_qwen4_project import project_source
 from parity_native_qwen4_project import ROOT, read, require_guard
 from qwen4_moe_oracle import META
 

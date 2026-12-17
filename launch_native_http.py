@@ -3,7 +3,7 @@ import argparse
 import os
 from pathlib import Path
 
-from bench_native_target_checkpoint import DEFAULT_KERNEL_CONFIG
+from tools.benchmarks.bench_native_target_checkpoint import DEFAULT_KERNEL_CONFIG
 from build_native_target_checkpoint import DEFAULT_CHECKPOINT
 
 

@@ -7,7 +7,7 @@ promising changes). Record GPU frequency and AC power where available.
 
 ```sh
 mkdir -p results
-python bench_native_target_checkpoint.py --build-dir build --skip-build \
+python tools/benchmarks/bench_native_target_checkpoint.py --build-dir build --skip-build \
     --checkpoint "$CHECKPOINT" --kernel-config native_kernel_config.json \
     --preset 128 --output results/short.json
 ```
@@ -65,12 +65,12 @@ python build_reference_logits.py --upstream .deps/lookatmyquant \
 With a witnessed reference directory and matched accepted report:
 
 ```sh
-python bench_native_target_checkpoint.py --build-dir build --skip-build \
+python tools/benchmarks/bench_native_target_checkpoint.py --build-dir build --skip-build \
     --checkpoint "$CHECKPOINT" --kernel-config native_kernel_config.json \
     --reference-cache /path/to/reference --mode teacher --tokens 1088 \
     --context 1152 --full-logits results/candidate.npy \
     --output results/candidate.json
-python eval_standalone_logits.py --report results/candidate.json \
+python tools/evaluation/eval_standalone_logits.py --report results/candidate.json \
     --logits results/candidate.npy --reference-cache /path/to/reference \
     --accepted-report /path/to/accepted.json --output results/quality.json
 ```
@@ -86,7 +86,7 @@ absolute gates on the complete corpus and refuses to overwrite an existing
 baseline. Cumulative comparison is unavailable for that first run; keep
 the resulting report immutable and use it for all later candidates.
 
-The historical `eval_native_kv_accuracy.py` and
-`eval_native_upstream_accuracy.py` commands require an external older
+The historical `tools/evaluation/eval_native_kv_accuracy.py` and
+`tools/evaluation/eval_native_upstream_accuracy.py` commands require an external older
 MLX-backed native API library. Use the standalone reference and logits
 commands above for this repository's owned Metal runtime.

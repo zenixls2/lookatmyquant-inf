@@ -9,8 +9,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from export_qwen4_project import project_source
-from export_qwen4_shared import attn_source, shared_source
+from tools.exporters.export_qwen4_project import project_source
+from tools.exporters.export_qwen4_shared import attn_source, shared_source
 
 
 ROOT = Path(__file__).resolve().parent

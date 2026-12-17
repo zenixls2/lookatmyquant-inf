@@ -7,10 +7,10 @@ import subprocess
 
 import numpy as np
 
-from bench_native_target_checkpoint import benchmark_environment
+from tools.benchmarks.bench_native_target_checkpoint import benchmark_environment
 from build_native_target_checkpoint import DEFAULT_CHECKPOINT
 from compare_ssd_actual_query_ranked import compare
-from eval_standalone_logits import evaluate
+from tools.evaluation.eval_standalone_logits import evaluate
 from verification_reference import ReferenceLogits
 
 

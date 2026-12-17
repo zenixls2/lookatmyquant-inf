@@ -17,7 +17,7 @@ DEFAULT_CHECKPOINT = (
 def build(directory, upstream):
     prefix = Path(os.environ.get("LIBARCHIVE_PREFIX", "/opt/homebrew/opt/libarchive"))
     flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "json-c"], text=True).split()
-    common = ["clang", *compiler_flags(), "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DTENSOR_LIBRARY",
+    common = ["clang", "-I", str(ROOT), *compiler_flags(), "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DTENSOR_LIBRARY",
               "-I" + str(prefix / "include"), "-I" + str(directory)]
     host = [str(ROOT / name) for name in SOURCES if name != "model_memory_probe.c"]
     link = ["-L" + str(prefix / "lib"), "-Wl,-rpath," + str(prefix / "lib"), "-larchive", *flags]
@@ -34,15 +34,15 @@ def build(directory, upstream):
                     *[str(ROOT / name) for name in METAL_SOURCES], *host, *link,
                     "-framework", "Foundation", "-framework", "Metal", "-o", str(library)], check=True)
     fixture = directory / "layer-checkpoint"
-    subprocess.run([*common, plan, str(ROOT / "test_native_decoder_layer_checkpoint.c"),
+    subprocess.run([*common, plan, str(ROOT / "tests/inkling/test_native_decoder_layer_checkpoint.c"),
                     *host, *link, "-o", str(fixture)], check=True)
     prepare = directory / "layer-checkpoint-metal"
-    subprocess.run([*common, "-fobjc-arc", str(ROOT / "test_native_decoder_layer_checkpoint_metal.m"),
+    subprocess.run([*common, "-fobjc-arc", str(ROOT / "tests/inkling/test_native_decoder_layer_checkpoint_metal.m"),
                     str(library), *flags, "-framework", "Foundation", "-framework", "Metal",
                     "-o", str(prepare)], check=True)
     model_fixture = directory / "model-checkpoint"
     subprocess.run([*common, plan, str(ROOT / "native_model_checkpoint.c"),
-                    str(ROOT / "test_native_model_checkpoint.c"),
+                    str(ROOT / "tests/inkling/test_native_model_checkpoint.c"),
                     *[str(ROOT / name) for name in ("native_model_schedule.c", "native_inference_cache.c", "kv_slab.c", "array_layout.c")],
                     *host, *link, "-o", str(model_fixture)], check=True)
     visit = directory / "layer-visit-checkpoint"
@@ -50,7 +50,7 @@ def build(directory, upstream):
               "native_gqa_reference.c", "native_norm_reference.c", "message_gate_forward.c",
               "block_attention_residual.c", "packed_moe_forward.c", "packed_expert_forward.c",
               "moe_router_forward.c")
-    subprocess.run([*common, "-fobjc-arc", str(ROOT / "test_native_layer_visit_checkpoint.m"),
+    subprocess.run([*common, "-fobjc-arc", str(ROOT / "tests/inkling/test_native_layer_visit_checkpoint.m"),
                     *[str(ROOT / name) for name in oracle], str(library), *flags,
                     "-framework", "Foundation", "-framework", "Metal", "-o", str(visit)], check=True)
     return library, fixture

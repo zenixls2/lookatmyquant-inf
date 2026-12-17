@@ -1,5 +1,8 @@
-"""Exercise the MTP loopback protocol without weights or a GPU."""
+"""Exercise the MTP loopback protocol and cache without weights or a GPU."""
 import json
+from pathlib import Path
+import subprocess
+import tempfile
 import struct
 import time
 import unittest
@@ -15,6 +18,29 @@ class Reply(list):
 
 def stream(tokens):
     return Reply(b'data: '+json.dumps(row).encode()+b'\n' for row in tokens)
+
+
+class ProjectedCacheTest(unittest.TestCase):
+    def test_optional_build(self):
+        import build_mtp_compact as compact
+        expected = {str(p.relative_to(compact.ROOT))
+                    for p in (compact.CACHE_PATCH, compact.CACHE_HEADER)}
+        self.assertEqual(set(compact.inputs(True)) - set(compact.inputs()), expected)
+        with tempfile.TemporaryDirectory() as tmp:
+            for enabled in (False, True):
+                src = Path(tmp)/str(enabled)
+                compact.prepare(src, enabled)
+                self.assertEqual((src/compact.CACHE_HEADER.name).exists(), enabled)
+                self.assertEqual('Q4_PROJECTED' in (src/'decode.cpp').read_text(), enabled)
+
+    def test_bf16_storage(self):
+        from build_port import ROOT
+        with tempfile.TemporaryDirectory() as tmp:
+            check = Path(tmp)/'check'
+            subprocess.run(['clang++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+                            '-I', ROOT, ROOT/'tests/shared/test_lamq_projected_cache.cpp',
+                            '-o', check], check=True)
+            subprocess.run([check], check=True)
 
 
 class ProtocolTest(unittest.TestCase):

@@ -19,7 +19,7 @@ import sys
 import tempfile
 from types import FunctionType
 
-from export_qwen4_project import REVISION
+from tools.exporters.export_qwen4_project import REVISION
 from parity_native_qwen4_cold_encode import META, MLX
 from parity_native_qwen4_project import read, require_guard
 

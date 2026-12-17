@@ -76,7 +76,7 @@ number of pages consumed by `stream_all`**.
 Copy `native_runtime_prefetch_config.json`, replace the example directory, then:
 
 ```sh
-python3 bench_native_target_checkpoint.py --build-dir build/native --skip-build \
+python3 tools/benchmarks/bench_native_target_checkpoint.py --build-dir build/native --skip-build \
   --reference reference.json --preset 128 --width 8 \
   --dspark-checkpoint /path/to/Inkling-2-Mini-dspark \
   --runtime-config my-prefetch.json --output prefetch-report.json
@@ -96,7 +96,7 @@ policy selection with conflicting legacy SSD experiment CLI flags.
 Copy `native_runtime_stream_config.json` and replace its example directory:
 
 ```sh
-python3 bench_native_target_checkpoint.py --build-dir build/native --skip-build \
+python3 tools/benchmarks/bench_native_target_checkpoint.py --build-dir build/native --skip-build \
   --reference reference.json --preset 128 --width 8 \
   --dspark-checkpoint /path/to/Inkling-2-Mini-dspark \
   --runtime-config my-stream.json --output stream-report.json
@@ -146,11 +146,11 @@ benchmark/API, not the serial HTTP backend.
   frozen-query replay, strict comparison and qualification tools.
 
 Research records preserve the distinction between lab evidence and this public
-build: [window/feature experiments](../SPECULATIVE_SSD_PREFETCH.md),
-[streaming](../NATIVE_SSD_ADAPTIVE.md),
-[fixed ranked quality failures](../NATIVE_SSD_RANKED_QUALITY_DIAGNOSIS.md),
-[split ownership](../NATIVE_SSD_SPLIT_READINESS.md), and
-[MiniMax comparison](../MFLASHKV_ENGINEERING_COMPARISON.md).
+build: [window/feature experiments](reports/ssd/SPECULATIVE_SSD_PREFETCH.md),
+[streaming](reports/ssd/NATIVE_SSD_ADAPTIVE.md),
+[fixed ranked quality failures](reports/ssd/NATIVE_SSD_RANKED_QUALITY_DIAGNOSIS.md),
+[split ownership](reports/ssd/NATIVE_SSD_SPLIT_READINESS.md), and
+[MiniMax comparison](reports/ssd/MFLASHKV_ENGINEERING_COMPARISON.md).
 Paths under `~/kv-cache-validation` in those records are local lab artifacts,
 not bundled datasets or public benchmark results.
 

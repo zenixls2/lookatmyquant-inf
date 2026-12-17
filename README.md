@@ -15,6 +15,8 @@ serve both Inkling and the experimental Qwen4 decoder. They cover gate
 projection, expert selection, activation, expert mixing, packed weight reads
 and greedy token selection.
 
+See the [test guide](tests/README.md) for regression suites and opt-in GPU checks.
+
 ## Features
 
 - Native packed projections, mixture-of-experts, convolution, attention, and
@@ -183,7 +185,7 @@ Quality at the full 12,800-token capacity remains experimental. See
 
 ```sh
 mkdir -p results
-python bench_native_target_checkpoint.py \
+python tools/benchmarks/bench_native_target_checkpoint.py \
     --build-dir=build --skip-build \
     --checkpoint="$CHECKPOINT" \
     --kernel-config=native_kernel_config.json \
@@ -215,7 +217,9 @@ failed the top-1 agreement gate at longer contexts.
 - [Native Metal API integration](docs/native-api.md)
 - [Building, testing and contributing](CONTRIBUTING.md)
 - [Serving and memory configuration](docs/serving.md)
+- [Developer tools](tools/README.md) and [regression tests](tests/README.md)
 - [Benchmarking and quality gates](docs/validation.md)
+- [Engineering reports](docs/reports/README.md)
 - [Speculative draft models](docs/drafters.md)
 - [Research results and limitations](docs/research.md)
 

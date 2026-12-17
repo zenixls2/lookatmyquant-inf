@@ -19,7 +19,7 @@ def build(directory, upstream, http=False):
     model, _ = build_model(directory, upstream)
     prefix = Path(os.environ.get("LIBARCHIVE_PREFIX", "/opt/homebrew/opt/libarchive"))
     flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "json-c"], text=True).split()
-    common = ["clang", *compiler_flags(), "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DTENSOR_LIBRARY",
+    common = ["clang", "-I", str(ROOT), *compiler_flags(), "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DTENSOR_LIBRARY",
               "-I" + str(prefix / "include")]
     link = ["-L" + str(prefix / "lib"), "-Wl,-rpath," + str(prefix / "lib"), "-larchive", *flags]
     library = directory / "libnative_target_checkpoint.dylib"
@@ -30,17 +30,17 @@ def build(directory, upstream, http=False):
                     *[str(ROOT / name) for name in sources], str(model), *link,
                     *framework, "-o", str(library)], check=True)
     cpu = directory / "target-checkpoint-cpu"
-    host = ("native_target_checkpoint_plan.c", "test_native_target_checkpoint.c",
+    host = ("native_target_checkpoint_plan.c", "tests/inkling/test_native_target_checkpoint.c",
             "embed_init.c", "head_init.c", "embed_forward.c", "head_forward.c",
             "tensor_init.c", "tensor_bytes.c", "tensor_numeric.c", "tensor_store.c",
             "extract_npy.c", "checkpoint_json.c")
     subprocess.run([*common, *[str(ROOT / name) for name in host], *link,
                     "-o", str(cpu)], check=True)
     fixture = directory / "target-checkpoint-metal"
-    subprocess.run([*common, "-fobjc-arc", str(ROOT / "test_native_target_checkpoint_metal.m"),
+    subprocess.run([*common, "-fobjc-arc", str(ROOT / "tests/inkling/test_native_target_checkpoint_metal.m"),
                     str(library), str(model), *framework, *flags, "-o", str(fixture)], check=True)
     dspark, _ = build_dspark(directory)
-    subprocess.run([*common, "-DACCELERATE_NEW_LAPACK", "-DDFLASH2_METAL", "-fobjc-arc", str(ROOT / "bench_native_target_checkpoint.m"),
+    subprocess.run([*common, "-DACCELERATE_NEW_LAPACK", "-DDFLASH2_METAL", "-fobjc-arc", str(ROOT / "tools/benchmarks/bench_native_target_checkpoint.m"),
                     str(ROOT / "native_dflash2.c"), str(ROOT / "native_dflash2_metal.m"), str(ROOT / "native_dflash2_quant.c"), str(ROOT / "native_norm_reference.c"), str(ROOT / "native_draft_worker.c"),
                     str(library), str(model), str(dspark), *framework, "-framework", "Accelerate", *flags,
                     "-o", str(directory / "bench-native-target-checkpoint")], check=True)

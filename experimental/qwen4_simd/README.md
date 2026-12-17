@@ -72,7 +72,7 @@ rtk proxy python3 -B experimental/qwen4_simd/run_port.py --build "$BUILD" --prom
 The same option works with `run_mtp.py` and `run_mtp_warm.py`, including
 `--joint`. It selects the target model at launch. The serial result
 (`output.json`) and streaming result (`result.json`) record `router_mode`.
-For the separate `bench_qwen4_standalone.py` parity screen in fast mode,
+For the separate `tools/benchmarks/bench_qwen4_standalone.py` parity screen in fast mode,
 supply `--fast-reference` with an independent native fast result containing
 the prompt, output IDs and router mode. Keep stock and fast references separate.
 
@@ -680,8 +680,31 @@ times before selecting a mode.
 Run the CPU numerical tests on a supported Mac from the repository root.
 
 ```sh
-rtk proxy xcrun clang++ -std=c++17 -O3 -fblocks -Wall -Wextra -Werror -fsanitize=undefined,bounds -fno-sanitize-recover=all test_lamq_compact.cpp -o "$TMPDIR/lamq-compact-test"
+rtk proxy xcrun clang++ -std=c++17 -O3 -fblocks -Wall -Wextra -Werror -I. -fsanitize=undefined,bounds -fno-sanitize-recover=all tests/shared/test_lamq_compact.cpp -o "$TMPDIR/lamq-compact-test"
 rtk proxy "$TMPDIR/lamq-compact-test"
+```
+
+### Optional predictor embedding cache
+
+Add `--projected` to the compact build command to include the
+[shared cache](../../lamq_projected_cache.hpp). Set `Q4_PROJECTED=1`
+for the run command to activate it. Leave the variable unset for
+the control. Both settings support the FP32 and compact workers.
+
+Each request starts empty. On a token ID hit the predictor can skip
+the Metal embedding fetch, RMS normalization and embedding matrix
+multiply. Each vector is stored only if every FP32 value is exactly
+representable in BF16. Hidden projections, attention positions and
+KV repair remain separate for each occurrence. The first 256 distinct
+eligible tokens consume at most 1 MiB of vector storage plus map
+metadata. At capacity, misses use the original computation.
+
+The worker logs `q4projected` followed by the enable flag, total lookups,
+hits and retained vector bytes. Run the cache test from the repository root.
+
+```sh
+rtk proxy xcrun clang++ -std=c++17 -O3 -Wall -Wextra -Werror -I. -fsanitize=undefined,bounds -fno-sanitize-recover=all tests/shared/test_lamq_projected_cache.cpp -o "$TMPDIR/lamq-projection-test"
+rtk proxy "$TMPDIR/lamq-projection-test"
 ```
 
 ### Optional three-row PLE verification
@@ -719,3 +742,143 @@ layer three averaged 1,193 ms serially and 637 ms with overlap across
 rates overlapped. These results are preliminary. The first 128 code
 score records matched the archived stock run bitwise. Corpus qualification
 and a repeatable throughput gain remain open.
+
+### RTR4 attention tiles
+
+The optional `--rtr4` build adds two Metal kernels for the 24 eligible
+four-bit trellis attention matrices in layers 2 through 38. Each group
+stages the 8 KiB lookup table once and reuses decoded weights across three
+verification rows or four prompt rows. The original attention algorithm,
+BF16 KV state and router remain in use. The build embeds the Metal template
+in the host library. The packed manifest records the template and patch
+hashes. Existing packed builds use their original scalar RTR4 path.
+
+Start with a joint warm build. Use separate fresh directories for the
+export and each measurement. These examples keep the PLE ring and
+concurrent reads enabled on both arms. Unset both RTR4 switches for
+the control. Setting a switch to zero still enables it.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_mtp_packed.py --base "$WARM_BUILD" --out "$TILED_BUILD" --ple-ring --rtr4
+rtk proxy env -u Q4_RTR4_VERIFY -u Q4_RTR4_PROMPT Q4_PLE_RING=1 Q4_PLE_GROUP=1 python3 -B experimental/qwen4_simd/run_mtp_warm.py --build "$TILED_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$SCALAR_OUTPUT" --gpu --joint --router-mode stock
+rtk proxy env Q4_RTR4_VERIFY=1 Q4_RTR4_PROMPT=1 Q4_PLE_RING=1 Q4_PLE_GROUP=1 python3 -B experimental/qwen4_simd/run_mtp_warm.py --build "$TILED_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$TILED_OUTPUT" --gpu --joint --router-mode stock
+rtk proxy python3 -B experimental/qwen4_simd/check_mtp_rtr4.py --base "$WARM_BUILD" --build "$TILED_BUILD" --reference "$SCALAR_OUTPUT" --candidate "$TILED_OUTPUT" --verify --prompt
+```
+
+To isolate verification, unset Q4_RTR4_PROMPT and omit `--prompt` from
+the checker. For prompt-only runs unset Q4_RTR4_VERIFY and omit
+`--verify`. The checker expects 192 prompt dispatches covering 1,512
+projections when enabled and 24 dispatches covering 72 projections
+per enabled three-token verification group. It also compares the warm
+states, first logits, generated IDs, draft counts and layer traffic.
+
+On M3 with 64 prompt IDs and 128 greedy outputs (127 timed intervals),
+scalar and verification-only arms averaged 18.69 and 20.00 tok/s over
+two requests each in ABBA order. Affected GPU commands averaged 1,620
+and 1,322 ms. The first scalar run had longer reader waits. A single
+combined run reached 20.15 tok/s in 8.29 s. These are preliminary
+measurements. Full-corpus quality and the Unsloth target remain open.
+
+### Launch the next shared expert on the router signal
+
+Build with `--ple-ring --rtr4 --route-event` to include the optional
+Metal shared event path. Run with `Q4_ROUTE_EVENT=1` to enable it.
+Unset the variable to use the original completion fence. The runtime
+checks for support for the blocking shared event wait. It does not poll.
+
+During three-position verification, the host prepares the shared
+command for layer L+1 while layer L runs. After the router signals,
+the CPU validates all 24 selections against the next bank, submits
+its reads and commits the shared work before draining L. The routed
+consumer still waits for the read results and compares all ranges.
+Failures drain pending GPU work and disk reads. Prompt processing,
+short tails and draft selection retain their original schedules.
+
+Use the same packed export and RTR4 switches for both runs. The
+checker requires 37 ordered signals per full group in the candidate,
+none in the control, identical traffic and the same committed outputs.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_mtp_packed.py --base "$WARM_BUILD" --out "$EVENT_BUILD" --ple-ring --rtr4 --route-event
+rtk proxy env -u Q4_ROUTE_EVENT Q4_RTR4_VERIFY=1 Q4_RTR4_PROMPT=1 Q4_PLE_RING=1 Q4_PLE_GROUP=1 python3 -B experimental/qwen4_simd/run_mtp_warm.py --build "$EVENT_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$FENCE_OUTPUT" --gpu --joint --router-mode stock
+rtk proxy env Q4_ROUTE_EVENT=1 Q4_RTR4_VERIFY=1 Q4_RTR4_PROMPT=1 Q4_PLE_RING=1 Q4_PLE_GROUP=1 python3 -B experimental/qwen4_simd/run_mtp_warm.py --build "$EVENT_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$EVENT_OUTPUT" --gpu --joint --router-mode stock
+rtk proxy python3 -B experimental/qwen4_simd/check_mtp_rtr4.py --base "$WARM_BUILD" --build "$EVENT_BUILD" --reference "$FENCE_OUTPUT" --candidate "$EVENT_OUTPUT" --verify --prompt --route-event
+```
+
+On M3 the eight stock requests in BAAB ABBA order averaged 20.128
+tok/s with the original fence (A) and 20.126 tok/s with the event (B).
+Mean request time was 8.290 s for A and 8.447 s for B. Three B runs
+were faster than their paired controls. The first B took 9.280 s,
+including 657 ms between shared and routed commands on layers 3–39.
+Keep the feature opt-in. All outputs matched and 384 teacher-forced
+scores matched stock exactly. Full-corpus quality remains unverified.
+
+### SIMD rotations for projection inputs
+
+The packed builder accepts `--simd-rotation`. In that build,
+`Q4_FAST_ROT=1` selects the new transform when the worker creates its
+Metal pipelines. Unset it for the original kernel. The implementation
+shares `lamq_hadamard` with the other projection kernels. It preserves
+the order of the signed FP32 butterflies and the final FP16 conversion.
+For 512, 2,048 and 4,096 channels it needs a single threadgroup barrier
+between the row and column passes. The kernel requires 32-lane SIMD
+groups and uses the original 256 threads and scratch allocation.
+
+For a matched comparison keep the RTR4 verification and prompt flags
+and both PLE flags enabled throughout. Leave Q4_ROUTE_EVENT unset.
+The checker verifies five pipeline selections, including the shared
+down and attention output paths, and compares router traffic, warm
+states, first logits, generated IDs and draft counts.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_mtp_packed.py --base "$WARM_BUILD" --out "$ROT_BUILD" --ple-ring --rtr4 --simd-rotation
+rtk proxy env -u Q4_FAST_ROT Q4_RTR4_VERIFY=1 Q4_RTR4_PROMPT=1 Q4_PLE_RING=1 Q4_PLE_GROUP=1 python3 -B experimental/qwen4_simd/run_mtp_warm.py --build "$ROT_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$ORIGINAL_OUTPUT" --gpu --joint --router-mode stock
+rtk proxy env Q4_FAST_ROT=1 Q4_RTR4_VERIFY=1 Q4_RTR4_PROMPT=1 Q4_PLE_RING=1 Q4_PLE_GROUP=1 python3 -B experimental/qwen4_simd/run_mtp_warm.py --build "$ROT_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$ROT_OUTPUT" --gpu --joint --router-mode stock
+rtk proxy python3 -B experimental/qwen4_simd/check_mtp_rtr4.py --base "$WARM_BUILD" --build "$ROT_BUILD" --reference "$ORIGINAL_OUTPUT" --candidate "$ROT_OUTPUT" --verify --prompt --simd-rotation
+```
+
+With the stock router, 28 slots per layer and 64 input IDs plus 128
+greedy outputs on M3, the SIMD path won all four matched pairs.
+Mean decode throughput rose from 19.81 to 20.36 tok/s and mean request
+time fell from 8.516 to 8.246 s. Medians were 19.97 and 20.35 tok/s.
+All eight requests matched the prior RTR4 outputs and traffic.
+The SIMD build reproduced 384 sampled stock scores exactly. This
+experiment remains opt-in pending full-corpus validation.
+
+### Four-token prompt mixing and grouped layer-one history
+
+Use the joint warm export as the base. The optional `--prompt-tiles`
+build includes SIMD rotations, RTR4, the PLE ring and router events.
+The dedicated runner selects those paths for both arms. Its
+`--control` switch disables grouped prompt processing in layer 1
+and fused residual mixing in both prefill and verification. The
+ordinary packed and warm commands keep their existing defaults.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_mtp_packed.py --base "$WARM_BUILD" --out "$TILED_TARGET" --prompt-tiles
+rtk proxy python3 -B experimental/qwen4_simd/build_mtp_compact.py --base "$TILED_TARGET" --out "$TILED_BUILD"
+rtk proxy python3 -B experimental/qwen4_simd/run_mtp_prompt.py --build "$TILED_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$CONTROL_OUTPUT" --gpu --control --router-mode stock
+rtk proxy python3 -B experimental/qwen4_simd/run_mtp_prompt.py --build "$TILED_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$TILED_OUTPUT" --gpu --router-mode stock
+```
+
+The runner expects 64 prompt IDs and generates 128 greedy outputs.
+Use fresh directories and leave `Q4_FULL_DRAFT` unset for compact
+prediction on supported CPUs. The projected embedding cache is
+excluded from this comparison.
+
+Each group of eight prompt positions in layers 2–38 uses two tiles
+of four. The final group uses four and three. Each projection loads
+one weight for all rows in the tile. The residual update, normalization,
+rotations, activation and injection retain their BF16 boundaries.
+The verifier uses the three-row version. During prompt processing,
+layer 1 orders its convolution writes within eight commands and
+commits token history after each successful fence. The runner checks
+320 prompt groups, 2,520 direct expert writes, 1,110 four-row and 74
+three-row residual tiles, and ordered verification events.
+
+On M3, two tiled stock requests averaged 1.633 s to first token,
+22.13 tok/s and 7.371 s overall. The two controls averaged 2.168 s,
+20.82 tok/s and 8.280 s. The opening control took 8.856 s. The closer
+pair improved from 7.704 to 7.375 s. This small ABBA comparison
+measures the combined schedule. The build remains experimental
+pending full-corpus quality evaluation.

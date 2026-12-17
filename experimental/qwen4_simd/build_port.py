@@ -25,8 +25,10 @@ def inventory(folder):
 def prepare(src, simd):
     expected = json.loads((HERE/'inputs.json').read_bytes())
     for name, sha in expected.items():
-        if Path(name).name != name or not (ROOT/name).is_file():
+        # Only the exporter package needs nested paths in the isolated build.
+        if Path(name).parent not in (Path('.'), Path('tools'), Path('tools/exporters')) or not (ROOT/name).is_file():
             raise ValueError(f'Missing source {name}')
+        (src/name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT/name, src/name)
         if digest(src/name) != sha:
             raise ValueError(f'Base source changed since export: {name}')

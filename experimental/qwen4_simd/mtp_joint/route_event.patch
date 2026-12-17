@@ -1,0 +1,175 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -16,4 +16,10 @@
+ struct native_qwen4_decode {
+     int early,chain;
++    __strong id<MTLSharedEvent> route_event;
++    uint64_t sequence;
++    unsigned early_layer;
++    __strong id<MTLCommandBuffer> launched;
++    uint32_t next_keys[24];
++    native_qwen4_cold_stats prior;
+     __strong NSMutableArray *pool;
+     __strong NSMutableArray *head_pool;
+@@ -89,4 +95,7 @@
+     native_qwen4_stage_destroy(s->reuse);
+     s->reuse=NULL;
++    s->route_event=nil;
++    [s->launched waitUntilCompleted];
++    s->launched=nil;
+     s->pool=nil;
+     s->head_pool=nil;
+@@ -315,5 +324,6 @@
+ static int q4_submit_pair(id<MTLCommandQueue> queue,id<MTLCommandBuffer> shared,
+                           id<MTLCommandBuffer> routed,int submitted,int valid,
+-                          int chain,uint64_t *start,unsigned *ahead) {
++                          int chain,uint64_t *start,unsigned *ahead,
++                          native_qwen4_decode *s,int (^read_next)(void),id<MTLCommandBuffer> (^prepare)(void)) {
+     if (!submitted || !valid || !shared || !routed || shared==routed ||
+         shared.commandQueue!=queue || routed.commandQueue!=queue) {
+@@ -329,5 +339,27 @@
+     *start=q4_clock();
+     *ahead=shared.status!=MTLCommandBufferStatusCompleted;
+-    int ok=bulk_fence(routed);
++    int ok;
++    if (read_next) {
++        uint64_t mark=++s->sequence;
++        [routed encodeSignalEvent:s->route_event value:mark];
++        [routed commit];
++        // Record with stable addresses only. The preceding router must
++        // signal before the host reads IDs and pins the next bank.
++        id<MTLCommandBuffer> next=prepare();
++        BOOL seen=[s->route_event waitUntilSignaledValue:mark timeoutMS:1000];
++        uint64_t signal=q4_clock();
++        int pending=routed.status!=MTLCommandBufferStatusCompleted;
++        ok=seen && next && next.commandQueue==queue && !s->launched && read_next();
++        if (ok) {
++            s->launched=next;
++            [next commit];
++        }
++        uint64_t issued=q4_clock();
++        [routed waitUntilCompleted];
++        uint64_t done=q4_clock();
++        ok=ok && routed.status==MTLCommandBufferStatusCompleted;
++        fprintf(stderr,"q4event %u %u %llu %d %llu %llu\n",
++            s->position,s->early_layer,mark,pending,issued-signal,done-issued);
++    } else ok=bulk_fence(routed);
+     [shared waitUntilCompleted];
+     return ok && shared.status==MTLCommandBufferStatusCompleted;
+@@ -377,4 +409,27 @@
+ extern int q4_ple_start(void *,void *,unsigned);
+ extern int q4_ple_record(void *,unsigned,unsigned);
++// One owner. The event is after all encoders, including the next router.
++// Only the following layer's distinct bank may be pinned at the signal.
++static int q4_event_read(native_qwen4_decode *s,native_qwen4_stage *stage,
++        const native_qwen4_index *index,unsigned layer,const bulk_inputs *next) {
++    if (s->early_layer || layer<3 || layer>39 ||
++        !native_qwen4_stage_stats(stage,&s->prior) ||
++        s->prior.slots!=40*Q4_VERIFY_SLOTS || !s->prior.banks[layer] ||
++        s->prior.banks[layer]>=s->prior.banks[layer+1]) return 0;
++    for (unsigned i=0;i<3;i++) {
++        native_qwen4_route_layout l;
++        uint32_t ids[8];
++        uint8_t flags[8]={0};
++        if (!native_qwen4_pipeline_ids(next[i].ids,ids) ||
++            native_qwen4_route_keys(index,layer,ids,flags,8,1,&s->prior,&l) ||
++            l.plan.unique!=8 || l.plan.batches!=1 || l.plan.job_offset[1]!=8 ||
++            l.base!=s->prior.banks[layer] || l.limit!=s->prior.banks[layer+1]) return 0;
++        memcpy(s->next_keys+8*i,l.plan.keys,8*sizeof(uint32_t));
++    }
++    if (!native_qwen4_stage_submit(stage,s->next_keys,24)) return 0;
++    s->early_layer=layer;
++    return 1;
++}
++
+ static int bulk_group(native_qwen4_decode *s,const uint32_t *tokens,unsigned first,
+     unsigned width,unsigned layer,bulk_carry *state,bulk_row *r,
+@@ -403,5 +458,9 @@
+     uint32_t gu,dn,keys[BulkWidth*8];
+     if (!v || v->slab || v->count || !native_qwen4_index_rotation_masks(index,layer,&gu,&dn) ||
+-        gu!=v->gu_disabled || dn!=v->dn_disabled || !native_qwen4_stage_stats(stage,&stats)) return 0;
++        gu!=v->gu_disabled || dn!=v->dn_disabled) return 0;
++    if (s->early_layer) {
++        if (!s->launched || s->early_layer!=layer || width!=3 || first) return 0;
++        stats=s->prior;
++    } else if (!native_qwen4_stage_stats(stage,&stats)) return 0;
+     native_qwen4_route_layout layout[BulkWidth];
+     for (unsigned i=0;i<width;i++) {
+@@ -417,9 +476,14 @@
+     // No GPU reader touches the stage until every read has joined.
+     uint64_t begin=q4_clock();
+-    if (!native_qwen4_stage_submit(stage,keys,8*width)) return 0;
+-    cmd=[queue commandBuffer];
++    if (s->early_layer) {
++        if (memcmp(keys,s->next_keys,sizeof(s->next_keys))) return 0;
++        s->early_layer=0;
++    } else if (!native_qwen4_stage_submit(stage,keys,8*width)) return 0;
++    int launched=s->launched!=nil;
++    cmd=launched?s->launched:[queue commandBuffer];
++    s->launched=nil;
+     cb=(__bridge void *)cmd;
+     int ready=cmd!=nil;
+-    for (unsigned i=0;ready && i<width;i++)
++    for (unsigned i=0;!launched && ready && i<width;i++)
+         ready=native_qwen4_shared_runtime_encode(d->shared,cb,layer,current[i].x,r[i].shared);
+     // Positions of this layer depend on earlier KV/GDN updates, but only
+@@ -440,5 +504,5 @@
+     int encoded=0;
+     const int submitted=ready;
+-    if (submitted) [shared commit];
++    if (submitted && !launched) [shared commit];
+     // The preview names pinned offsets only. Stage payloads are off limits
+     // until wait has succeeded and the returned ranges match byte for byte.
+@@ -488,5 +552,16 @@
+         joined_at=q4_clock();
+         int valid=ready && joined && encoded && !memcmp(ranges,actual,8*width*sizeof(*actual));
+-        if (!q4_submit_pair(queue,shared,cmd,submitted,valid,warm_pipe || s->chain,&go,&ahead)) return 0;
++        int (^read_next)(void)=nil;
++        if (s->route_event && s->picks && s->chain && n==3 && layer>=2 && layer<39)
++            read_next=^int{ return q4_event_read(s,stage,index,layer+1,current); };
++        id<MTLCommandBuffer> (^prepare)(void)=^id<MTLCommandBuffer>{
++            id<MTLCommandBuffer> next=[queue commandBuffer];
++            if (!next || first || width!=3 || n!=width) return nil;
++            for (unsigned i=0;i<width;i++)
++                if (!native_qwen4_shared_runtime_encode(d->shared,(__bridge void *)next,
++                        layer+1,current[i].x,r[i].shared)) return nil;
++            return next;
++        };
++        if (!q4_submit_pair(queue,shared,cmd,submitted,valid,warm_pipe || s->chain,&go,&ahead,s,read_next,prepare)) return 0;
+         if (warm_pipe) ++current[0].work->pipelined;
+     } else {
+@@ -497,5 +572,6 @@
+     if (s->picks) {
+         native_qwen4_cold_stats after;
+-        if (!native_qwen4_stage_stats(stage,&after)) return 0;
++        if (s->early_layer) after=s->prior;
++        else if (!native_qwen4_stage_stats(stage,&after)) return 0;
+         uint64_t count=after.misses-stats.misses;
+         fprintf(stderr,"q4chain %u %u %d %u %.9f %.9f %.9f %.9f\n",
+@@ -575,4 +651,9 @@
+     s->invalid=1;
+     id<MTLDevice> dev=[(__bridge id<MTLCommandQueue>)s->b.queue device];
++    if (s->picks && n==3 && s->chain && getenv("Q4_BANK24") &&
++        getenv("Q4_ROUTE_EVENT") && !s->route_event) {
++        s->route_event=[dev newSharedEvent];
++        if (![s->route_event respondsToSelector:@selector(waitUntilSignaledValue:timeoutMS:)]) return 0;
++    }
+     const uint64_t alloc_begin=q4_clock();
+     const int pooled=s->picks && n==3 && getenv("Q4_HC3") && getenv("Q4_POOL");
+@@ -662,4 +743,16 @@
+         }
+     }
++    // A failed consumer may leave a command and disk reads in flight.
++    if (s->launched) {
++        [s->launched waitUntilCompleted];
++        s->launched=nil;
++        ok=0;
++    }
++    if (s->early_layer) {
++        native_qwen4_stage_range discard[24];
++        native_qwen4_stage_wait(stage,discard,24);
++        s->early_layer=0;
++        ok=0;
++    }
+     if (batch) {
+         int consumed=q4_ple_release(s->b.ple);

@@ -12,8 +12,22 @@ from build_port import HERE, ROOT, digest, inventory
 from run_mtp_warm import check
 
 PATCH = 'mtp_joint/packed.patch'
+ROTATION_PATCH = 'mtp_joint/rotation.patch'
+ROTATION_SHADER = 'mtp_joint/rotation.metal.in'
+ROTATION_HOST = 'native_qwen4_gu_input.m'
+EVENT = 'mtp_joint/route_event.patch'
+PROMPT_PATCH = 'mtp_joint/prompt.patch'
+PROMPT_MIX = 'mtp_joint/hc_mix.metal.in'
+PROMPT_FOUR = 'mtp_joint/hc_four.metal.in'
+PROMPT_HOST = {'native_qwen4_'+suffix for suffix in
+               ('attn_block.c', 'attn_block.h', 'decode.m', 'hc_mix.m',
+                'hc_project.m', 'ple_conv.m', 'ple_runtime.m')}
 PREPARE = 'mtp_joint/record_next.patch'
 RING = 'mtp_joint/ple/ring.patch'
+RTR4_PATCH = 'mtp_joint/rtr4.patch'
+RTR4_SHADER = 'mtp_joint/rtr4.metal.in'
+RTR4_HOST = {'native_qwen4_'+suffix for suffix in
+             ('attn_block.c', 'attn_block.h', 'shared_dense.m', 'decode.m')}
 RING_FILES = ('undo.h','conv.inc','ring.inc')
 RING_HOST = {'native_qwen4_'+name+'.m' for name in ('decode','ple_lookup','ple_runtime','ple_conv')}
 LIB = 'libqwen4_native.dylib'
@@ -21,10 +35,22 @@ HOST = {'native_qwen4_' + suffix for suffix in
         ('cold.c', 'cold.h', 'route_layout.c', 'stage.m', 'decode.m')}
 
 
-def inputs(prepare_shared=False, ple_ring=False):
+def inputs(prepare_shared=False, ple_ring=False, rtr4=False, route_event=False, rotation=False, prompt_tiles=False):
+    if prompt_tiles and not (ple_ring and rtr4 and route_event and rotation):
+        raise ValueError('Prompt tiles extend the ring, RTR4, route-event and SIMD rotation build')
+    if route_event and not ple_ring:
+        raise ValueError('The event schedule requires the PLE ring')
     paths = ('build_mtp_packed.py', PATCH) + ((PREPARE,) if prepare_shared else ())
     if ple_ring:
         paths += (RING, *('mtp_joint/ple/'+n for n in RING_FILES))
+    if rtr4:
+        paths += (RTR4_PATCH, RTR4_SHADER)
+    if route_event:
+        paths += (EVENT,)
+    if rotation:
+        paths += (ROTATION_PATCH, ROTATION_SHADER)
+    if prompt_tiles:
+        paths += (PROMPT_PATCH, PROMPT_MIX, PROMPT_FOUR)
     return {name: digest(HERE/name) for name in paths}
 
 
@@ -43,7 +69,86 @@ def add_ring(src, previous):
     return inventory(src)
 
 
-def build(base, out, prepare_shared=False, ple_ring=False):
+def add_rotation(src, previous):
+    build_mtp.apply(src, ROTATION_PATCH)
+    path = src/ROTATION_HOST
+    text = path.read_text()
+    marker = 'ROTATION_METAL_SOURCE'
+    if text.count(marker) != 1:
+        raise ValueError('Expected one rotation shader insertion point')
+    path.write_text(text.replace(marker, json.dumps('\n' + (HERE/ROTATION_SHADER).read_text())))
+    after = inventory(src)
+    require_delta(previous, after, {ROTATION_HOST})
+    return after
+
+
+def add_rtr4(src, previous):
+    build_mtp.apply(src, RTR4_PATCH)
+    host = src/'native_qwen4_shared_dense.m'
+    source = host.read_text()
+    marker = 'RTR4_METAL_SOURCE'
+    if source.count(marker) != 1:
+        raise ValueError('Expected one RTR4 shader insertion point')
+    # The scalar source defines the Metal namespace and the host supplies
+    # RTR_N from the validated projection descriptor at pipeline creation.
+    shader = '\n' + (HERE/RTR4_SHADER).read_text()
+    host.write_text(source.replace(marker, json.dumps(shader)))
+    after = inventory(src)
+    require_delta(previous, after, RTR4_HOST)
+    return after
+
+
+def prompt_shader(src):
+    # The scalar rotation already defines the butterfly order for both
+    # shapes. Fold the activation into the first load of the 256-wide up pass.
+    project = (src/'qwen4_hc_project.metal').read_text()
+    start = project.index('    threadgroup float buf[8192];')
+    rotation = project[start:project.index('\n}', start)]
+    if rotation.count('float(x[i])') != 2 or rotation.count('i+=256)') != 1:
+        raise ValueError('Unexpected HC rotation layout')
+    rotation = rotation.replace('i+=256)', 'i+=(n==256?256:1024))')
+    rotation = rotation.replace('float(x[i])', '(n==256?activate3(x[i]):float(x[i]))')
+    shader = '\n#define HC_WIDTH 1024u\n' + (src/'lamq_rotation.metalh').read_text()
+    shader += '\ninline uint hc_slot(uint i){return i^((i>>5)&31u);}\n'
+    template = (HERE/PROMPT_MIX).read_text()
+    helper, tile = template.split('// TILE\n')
+    shader += helper
+    # Use compile-time bindings so each threadgroup reads just its token.
+    stages = {'START': ('delta', '+norm', '+hyper', 'inj'),
+              'END': ('norm', 'up', '+mixed', '+inj'), 'ROT': ('x', '*rot')}
+    for width in (3, 4):
+        text = tile.replace('WIDTH', str(width)).replace('CONFIG_SLOT', str(2*width+1))
+        for stage, fields in stages.items():
+            args, bind = [], []
+            for field in fields:
+                name = field.lstrip('+*')
+                ty = {'*': 'float', '+': 'bfloat'}.get(field[0], 'const bfloat')
+                for i in range(width):
+                    args.append(f'device {ty} *{name}{i} [[buffer({len(args)+1})]]')
+                select = ''.join(f't=={i}?{name}{i}:' for i in range(width-1))
+                bind.append(f'device {ty} *{name}={select}{name}{width-1};')
+            text = text.replace(stage+'_ARGS', ',\n'.join(args))
+            text = text.replace(stage+'_BIND', '\n    '.join(bind))
+        shader += text.replace('    ROT_BODY', rotation)
+    return shader
+
+
+def add_prompt(src, previous):
+    build_mtp.apply(src, PROMPT_PATCH)
+    for unit, marker, shader in (
+            ('hc_mix.m', 'HC_MIX_SOURCE', prompt_shader(src)),
+            ('hc_project.m', 'HC_FOUR_SOURCE', '\n'+(HERE/PROMPT_FOUR).read_text())):
+        path = src/('native_qwen4_'+unit)
+        text = path.read_text()
+        if text.count(marker) != 1:
+            raise ValueError('Missing prompt shader insertion point')
+        path.write_text(text.replace(marker, json.dumps(shader)))
+    after = inventory(src)
+    require_delta(previous, after, PROMPT_HOST)
+    return after
+
+
+def build(base, out, prepare_shared=False, ple_ring=False, rtr4=False, route_event=False, rotation=False, prompt_tiles=False):
     if prepare_shared and ple_ring:
         raise ValueError('Both variants replace the same command schedule')
     if out == base or base in out.parents or out.exists():
@@ -53,7 +158,7 @@ def build(base, out, prepare_shared=False, ple_ring=False):
     model, bundle = check(base, joint=True)
     doc = json.loads(manifest.read_bytes())
     variant = doc['variants'][build_mtp.ARM]
-    recipe = inputs(prepare_shared, ple_ring)
+    recipe = inputs(prepare_shared, ple_ring, rtr4, route_event, rotation, prompt_tiles)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         work = Path(tmp)
@@ -80,6 +185,21 @@ def build(base, out, prepare_shared=False, ple_ring=False):
         if ple_ring:
             packed = add_ring(src, packed)
             doc['ple_ring'] = True
+        if rtr4:
+            packed = add_rtr4(src, packed)
+            doc['rtr4'] = True
+        if route_event:
+            build_mtp.apply(src, EVENT)
+            scheduled = inventory(src)
+            require_delta(packed, scheduled, {'native_qwen4_decode.m'})
+            packed = scheduled
+            doc['route_event'] = True
+        if rotation:
+            packed = add_rotation(src, packed)
+            doc['rotation'] = True
+        if prompt_tiles:
+            packed = add_prompt(src, packed)
+            doc['prompt_tiles'] = True
         shutil.copytree(bundle, dest)
         shutil.copy2(base/'stream', result/'stream')
         flags = ['-O3', '-fobjc-arc', '-fblocks', '-DNATIVE_QWEN4_LM5_T1=1',
@@ -93,7 +213,7 @@ def build(base, out, prepare_shared=False, ple_ring=False):
         files = inventory(dest)
         require_delta(variant['files'], files, {LIB})
         check(base, joint=True)
-        if digest(manifest) != original or inputs(prepare_shared, ple_ring) != recipe or inventory(src) != packed:
+        if digest(manifest) != original or inputs(prepare_shared, ple_ring, rtr4, route_event, rotation, prompt_tiles) != recipe or inventory(src) != packed:
             raise ValueError('Inputs changed during the build')
         variant.update(files=files, sources=packed)
         doc.update(packed_inputs=recipe, packed_base=original, verify_slots_per_layer=28,
@@ -114,5 +234,15 @@ if __name__ == '__main__':
                         help='Compile support for Q4_RECORD_NEXT in three-row verification')
     parser.add_argument('--ple-ring', action='store_true',
                         help='Compile support for ordered three-row PLE verification')
+    parser.add_argument('--rtr4', action='store_true',
+                        help='Compile grouped RTR4 attention for verification and prompt processing')
+    parser.add_argument('--route-event', action='store_true',
+                        help='Compile Q4_ROUTE_EVENT shared launch support with --ple-ring')
+    parser.add_argument('--simd-rotation', action='store_true',
+                        help='Compile Q4_FAST_ROT support for signed projection inputs')
+    parser.add_argument('--prompt-tiles', action='store_true',
+                        help='Include four-row HC and ordered prompt PLE with the complete SIMD schedule')
     args = parser.parse_args()
-    build(args.base.resolve(strict=True), args.out.resolve(), args.prepare_shared, args.ple_ring)
+    if args.prompt_tiles:
+        args.ple_ring = args.rtr4 = args.route_event = args.simd_rotation = True
+    build(args.base.resolve(strict=True), args.out.resolve(), args.prepare_shared, args.ple_ring, args.rtr4, args.route_event, args.simd_rotation, args.prompt_tiles)

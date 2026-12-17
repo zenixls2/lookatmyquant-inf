@@ -1,7 +1,5 @@
 {
-  "build_qwen4_native.py": "ceb8d296112f781cbc01d1b56254fcce4bd813a5bc29d9158f208378f4a8637b",
-  "export_qwen4_project.py": "5e437115ebc25b8bf010e6484da1ec5d7b9c6cdc8eae7348f18b9c40c8d789ed",
-  "export_qwen4_shared.py": "89d8064607a7a28ab3f254d8c5b9818a8a2af153b8a047d96fde0e31e9dd46aa",
+  "build_qwen4_native.py": "9c5e99a30284edadb91a8f718c43ebfafc7f3a2cc7cf3318850b6afef33da098",
   "lamq_greedy.metalh": "25f957786043707b1c71ad30ffc33bf134c3936e9f55c843d638955824cfbcf2",
   "lamq_metal.h": "be59f158d67ccc960f11e2f5f4d81ee7850a832ce9e5cf1130c8d97e7bff4771",
   "lamq_moe.metalh": "611fa0f4a38c7938eb79745d4ce2435ffa00d56592e5c5bf11eeb8209bf64676",
@@ -192,5 +190,9 @@
   "qwen4_shared_nv.metal": "baa7cee19f749cacf274894d925e4224312932353f7723838921d5f7e5b96832",
   "qwen4_shared_post.metal": "eb610f5bd52ecc7aad3e582e200bf677cff6ed23c88e292d1dc22971b8a05986",
   "qwen4_swiglu.metal": "dfb545097319ab784f0347351a8438da052ea7b0db98f6cb08eb23afa6bfdc75",
-  "qwen4_vocab.metal": "eaf0033d33b9ebfa024e5809c9cc67169b377160cf4f05ffc73e66082c3aace8"
+  "qwen4_vocab.metal": "eaf0033d33b9ebfa024e5809c9cc67169b377160cf4f05ffc73e66082c3aace8",
+  "tools/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "tools/exporters/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "tools/exporters/export_qwen4_project.py": "740b533eea03f8c61b2504a4e44be91f28a1bb76e62bb85a50298235a208a81d",
+  "tools/exporters/export_qwen4_shared.py": "2bf6ca038f999ee0aff1586e2220300756e59b40f9ccdf1c5fc99283f9f2cc5f"
 }

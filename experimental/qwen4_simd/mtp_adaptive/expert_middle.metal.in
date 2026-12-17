@@ -1,0 +1,66 @@
+
+// Each SIMD group starts on 32 consecutive columns. Transpose ownership
+// to eight lanes per column for strides 32, 64 and 128. The register pair
+// handles stride 256. Keep the final gate/up sum and difference separate.
+inline uint mid_slot(uint i) { return i^((i>>5)*4u); }
+inline float mid_value(float gate,float up) {
+    const bfloat x=bfloat(gate);
+    const bfloat e=bfloat(metal::precise::exp(metal::abs(float(x))));
+    const bfloat y=1/(1+e);
+    const bfloat sigmoid=x<0 ? y : 1-y;
+    const bfloat silu=x*sigmoid;
+    return float(bfloat(silu*bfloat(up)));
+}
+kernel void mid_grid(
+    device const float *src0 [[buffer(0)]],
+    device const float *src1 [[buffer(1)]],
+    device const float *src2 [[buffer(2)]],
+    device const float *src3 [[buffer(3)]],
+    device const float *src4 [[buffer(4)]],
+    device const float *src5 [[buffer(5)]],
+    device const float *src6 [[buffer(6)]],
+    device const float *src7 [[buffer(7)]],
+    device half *dst0 [[buffer(8)]],
+    device half *dst1 [[buffer(9)]],
+    device half *dst2 [[buffer(10)]],
+    device half *dst3 [[buffer(11)]],
+    device half *dst4 [[buffer(12)]],
+    device half *dst5 [[buffer(13)]],
+    device half *dst6 [[buffer(14)]],
+    device half *dst7 [[buffer(15)]],
+    device const uchar *slab [[buffer(16)]],
+    constant ulong *offsets [[buffer(17)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    const uint job=group.x, token=group.y, base=token*16+job;
+    const ulong sign=offsets[base];
+    device const float *src=(token==0?src0:token==1?src1:token==2?src2:token==3?src3:token==4?src4:token==5?src5:token==6?src6:src7)+job*1024;
+    device half *dst=(token==0?dst0:token==1?dst1:token==2?dst2:token==3?dst3:token==4?dst4:token==5?dst5:token==6?dst6:dst7)+job*512;
+    device const uchar *down=slab+offsets[base+8];
+    threadgroup float4 gu[256];
+    threadgroup float2 act[256];
+    const uint t=(tid&7)*32+(tid>>3);
+    float2 gate,up;
+    if(sign!=~0ul) {
+        float4 a=float4(src[tid],src[tid+256],src[tid+512],src[tid+768]);
+        gu[mid_slot(tid)]=lamq_hadamard(a,tid,32u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 b=lamq_hadamard(gu[mid_slot(t)],tid,8u);
+        float2 lo=float2(b.x+b.y,b.x-b.y), hi=float2(b.z+b.w,b.z-b.w);
+        device const uchar *bits=slab+sign;
+        gate=(lo+hi)*rsqrt(1024.0f)*float2(packed_sign(bits,t),packed_sign(bits,t+256));
+        up=(lo-hi)*rsqrt(1024.0f)*float2(packed_sign(bits,t+512),packed_sign(bits,t+768));
+    } else {
+        gate=float2(src[t],src[t+256]);
+        up=float2(src[t+512],src[t+768]);
+    }
+    act[mid_slot(t)]=float2(mid_value(gate.x,up.x),mid_value(gate.y,up.y))*
+                     float2(packed_sign(down,t),packed_sign(down,t+256));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    act[mid_slot(tid)]=lamq_hadamard(act[mid_slot(tid)],tid,32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float2 c=lamq_hadamard(act[mid_slot(t)],tid,8u);
+    dst[t]=half((c.x+c.y)*rsqrt(512.0f));
+    dst[t+256]=half((c.x-c.y)*rsqrt(512.0f));
+}

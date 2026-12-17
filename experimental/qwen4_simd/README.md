@@ -882,3 +882,71 @@ On M3, two tiled stock requests averaged 1.633 s to first token,
 pair improved from 7.704 to 7.375 s. This small ABBA comparison
 measures the combined schedule. The build remains experimental
 pending full-corpus quality evaluation.
+
+## Adaptive MTP on Apple Silicon
+
+This opt-in experiment uses the same checkpoint and MTP companion as
+the tiled build. It requires ARM dot-product instructions, Metal, and
+the existing native build dependencies. Start with the **target**
+created by `build_mtp_packed.py --prompt-tiles` above, before running
+the compact conversion. Use fresh output directories.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_mtp_adaptive.py \
+    --base "$TILED_TARGET" --out "$ADAPTIVE_BUILD"
+rtk proxy python3 -B experimental/qwen4_simd/run_mtp_adaptive.py --gpu \
+    --build "$ADAPTIVE_BUILD" --weights "$MTP_WEIGHTS" \
+    --prompt "$PROMPT" --out "$ADAPTIVE_OUTPUT" --router-mode stock
+```
+
+The runner takes 64 little-endian uint32 IDs and emits 128 greedy
+tokens through the existing loopback SSE client. Use `--serial-prefill`
+to keep the shared expert and following prefix in a single command.
+The default separates them on 266 prompt groups so Metal can overlap
+independent work. In both modes, expert reads and speculative KV
+updates remain subject to the original ordering and completion checks.
+
+The C++ predictor can propose up to three tokens per verification
+round. It screens 98,304 vocabulary rows using four-bit weights.
+A small margin between the two highest draft scores shortens the
+group. Below 0.1 the predictor retries once with FP16 expert arithmetic.
+The verifier uses the full target vocabulary and advances only through
+the matching prefix plus the target's next token. A rejected suffix
+is rolled back. The target keeps eight experts and BF16 KV and state.
+
+Four distinct sets of eight experts require 32 slots per layer.
+A cache grant allows early gate/up work only on records already
+resident at submission. No new read becomes eligible on completion
+during the batch. Before consuming those records the runtime joins
+all reads and checks the actual byte ranges against the preview.
+The launcher verifies draft decisions, layer visits, event order,
+cache traffic, and the observed resident work.
+
+To exercise the native allocation checks for both exports, run from
+the repository root with absolute build paths.
+
+```sh
+Q4_PACKED_BUILD="$TILED_TARGET" Q4_ADAPTIVE_BUILD="$ADAPTIVE_BUILD" \
+  rtk proxy python3 -B -m unittest discover -s experimental/qwen4_simd -p 'test_mtp*.py'
+```
+
+### December 17 M3 results
+
+The stock comparison used the same 64 prompt IDs, no prefix reuse,
+128 output IDs and 127 timed intervals. One opening adaptive request
+took 8.059 s. The following four requests used compact, adaptive,
+adaptive, compact order. All first logits and output IDs matched.
+
+| Worker | First token (s) | Decode (tok/s) | Whole (s) | Accepted | Rounds | Sampled peak (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Tiled compact | 1.766 | 19.680 | 8.225 | 75/102 | 52 | 3287 |
+| Adaptive | 1.575 | 22.469 | 7.227 | 83/110 | 44 | 3509 |
+
+macOS storage services were active during this session. Treat these
+two-run means as a paired comparison. The earlier local Unsloth
+reference reached 28.8073 tok/s and 4.9371 s overall. The adaptive
+path remains experimental and requires per-corpus quality checks.
+
+On 2,979 code targets, adaptive scoring matched stock at every position.
+Perplexity was 2.86275 against 2.91301 for Unsloth (−1.73%). Documentation
+and literature still need separate checks against the 1.5% regression limit.

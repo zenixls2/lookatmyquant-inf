@@ -1,0 +1,1230 @@
+--- a/conv.inc
++++ b/conv.inc
+@@ -5,9 +5,9 @@
+     s->batch=(__bridge id<MTLCommandBuffer>)cmd;
+     return 1;
+ }
+-int q4_ple_resolve(native_qwen4_ple_conv *s,uint32_t pos,unsigned keep,const q4_undo *u) {
++int q4_ple_resolve(native_qwen4_ple_conv *s,uint32_t pos,unsigned keep,unsigned n,const q4_undo *u) {
+     if (!s->batch || s->batch.status!=MTLCommandBufferStatusCompleted ||
+-        s->pending!=3 || pos!=s->position+keep ||
++        (n<2 || n>4) || s->pending!=n || keep>n || pos!=s->position+keep ||
+         !q4_rollback(u,s->history.contents,s->position,keep)) return 0;
+     s->position=pos;
+     s->pending=0;
+--- a/native_qwen4_attn_block.c
++++ b/native_qwen4_attn_block.c
+@@ -67,7 +67,7 @@
+
+ static int tiled_format(unsigned fmt,unsigned width) {
+     if(fmt==NATIVE_QWEN4_SHARED_RTR4)
+-        return getenv(width==3?"Q4_RTR4_VERIFY":"Q4_RTR4_PROMPT")!=NULL;
++        return getenv(width<=3?"Q4_RTR4_VERIFY":"Q4_RTR4_PROMPT")!=NULL;
+     return fmt==NATIVE_QWEN4_SHARED_LM5 || fmt==NATIVE_QWEN4_SHARED_LM6 ||
+            fmt==NATIVE_QWEN4_SHARED_LM8;
+ }
+@@ -112,14 +112,15 @@
+     if (!s || !s->view || s->layer!=layer || s->linear!=l->linear || s->full!=l->full)
+         return -1;
+     const native_qwen4_attn_view *v=s->view;
+-    int enable=w->warm_loop || (w->use3 && width==3 && getenv("Q4_TILE3")!=NULL);
++    int verify=(width==4 && w->prompt_hc) || (w->use3 && width==3) || (w->use3==2 && width==2);
++    int enable=w->warm_loop || (verify && getenv("Q4_TILE3")!=NULL);
+     int q=s->full && (v->q_proj.format==NATIVE_QWEN4_SHARED_LM5 ||
+                        (enable && tiled_format(v->q_proj.format,width)));
+     const native_qwen4_attn_projection_view *op=s->full ? &v->o_proj : &v->out_proj;
+     int o=(op->format==NATIVE_QWEN4_SHARED_LM5 || (enable && tiled_format(op->format,width)));
+     int z=!s->full && (v->in_proj_z.format==NATIVE_QWEN4_SHARED_LM5 || (enable && tiled_format(v->in_proj_z.format,width)));
+     int qkv=!s->full && (v->in_proj_qkv.format==NATIVE_QWEN4_SHARED_LM5 || (enable && tiled_format(v->in_proj_qkv.format,width)));
+-    const int share=(w->use3 && width==3) || (w->prompt_hc && (width==7 || width==8));
++    const int share=verify || (w->prompt_hc && (width==7 || width==8));
+     if (!share && !(q || o || z || qkv)) return 0;
+     if (share && !prompt_mix(&s->attn,cmd,layer,0,w,width)) return -1;
+     // No embedding lookup or PLE on these layers. Each preceding residual
+--- a/native_qwen4_cold.c
++++ b/native_qwen4_cold.c
+@@ -390,3 +390,29 @@
+     memcpy(stats->banks,s->banks,sizeof(s->banks));
+     pthread_mutex_unlock(&s->mutex); return 1;
+ }
++
++// Issue a read-only grant for slots already resident at submit. A newly
++// completed job remains ineligible, even after its valid flag is set.
++int q4_cold_hits(native_qwen4_cold *s,const uint32_t *keys,size_t count,
++        const native_qwen4_cold_range *ranges,uint64_t *mask){
++    if(!s || !keys || !ranges || !mask || !count || count>64)return 0;
++    pthread_mutex_lock(&s->mutex);
++    uint64_t bits=0;
++    int ok=s->active && count==s->batch_count && !s->error;
++    for(size_t i=0;ok && i<count;i++){
++        size_t slot=s->order[i];
++        if(slot>=s->slots || keys[i]>=s->records){ok=0;break;}
++        const cold_slot *c=&s->cache[slot];
++        if(!c->pinned || c->key!=keys[i] || c->offset!=ranges[i].offset ||
++           s->index[c->key].bytes!=ranges[i].bytes || ranges[i].bytes>c->capacity){ok=0;break;}
++        size_t j=0;
++        while(j<s->jobs_count && s->jobs[j]!=slot)++j;
++        if(j==s->jobs_count){
++            if(!c->valid){ok=0;break;}
++            bits|=UINT64_C(1)<<i;
++        }
++    }
++    if(ok)*mask=bits;
++    pthread_mutex_unlock(&s->mutex);
++    return ok;
++}
+--- a/native_qwen4_cold.h
++++ b/native_qwen4_cold.h
+@@ -49,9 +49,9 @@
+ #error "Expected eight or nine expert slots"
+ #endif
+ /* Use the per-layer maximum instead of the global maximum for MTP.
+- * The verifier never grows its original uniform allocation. */
+-#define Q4_VERIFY_BUDGET (40u * 24u * 1318912u)
+-#define Q4_VERIFY_SLOTS 28u
++ * The verifier reserves four disjoint top-eight sets. */
++#define Q4_VERIFY_BUDGET (40u * 32u * 1318912u)
++#define Q4_VERIFY_SLOTS 32u
+ int q4_verify_plan(const native_qwen4_cold_record *,size_t,size_t,size_t [41]);
+ native_qwen4_cold *q4_verify_create(const int *,size_t,
+     const native_qwen4_cold_record *,size_t,void *,size_t,unsigned);
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -19,10 +19,10 @@
+     uint64_t sequence;
+     unsigned early_layer;
+     __strong id<MTLCommandBuffer> launched;
+-    uint32_t next_keys[24];
++    uint32_t next_keys[32];
+     native_qwen4_cold_stats prior;
+     __strong NSMutableArray *pool;
+-    __strong NSMutableArray *head_pool;
++    __strong NSMutableArray *head_pool, *quad_pool;
+     unsigned head_rows;
+     native_qwen4_stage *reuse;
+     uint32_t *picks;
+@@ -98,7 +98,7 @@
+     [s->launched waitUntilCompleted];
+     s->launched=nil;
+     s->pool=nil;
+-    s->head_pool=nil;
++    s->head_pool=nil; s->quad_pool=nil;
+ #if Q4_CHAIN_LAYERS
+     native_qwen4_pipeline_report(s->folded);
+ #endif
+@@ -222,7 +222,7 @@
+ typedef struct {
+     void *shared;
+     void *gu_in,*gu_raw,*dn_in,*dn_raw;
+-    unsigned paired_groups,jobs,packets,direct;
++    unsigned paired_groups,jobs,packets,direct,grids,experts;
+     native_qwen4_project_slot slots[2];
+     native_qwen4_project_arena arena;
+ } bulk_row;
+@@ -230,11 +230,19 @@
+ // All buffers are private to this prefill call. Only the tensors live
+ // across different positions need their own storage. Each middle and
+ // tail reuses the existing scratch in command order on the same queue.
++
++int mid_grid_encode(native_qwen4_rotate *s,void *cmd,void *slab,
++        const native_qwen4_route_job jobs[8][8],unsigned width,
++        unsigned gu,void *const *src,void *const *dst) ;
++int q4_partition(native_qwen4_project *p,void *command,void *slab,void *const tables[7],
++             const native_qwen4_route_job (*jobs)[8],unsigned width,
++             void *const x[8],void *const y[8],unsigned *packets,void *front,uint64_t hits,unsigned limit,unsigned *moved);
++extern int q4_stage_hits(native_qwen4_stage *,const uint32_t *,size_t,const native_qwen4_stage_range *,uint64_t *);
+ static int q4_group_experts(const native_qwen4_moe_batch *b,void *cmd,
+         unsigned width,const native_qwen4_route_layout *layout,
+         const native_qwen4_stage_range *ranges,const bulk_inputs *current,
+         const bulk_carry *state,bulk_row *r,void *signs,void *slab,
+-        uint32_t gu,uint32_t dn,int direct) {
++        uint32_t gu,uint32_t dn,int direct,void *front,uint64_t hits,unsigned limit,unsigned *moved) {
+     if (width<2 || width>8 || (gu&~0x30u) || (dn&~0x70u)) return 0;
+     const native_qwen4_cold_chain *c=b->chain;
+     const native_qwen4_cold_scratch *s=&b->scratch;
+@@ -247,9 +255,20 @@
+     unsigned ng,nd;
+     for (unsigned i=0;i<width;++i)
+         if (native_qwen4_route_bind(&layout[i],ranges+8*i,8,layout[i].plan.jobs,8,jobs[i]) ||
+-            !native_qwen4_gu_input_encode(b->gu_input,cmd,jobs[i],8,1,current[i].x,signs,a[i]))
++            !native_qwen4_gu_input_encode(b->gu_input,front?front:cmd,jobs[i],8,1,current[i].x,signs,a[i]))
+             return 0;
+-    if (!q4_pairs(c->gu,cmd,slab,c->gu_luts,jobs,width,a,u,&ng)) return 0;
++    uint64_t job_hits=0;
++    if(front)for(unsigned i=0;i<width;i++)for(unsigned j=0;j<8;j++){
++        unsigned view=layout[i].plan.jobs[j].view;
++        if(view>=8)return 0;
++        if((hits>>(8*i+view))&1)job_hits|=UINT64_C(1)<<(8*i+j);
++    }
++    if(!q4_partition(c->gu,cmd,slab,c->gu_luts,jobs,width,a,u,&ng,front,job_hits,limit,moved))return 0;
++    if (direct && getenv("Q4_GRID")) {
++        if (!mid_grid_encode(c->rotate,cmd,slab,jobs,width,gu,u,z)) return 0;
++        ++r[0].grids;
++        r[0].experts+=8*width;
++    } else
+     for (unsigned i=0;i<width;++i) {
+ #if NATIVE_QWEN4_FUSE_EXPERT_MID
+         if (!native_qwen4_expert_mid_encode(c->rotate,cmd,jobs[i],8,gu,u[i],slab,z[i])) return 0;
+@@ -380,6 +399,10 @@
+         w->moe[i]=state[i].out;
+         w->result[i]=r[i].x;
+     }
++    if (w->use3==2 && width==2 && layer>=2 && layer<39) {
++        w->hyper[2]=state[2].hyper; w->inj[2]=state[2].inj;
++        w->moe[2]=state[2].out; w->result[2]=r[2].x;
++    }
+     int grouped=q4_group_prefix(d->prefix,cb,layer,s->position+first,width,w);
+     if (grouped<0) return 0;
+     if (grouped) {
+@@ -406,17 +429,17 @@
+     return 1;
+ }
+
+-extern int q4_ple_start(void *,void *,unsigned);
++extern int q4_ple_start(void *,void *,unsigned,unsigned);
+ extern int q4_ple_record(void *,unsigned,unsigned);
+ // One owner. The event is after all encoders, including the next router.
+ // Only the following layer's distinct bank may be pinned at the signal.
+ static int q4_event_read(native_qwen4_decode *s,native_qwen4_stage *stage,
+-        const native_qwen4_index *index,unsigned layer,const bulk_inputs *next) {
+-    if (s->early_layer || layer<3 || layer>39 ||
++        const native_qwen4_index *index,unsigned layer,const bulk_inputs *next,unsigned width) {
++    if ((width<2 || width>4) || s->early_layer || layer<3 || layer>39 ||
+         !native_qwen4_stage_stats(stage,&s->prior) ||
+         s->prior.slots!=40*Q4_VERIFY_SLOTS || !s->prior.banks[layer] ||
+         s->prior.banks[layer]>=s->prior.banks[layer+1]) return 0;
+-    for (unsigned i=0;i<3;i++) {
++    for (unsigned i=0;i<width;i++) {
+         native_qwen4_route_layout l;
+         uint32_t ids[8];
+         uint8_t flags[8]={0};
+@@ -426,7 +449,7 @@
+             l.base!=s->prior.banks[layer] || l.limit!=s->prior.banks[layer+1]) return 0;
+         memcpy(s->next_keys+8*i,l.plan.keys,8*sizeof(uint32_t));
+     }
+-    if (!native_qwen4_stage_submit(stage,s->next_keys,24)) return 0;
++    if (!native_qwen4_stage_submit(stage,s->next_keys,8*width)) return 0;
+     s->early_layer=layer;
+     return 1;
+ }
+@@ -443,7 +466,7 @@
+     int overlap=layer!=1 && layer!=39;
+     unsigned bank=overlap ? (first/BulkWidth)&1u : 0;
+     bulk_inputs *current=inputs[bank];
+-    const int batch=s->picks && n==3 && getenv("Q4_PLE_RING");
++    const int batch=s->picks && (n>=2 && n<=4) && getenv("Q4_PLE_RING");
+     if ((!first || !overlap) && !(s->picks && layer>=(batch?1:3))) {
+         id<MTLCommandBuffer> prefix=[queue commandBuffer];
+         if(layer==1 && s->warm && width>1){
+@@ -474,7 +497,7 @@
+     if (!v || v->slab || v->count || !native_qwen4_index_rotation_masks(index,layer,&gu,&dn) ||
+         gu!=v->gu_disabled || dn!=v->dn_disabled) return 0;
+     if (s->early_layer) {
+-        if (!s->launched || s->early_layer!=layer || width!=3 || first) return 0;
++        if (!s->launched || s->early_layer!=layer || (width<2 || width>4) || first) return 0;
+         stats=s->prior;
+     } else if (!native_qwen4_stage_stats(stage,&stats)) return 0;
+     native_qwen4_route_layout layout[BulkWidth];
+@@ -488,10 +511,10 @@
+         memcpy(keys+8*i,l->plan.keys,8*sizeof(*keys));
+     }
+     // Pin the union in one request. Duplicate keys receive identical views.
+-    // No GPU reader touches the stage until every read has joined.
++    // New jobs require a full join. Resident slots require an explicit read grant.
+     uint64_t begin=q4_clock();
+     if (s->early_layer) {
+-        if (memcmp(keys,s->next_keys,sizeof(s->next_keys))) return 0;
++        if (memcmp(keys,s->next_keys,8*width*sizeof(uint32_t))) return 0;
+         s->early_layer=0;
+     } else if (!native_qwen4_stage_submit(stage,keys,8*width)) return 0;
+     int launched=s->launched!=nil;
+@@ -505,6 +528,13 @@
+     // the next layer uses this group's MoE outputs. Record the next
+     // prefix in order, using its own carry and router destinations.
+     unsigned next=first+width;
++    id<MTLCommandBuffer> isolated=nil;
++    if(ready && s->warm && overlap && next<n && getenv("Q4_ISOLATE")){
++        isolated=cmd;
++        cmd=[queue commandBuffer];
++        cb=(__bridge void *)cmd;
++        ready=cmd!=nil;
++    }
+     if (ready && overlap && next<n) {
+         unsigned count=n-next<BulkWidth ? n-next : BulkWidth;
+         ready=bulk_prefix(s,cb,tokens,next,count,layer,state+width,inputs[bank^1u],router);
+@@ -518,6 +548,13 @@
+     id<MTLCommandBuffer> shared=cmd;
+     int encoded=0;
+     const int submitted=ready;
++    if(isolated){
++        if(!submitted || launched || !getenv("Q4_WARM_PIPE")){
++            native_qwen4_stage_wait(stage,actual,8*width);
++            return 0;
++        }
++        [isolated commit];
++    }
+     if (submitted && !launched) [shared commit];
+     // The preview names pinned offsets only. Stage payloads are off limits
+     // until wait has succeeded and the returned ranges match byte for byte.
+@@ -531,6 +568,8 @@
+     } else if (!native_qwen4_stage_preview(stage,keys,8*width,ranges,&issued,&pending)) {
+         ready=0;
+     }
++    id<MTLCommandBuffer> front=nil;
++    unsigned moved=0;
+     start_encode=q4_clock();
+     if (ready) {
+         void *slab=native_qwen4_stage_buffer(stage);
+@@ -538,9 +577,22 @@
+         cb=(__bridge void *)cmd;
+         encoded=cmd!=nil;
+         if (encoded && width>1) {
+-            int direct=(s->picks && width==3 && getenv("Q4_DIRECT3")) ||
++            int direct=(s->picks && (width>=2 && width<=4) && getenv("Q4_DIRECT3")) ||
+                        (s->warm && getenv("Q4_WARM_DIRECT"));
+-            encoded=q4_group_experts(b,cb,width,layout,ranges,current,state,r,v->gu_s_in,slab,gu,dn,direct);
++            uint64_t hits=0;
++            unsigned limit=0;
++            if(s->picks && deferred && direct && pending>=4 && getenv("Q4_HITS")){
++                if(!q4_stage_hits(stage,keys,8*width,ranges,&hits))encoded=0;
++                if(encoded && hits){
++                    limit=pending>=9?12:6;
++                    front=[queue commandBuffer];
++                    if(!front)encoded=0;
++                }
++            }
++            encoded=encoded && q4_group_experts(b,cb,width,layout,ranges,current,state,r,v->gu_s_in,slab,
++                    gu,dn,direct,(__bridge void *)front,hits,limit,&moved);
++            if(front && encoded)[front commit];
++            else front=nil;
+         } else if (encoded) {
+             native_qwen4_route_job jobs[8];
+             encoded=!native_qwen4_route_bind(&layout[0],ranges,8,layout[0].plan.jobs,8,jobs) &&
+@@ -550,8 +602,8 @@
+                 native_qwen4_reduce_encode(b->reduce,cb,b->routes,current[0].top,r[0].shared,state[0].out,1);
+         }
+         if (encoded && batch && layer==0) {
+-            encoded=!first && width==3 && q4_ple_start(d->ple,cb,s->position);
+-            for (unsigned i=0;encoded && i<3;i++) {
++            encoded=!first && width==n && q4_ple_start(d->ple,cb,s->position,n);
++            for (unsigned i=0;encoded && i<n;i++) {
+                 inputs[0][i].work=inputs[0][0].work;
+                 encoded=bulk_prefix(s,cb,tokens,i,1,1,state+i,inputs[0]+i,router) &&
+                         q4_ple_record(d->ple,s->position+i,i);
+@@ -567,17 +619,29 @@
+         joined_at=q4_clock();
+         int valid=ready && joined && encoded && !memcmp(ranges,actual,8*width*sizeof(*actual));
+         int (^read_next)(void)=nil;
+-        if (s->route_event && s->picks && s->chain && n==3 && layer>=2 && layer<39)
+-            read_next=^int{ return q4_event_read(s,stage,index,layer+1,current); };
++        if (s->route_event && s->picks && s->chain && (n>=2 && n<=4) && layer>=2 && layer<39)
++            read_next=^int{ return q4_event_read(s,stage,index,layer+1,current,width); };
+         id<MTLCommandBuffer> (^prepare)(void)=^id<MTLCommandBuffer>{
+             id<MTLCommandBuffer> next=[queue commandBuffer];
+-            if (!next || first || width!=3 || n!=width) return nil;
++            if (!next || first || (width<2 || width>4) || n!=width) return nil;
+             for (unsigned i=0;i<width;i++)
+                 if (!native_qwen4_shared_runtime_encode(d->shared,(__bridge void *)next,
+                         layer+1,current[i].x,r[i].shared)) return nil;
+             return next;
+         };
+-        if (!q4_submit_pair(queue,shared,cmd,submitted,valid,warm_pipe || s->chain,&go,&ahead,s,read_next,prepare)) return 0;
++        int ok=q4_submit_pair(queue,shared,cmd,submitted,valid,warm_pipe || s->chain,&go,&ahead,s,read_next,prepare);
++        if(front){
++            [front waitUntilCompleted];
++            if(front.status!=MTLCommandBufferStatusCompleted)ok=0;
++            fprintf(stderr,"q4hits %u %u %zu %zu %u %.9f %.9f\n",s->position,layer,issued,pending,moved,
++                front.GPUStartTime,front.GPUEndTime);
++        }
++        if(isolated){
++            [isolated waitUntilCompleted];
++            if(isolated.status!=MTLCommandBufferStatusCompleted)ok=0;
++            fprintf(stderr,"q4isolated %u %u %.9f %.9f\n",layer,first,isolated.GPUStartTime,isolated.GPUEndTime);
++        }
++        if(!ok)return 0;
+         if (warm_pipe) ++current[0].work->pipelined;
+     } else {
+         go=q4_clock();
+@@ -605,11 +669,81 @@
+ }
+
+ #include "accept.inc"
++extern int q4_tail_mix(const native_qwen4_tail *,native_qwen4_prefix *,void *);
++extern int q4_quad_head(native_qwen4_head *,void *,void *const [4],void *const [4],void *const [4],unsigned);
++
++// Compute all four rows but publish only the longest matching prefix.
++// KV and PLE use the same commit boundary as the sequential verifier.
++static unsigned q4_accept_quad(native_qwen4_decode *s,const bulk_carry *rows,const uint32_t *ids) {
++    const native_qwen4_decode_bindings *b=&s->b;
++    if (!s->wide || !s->picks || !rows || !ids || b->tail->head!=native_qwen4_head_encode) return 0;
++    uint64_t start=q4_clock();
++    id<MTLCommandQueue> q=(__bridge id<MTLCommandQueue>)b->queue;
++    id<MTLCommandBuffer> cmd=[q commandBuffer];
++    void *cb=(__bridge void *)cmd;
++    int reuse=s->quad_pool!=nil;
++    if (!reuse) s->quad_pool=[NSMutableArray array];
++    NSUInteger cursor=0;
++    const size_t bytes=4*NATIVE_QWEN4_VOCAB_SIZE;
++    void *rot[4],*mixed[4],*packed[4],*hidden[4],*tokens[4],*logits[4];
++    #define TAKE_HEAD(ptr,len) do { if (!((ptr)=q4_take(s->quad_pool,q.device,(len),&cursor,reuse))) return 0; } while (0)
++    for (unsigned i=0;i<4;i++) {
++        native_qwen4_prefix p=*b->prefix;
++        native_qwen4_tail t=*b->tail;
++        p.position=s->position+i;
++        p.hyper=rows[i].hyper; p.inj=rows[i].inj; p.moe_output=rows[i].out;
++        TAKE_HEAD(rot[i],11*4096);
++        if (i) {
++            TAKE_HEAD(p.hidden,16384);
++            TAKE_HEAD(t.mixed,4096);
++            TAKE_HEAD(t.packed,bytes);
++            TAKE_HEAD(t.logits,bytes);
++            TAKE_HEAD(t.token,4);
++        }
++        mixed[i]=t.mixed; hidden[i]=p.hidden; packed[i]=t.packed;
++        tokens[i]=t.token; logits[i]=t.logits;
++        if (!q4_tail_mix(&t,&p,cb)) return 0;
++    }
++    #undef TAKE_HEAD
++    if (s->quad_pool.count!=19 || (reuse && cursor!=19)) return 0;
++    if (!q4_quad_head(b->tail->context,cb,mixed,rot,packed,s->head_rows)) return 0;
++    for (unsigned i=0;i<4;i++)
++        if (!native_qwen4_vocab_encode(b->tail->vocab,cb,packed[i],logits[i],tokens[i])) return 0;
++    if (!bulk_fence(cmd)) return 0;
++    unsigned keep=0;
++    for (unsigned i=0;i<4;i++) {
++        id<MTLBuffer> pick=(__bridge id<MTLBuffer>)tokens[i];
++        id<MTLBuffer> probs=(__bridge id<MTLBuffer>)logits[i];
++        id<MTLBuffer> h=(__bridge id<MTLBuffer>)hidden[i];
++        if (!pick.contents || !probs.contents || !h.contents || h.length<16384) return 0;
++        uint32_t token;
++        memcpy(&token,pick.contents,4);
++        if (token>=NATIVE_QWEN4_VOCAB_SIZE) return 0;
++        s->picks[i]=token;
++        if (s->scores) memcpy(s->scores+i*NATIVE_QWEN4_VOCAB_SIZE,probs.contents,bytes);
++        memcpy(s->wide+8192*i,h.contents,16384);
++        keep=i+1;
++        if (keep==4 || token!=ids[keep]) break;
++    }
++    // Leave the externally readable model state at the committed row.
++    if (keep>1) {
++        id<MTLBuffer> dst=(__bridge id<MTLBuffer>)logits[0];
++        id<MTLBuffer> src=(__bridge id<MTLBuffer>)logits[keep-1];
++        memcpy(dst.contents,src.contents,bytes);
++        memcpy(((__bridge id<MTLBuffer>)hidden[0]).contents,s->wide+8192*(keep-1),16384);
++        memcpy(((__bridge id<MTLBuffer>)tokens[0]).contents,&s->picks[keep-1],4);
++    }
++    fprintf(stderr,"q4quad %u %u %u %d %llu %.9f\n",s->position,s->head_rows,keep,reuse,
++            q4_clock()-start,cmd.GPUEndTime-cmd.GPUStartTime);
++    return keep;
++}
++
+
+ // Called with all forty layers fenced. The first token is the verified
+ // anchor. Stop at the first mismatch and never expose suffix predictions.
+ static unsigned q4_accept(native_qwen4_decode *s,const bulk_carry *rows,
+                           const uint32_t *ids,unsigned n) {
++    if(n==4 && s->head_rows==4)return q4_accept_quad(s,rows,ids);
+     if (n==3 && s->head_rows) return q4_accept_joint(s,rows,ids);
+     const native_qwen4_decode_bindings *b=&s->b;
+     id<MTLCommandQueue> q=(__bridge id<MTLCommandQueue>)b->queue;
+@@ -665,13 +799,14 @@
+     if (!a || a->count!=10240 || a->files!=80) return 0;
+     s->invalid=1;
+     id<MTLDevice> dev=[(__bridge id<MTLCommandQueue>)s->b.queue device];
+-    if (s->picks && n==3 && s->chain && getenv("Q4_BANK24") &&
++    if (s->picks && (n>=2 && n<=4) && s->chain && getenv("Q4_BANK24") &&
+         getenv("Q4_ROUTE_EVENT") && !s->route_event) {
+         s->route_event=[dev newSharedEvent];
+         if (![s->route_event respondsToSelector:@selector(waitUntilSignaledValue:timeoutMS:)]) return 0;
+     }
+     const uint64_t alloc_begin=q4_clock();
+-    const int pooled=s->picks && n==3 && getenv("Q4_HC3") && getenv("Q4_POOL");
++    const int pair=s->picks && n==2 && getenv("Q4_PAIR") && getenv("Q4_PROMPT_TILES") && getenv("Q4_HC3") && getenv("Q4_POOL");
++    const int pooled=s->picks && (n==4 || n==3 || pair) && getenv("Q4_HC3") && getenv("Q4_POOL");
+     const int reuse=pooled && s->pool!=nil;
+     NSUInteger cursor=0;
+     __attribute__((objc_precise_lifetime)) NSMutableArray *keep=reuse?s->pool:[NSMutableArray array];
+@@ -679,12 +814,12 @@
+     bulk_row rows[BulkWidth]={0};
+     bulk_inputs inputs[2][BulkWidth]={0};
+     q4_group work={0};
+-    work.use3=s->picks && n==3 && getenv("Q4_HC3")!=NULL;
++    work.use3=pair?2:s->picks && n==3 && getenv("Q4_HC3")!=NULL;
+     work.warm_loop=s->warm && getenv("Q4_WARM_LOOP");
+-    work.prompt_hc=work.warm_loop && n==63 && getenv("Q4_PROMPT_TILES");
++    work.prompt_hc=((s->picks && n==4) || (work.warm_loop && n==63)) && getenv("Q4_PROMPT_TILES");
+     inputs[0][0].work=inputs[1][0].work=&work;
+ #define BULK_GET(dst,len) do { if (!((dst)=q4_take(keep,dev,(len),&cursor,reuse))) return 0; } while (0)
+-    for (unsigned i=0;i<n;i++) {
++    for (unsigned i=0;i<(pooled?4:n);i++) {
+         BULK_GET(carry[i].hyper,16384);
+         BULK_GET(carry[i].inj,8);
+         BULK_GET(carry[i].out,4096);
+@@ -693,7 +828,7 @@
+         bulk_row *r=&rows[i];
+         // The LM5 and routed shaders have eight fixed Metal bindings even
+         // at smaller widths. Keep distinct, sized resources for all of them.
+-        if (pooled && i>=n) {
++        if (pooled && i>=4) {
+             BULK_GET(work.rotated[i],8192);
+             BULK_GET(work.raw[i],32768);
+             BULK_GET(r->gu_in,32768);
+@@ -707,7 +842,7 @@
+             BULK_GET(inputs[j][i].x,4096);
+             BULK_GET(inputs[j][i].top,32);
+         }
+-        if ((work.use3 && i<3) || (work.prompt_hc && i<4)) {
++        if ((pooled && i<4) || (work.use3 && i<3) || (work.prompt_hc && i<4)) {
+             BULK_GET(work.hc_norm[i],16384);
+             BULK_GET(work.hc_down[i],512);
+             BULK_GET(work.hc_act[i],512);
+@@ -730,29 +865,29 @@
+     }
+ #undef BULK_GET
+     if (pooled) {
+-        if (keep.count!=132 || (reuse && cursor!=keep.count)) return 0;
++        if (keep.count!=160 || (reuse && cursor!=keep.count)) return 0;
+         if (!reuse) s->pool=keep;
+     }
+     if (s->picks) fprintf(stderr,"q4pool %u %d %d %lu %llu\n",s->position,pooled,reuse,
+                            (unsigned long)keep.count,q4_clock()-alloc_begin);
+     size_t slots=s->picks && getenv("Q4_BANK24") ? 40*24 : BulkWidth*8;
+-    if (slots==40*24 && n>3) return 0;
++    if (slots==40*24 && n>4) return 0;
+     size_t expected_slots=slots==40*24 ? 40*Q4_VERIFY_SLOTS : slots;
+     native_qwen4_stage *stage=s->reuse ? s->reuse : native_qwen4_stage_create((__bridge void *)dev,a->fds,
+-        a->files,a->records,a->count,slots*1318912u,4);
++        a->files,a->records,a->count,slots==40*24?Q4_VERIFY_BUDGET:slots*1318912u,4);
+     if (!stage) return 0;
+     if (s->picks) s->reuse=stage;
+     native_qwen4_cold_stats initial={0};
+     int ok=native_qwen4_stage_stats(stage,&initial) && native_qwen4_token_prefill_begin(s->b.prefix->cache,n);
+     extern int q4_ple_plan(void *,unsigned,const uint32_t *,unsigned);
+     extern int q4_ple_release(void *);
+-    int batch=ok && s->picks && n==3 && getenv("Q4_PLE_GROUP")!=NULL;
++    int batch=ok && s->picks && (n>=2 && n<=4) && getenv("Q4_PLE_GROUP")!=NULL;
+     if (batch && !q4_ple_plan(s->b.ple,s->position,tokens,n)) { ok=0; batch=0; }
+     int prompt=ok && s->warm && n==63 && !s->position && getenv("Q4_PROMPT_TILES");
+     if(prompt && !q4_ple_plan(s->b.ple,0,tokens,n)){ok=0;prompt=0;}
+     unsigned groups=0,advanced=0;
+     for (unsigned l=0;ok && l<40;l++) {
+-        unsigned width=l==1 && !prompt && !(s->picks && n==3 && getenv("Q4_PLE_RING")) ? 1 : BulkWidth;
++        unsigned width=l==1 && !prompt && !(s->picks && (n>=2 && n<=4) && getenv("Q4_PLE_RING")) ? 1 : BulkWidth;
+         for (unsigned j=0;ok && j<n;j+=width) @autoreleasepool {
+             unsigned count=n-j<width ? n-j : width;
+             ok=bulk_group(s,tokens,j,count,l,carry+j,rows,inputs,n,&advanced,stage,index,store,router);
+@@ -767,8 +902,8 @@
+         ok=0;
+     }
+     if (s->early_layer) {
+-        native_qwen4_stage_range discard[24];
+-        native_qwen4_stage_wait(stage,discard,24);
++        native_qwen4_stage_range discard[32];
++        native_qwen4_stage_wait(stage,discard,8*n);
+         s->early_layer=0;
+         ok=0;
+     }
+@@ -788,6 +923,7 @@
+         (s->picks || native_qwen4_token_prefill_finish(s->b.prefix->cache));
+     if (!s->reuse) native_qwen4_stage_destroy(stage);
+     if (!ok) return 0;
++    fprintf(stderr,"q4grid %u %u %u %u\n",s->position,n,rows[0].grids,rows[0].experts);
+     if (s->picks) {
+         fprintf(stderr,"q4share %u %u %u\n",s->position,rows[0].jobs,rows[0].packets);
+         fprintf(stderr,"q4direct3 %u %u\n",s->position,rows[0].direct);
+@@ -795,6 +931,8 @@
+         fprintf(stderr,"q4verify_tile %u %u %u\n",s->position,work.tiles,work.tokens);
+         fprintf(stderr,"q4six %s %u %u\n",getenv("Q4_PROMPT_TILES")?"F":"A",s->position,work.hc_blocks);
+         fprintf(stderr,"q4hc3 %u %u\n",s->position,work.hc_blocks);
++        if(n==4 && work.tiles4!=74)return 0;
++        if(n==4)fprintf(stderr,"q4four %u %u\n",s->position,work.tiles4);
+         if (work.hc_blocks!=(work.use3?74u:0u)) return 0;
+         unsigned keep=q4_accept(s,carry,tokens,n);
+         if (!keep || keep>n || !q4_checkpoint(s->b.ple,s->position+keep,keep-1,1) ||
+--- a/native_qwen4_hc_mix.m
++++ b/native_qwen4_hc_mix.m
+@@ -62,7 +62,7 @@
+     size_t elements,offset;
+ } binding;
+
+-static int encode(native_qwen4_hc_mix *s,void *command,unsigned op,
++static int encode_width(int pair,native_qwen4_hc_mix *s,void *command,unsigned op,
+     unsigned groups,const binding *args,uint32_t dense_n) {
+     if (!s || !command) return 0;
+     id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
+@@ -96,12 +96,17 @@
+         unsigned cfg[]={dense_n&65535u,dense_n>>16};
+         [enc setBytes:cfg length:sizeof cfg atIndex:count];
+     }
+-    unsigned rows=op>=START4?4:op>=START3?3:1;
++    unsigned rows=op>=START4?4:op>=START3?(pair?2:3):1;
+     unsigned size=spin && (dense_n&65535u)==256 ? 256 : threads[op];
+     [enc dispatchThreadgroups:MTLSizeMake(spin?rows:groups,spin?1:rows,1)
+         threadsPerThreadgroup:MTLSizeMake(size,1,1)];
+     [enc endEncoding];
+     return 1;
++}
++
++static int encode(native_qwen4_hc_mix *s,void *command,unsigned op,
++    unsigned groups,const binding *args,uint32_t dense_n) {
++    return encode_width(0,s,command,op,groups,args,dense_n);
+ }
+
+ int native_qwen4_hc_mix_norm_encode(native_qwen4_hc_mix *s,void *command,
+@@ -155,7 +160,7 @@
+         args[i+7]=(binding){finish?(mlp?g->result[i]:g->x[i]):g->hyper[i],finish?2048:8192,0};
+         args[i+10]=(binding){g->inj[i],4,0};
+     }
+-    return encode(b->mix,cmd,finish?END3:START3,finish?9:4,args,0);
++    return encode_width(g->use3==2,b->mix,cmd,finish?END3:START3,finish?9:4,args,0);
+ }
+ int hc_spin3(native_qwen4_hc_mix *mix,void *cmd,q4_group *g,void *signs,unsigned n,unsigned fmt) {
+     if(n!=256 && n!=8192)return 0;
+@@ -164,7 +169,7 @@
+         args[i+1]=(binding){n==256?g->hc_down[i]:g->hc_norm[i],n,0};
+         args[i+4]=(binding){g->hc_rot[i],2*n,0};
+     }
+-    return encode(mix,cmd,SPIN3,1,args,(fmt<<16)|n);
++    return encode_width(g->use3==2,mix,cmd,SPIN3,1,args,(fmt<<16)|n);
+ }
+
+ int hc_edges4(native_qwen4_hc_block *b,void *cmd,q4_group *g,int mlp,int finish){
+--- a/native_qwen4_hc_project.m
++++ b/native_qwen4_hc_project.m
+@@ -13,7 +13,7 @@
+ #endif
+
+ struct native_qwen4_hc_project {
+-    id<MTLComputePipelineState> rotate,dot,three,four;
++    id<MTLComputePipelineState> rotate,dot,three,four,two;
+ };
+ typedef struct {
+     unsigned fmt;
+@@ -38,11 +38,12 @@
+             return NULL;
+         }
+         text=[text stringByAppendingString:@"\ntemplate<uint Bits>\ninline float4 q4_hc_lm4(device const float *x,device const float *y,device const float *z,device const float *u,\n                        device const uint *p,device const float *lut,float scale,uint lane,uint n) {\n    float4 sums=0;\n    for (uint base=0;base<n;base+=256,p+=8*Bits) {\n        uint lo=p[lane],hi=0;\n        if (Bits==5) hi=((device const uchar *)(p+32))[lane];\n        if (Bits==6) hi=((device const ushort *)(p+32))[lane];\n        if (Bits==8) hi=p[32+lane];\n        #pragma unroll\n        for (uint j=0;j<8;++j) {\n            float a=lut[hc_lane_index<Bits>(lo,hi,j)];\n            float weight=Bits>=6 ? float(half(a)) : a*scale;\n            uint i=base+lane+32*j;\n            sums=fma(float4(x[i],y[i],z[i],u[i]),float4(weight),sums);\n        }\n    }\n    return sums;\n}\n\nkernel void q4_hc_four(device const float *x [[buffer(0)]],\n    device const uint *codes [[buffer(1)]],device const uchar *scales [[buffer(2)]],\n    device const float *lut [[buffer(3)]],device const half *post [[buffer(4)]],\n    device bfloat *a [[buffer(5)]],constant uint2 &config [[buffer(6)]],\n    device const float *y [[buffer(7)]], device const float *z [[buffer(8)]],\n    device bfloat *b [[buffer(9)]], device bfloat *c [[buffer(10)]],\n    device const float *u [[buffer(11)]], device bfloat *d [[buffer(12)]],\n    uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {\n    uint n=config.x,fmt=config.y;\n    float4 s=0;\n    if (fmt) {\n        device const uint *p=codes+row*(n/32)*(fmt==12 ? 4 : fmt);\n        float scale=float(((device const half *)scales)[row]);\n        if (fmt==4) s=q4_hc_lm4<4>(x,y,z,u,p,lut,scale,lane,n);\n        else if (fmt==5) s=q4_hc_lm4<5>(x,y,z,u,p,lut,scale,lane,n);\n        else if (fmt==6) s=q4_hc_lm4<6>(x,y,z,u,p,lut,scale,lane,n);\n        else if (fmt==8) s=q4_hc_lm4<8>(x,y,z,u,p,lut,scale,lane,n);\n        else for (uint i=lane;i<n;i+=32) {\n            float weight=float(half(lut[hc_index(p,n,fmt,i)]));\n            s=fma(float4(x[i],y[i],z[i],u[i]),float4(weight),s);\n        }\n        s=float4(simd_sum(s.x),simd_sum(s.y),simd_sum(s.z),simd_sum(s.w));\n        if (fmt>=6) s*=scale;\n    } else {\n        device const uchar *p=(device const uchar *)codes;\n        for (uint i=lane;i<n;i+=32) {\n            uint j=row*n+i;\n            uint idx=(p[j/2]>>((i%2)*4))&15;\n            float weight=hc_e2m1[idx]*hc_e4m3(scales[j/16])*lut[0];\n            s=fma(float4(x[i],y[i],z[i],u[i]),float4(weight),s);\n        }\n        s=float4(float(bfloat(simd_sum(s.x))),float(bfloat(simd_sum(s.y))),\n                 float(bfloat(simd_sum(s.z))),float(bfloat(simd_sum(s.w))))*float(post[row]);\n    }\n    if (!lane) {\n        a[row]=bfloat(s.x);\n        b[row]=bfloat(s.y);\n        c[row]=bfloat(s.z); d[row]=bfloat(s.w);\n    }\n}\n"];
++        text=[text stringByAppendingString:@HC_PAIR_SOURCE];
+         NSError *err=nil;
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&err];
+-        id<MTLComputePipelineState> pipes[4];
+-        for (unsigned i=0;i<4;i++) {
+-            id<MTLFunction> f=[lib newFunctionWithName:i==3 ? @"q4_hc_four" : i==2 ? @"q4_hc_three" : i ? @"qwen4_hc_project_lane_dot" :
++        id<MTLComputePipelineState> pipes[5];
++        for (unsigned i=0;i<5;i++) {
++            id<MTLFunction> f=[lib newFunctionWithName:i==4 ? @"q4_hc_two" : i==3 ? @"q4_hc_four" : i==2 ? @"q4_hc_three" : i ? @"qwen4_hc_project_lane_dot" :
+                                                           @"qwen4_hc_project_rotate_1024"];
+             id<MTLComputePipelineState> s=f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+             if (s.device!=dev || s.threadExecutionWidth!=32 ||
+@@ -54,13 +55,13 @@
+             pipes[i]=s;
+         }
+         native_qwen4_hc_project *p=calloc(1,sizeof(*p));
+-        if (p) { p->rotate=pipes[0]; p->dot=pipes[1]; p->three=pipes[2]; p->four=pipes[3]; }
++        if (p) { p->rotate=pipes[0]; p->dot=pipes[1]; p->three=pipes[2]; p->four=pipes[3]; p->two=pipes[4]; }
+         return p;
+     }
+ }
+
+ void native_qwen4_hc_project_destroy(native_qwen4_hc_project *p) {
+-    if (p) { p->rotate=nil; p->dot=nil; p->three=nil; p->four=nil; free(p); }
++    if (p) { p->rotate=nil; p->dot=nil; p->three=nil; p->four=nil; p->two=nil; free(p); }
+ }
+
+ void native_qwen4_hc_project_close(native_qwen4_hc_project_weights *w) {
+@@ -400,7 +401,7 @@
+     if (!e) return 0;
+     id<MTLBuffer> bindings[]={rot[0],a->codes,a->scales,a->table,a->post,out[0],
+                               nil,rot[1],rot[2],out[1],out[2]};
+-    [e setComputePipelineState:w->pipes.three];
++    [e setComputePipelineState:(g->use3==2?w->pipes.two:w->pipes.three)];
+     for(int i=0;i<11;i++) if (i!=6) [e setBuffer:bindings[i] offset:0 atIndex:i];
+     [e setBytes:cfg length:sizeof cfg atIndex:6];
+     [e dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+@@ -467,9 +468,9 @@
+ // The two tiles use distinct carry buffers. Only the transient HC scratch
+ // is recycled, after its last user on the tracked serial command buffer.
+ int prompt_mix(native_qwen4_hc_block *b,void *cmd,unsigned layer,int mlp,q4_group *g,unsigned width){
+-    if(width==3)return q4_hc_block3(b,cmd,layer,mlp,g);
++    if(width==3 || (width==2 && g->use3==2))return q4_hc_block3(b,cmd,layer,mlp,g);
+     native_qwen4_hc_project_weights *w=b->project_context;
+-    if(!g->prompt_hc || (width!=7 && width!=8) || !w || !cmd || layer!=w->layer ||
++    if(!g->prompt_hc || (width!=4 && width!=7 && width!=8) || !w || !cmd || layer!=w->layer ||
+        b->down_rows!=256 || !b->raw || !b->inject_weight || !b->mix ||
+        b->down_project!=native_qwen4_hc_project_down ||
+        b->up_project!=native_qwen4_hc_project_up || !w->pipes.four)return 0;
+--- a/native_qwen4_head.m
++++ b/native_qwen4_head.m
+@@ -21,9 +21,10 @@
+     __strong id<MTLComputePipelineState> pipeline, prepare;
+     __strong id<MTLBuffer> packed, luts, scratch;
+     uint32_t lanes, four_rows, group_count;
+-    __strong id<MTLBuffer> indices;
++    __strong id<MTLBuffer> indices,rows,code4,scale4;
++    __strong id<MTLComputePipelineState> pack4,scan4,refine4;
+     __strong id<MTLComputePipelineState> ranked;
+-    __strong id<MTLComputePipelineState> joint[3];
++    __strong id<MTLComputePipelineState> joint[3], quad;
+ };
+
+ // Verify the exact bytes bound to Metal, including headers, row maps and
+@@ -82,12 +83,15 @@
+
+ void native_qwen4_head_destroy(native_qwen4_head *s) {
+     if (!s) return;
++    s->rows=nil;s->code4=nil;s->scale4=nil;
++    s->pack4=nil;s->scan4=nil;s->refine4=nil;
+     s->packed=nil;
+     s->luts=nil;
+     s->pipeline=nil;
+     s->prepare=nil;
+     s->scratch=nil; s->indices=nil; s->ranked=nil;
+     for (unsigned i=0;i<3;i++) s->joint[i]=nil;
++    s->quad=nil;
+     free(s);
+ }
+
+@@ -107,6 +111,8 @@
+             errno=ENOTSUP;
+             return NULL;
+         }
++        text=[text stringByAppendingString:@DRAFT_SCREEN_SOURCE];
++        text=[text stringByAppendingString:@HEAD_PAIR_SOURCE];
+         NSError *failure=nil;
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
+         id<MTLFunction> fn=[lib newFunctionWithName:@"qwen4_head_four"];
+@@ -138,6 +144,20 @@
+                 s->joint[i].maxTotalThreadsPerThreadgroup<Threads) {
+                 native_qwen4_head_destroy(s);
+                 return NULL;
++            }
++        }
++        id<MTLFunction> qf=[lib newFunctionWithName:@"q4_quad4"];
++        if(qf)s->quad=[dev newComputePipelineStateWithFunction:qf error:&failure];
++        if(!s->quad || s->quad.threadExecutionWidth!=32 || s->quad.maxTotalThreadsPerThreadgroup<Threads){
++            native_qwen4_head_destroy(s);return NULL;
++        }
++        if (getenv("Q4_SCREEN")) {
++            s->pack4=lamq_pipeline(dev,lib,(LamqKernel){@"draft_pack",256,32},&failure);
++            s->scan4=lamq_pipeline(dev,lib,(LamqKernel){@"draft_scan",128,32},&failure);
++            if(getenv("Q4_REFINE"))
++                s->refine4=lamq_pipeline(dev,lib,(LamqKernel){@"draft_refine",128,32},&failure);
++            if(!s->pack4 || !s->scan4 || (getenv("Q4_REFINE") && !s->refine4)){
++                native_qwen4_head_destroy(s);return NULL;
+             }
+         }
+         if (getenv("Q4_RANKED")) {
+@@ -188,6 +208,19 @@
+     for (unsigned i=0;i<5;++i) [e setBuffer:args[i] offset:0 atIndex:i];
+     [e setComputePipelineState:s->prepare];
+     [e dispatchThreadgroups:MTLSizeMake(16,1,1) threadsPerThreadgroup:MTLSizeMake(Threads,1,1)];
++    if (limit==98304 && s->scan4) {
++        [e setBuffer:s->rows offset:0 atIndex:6];
++        [e setBuffer:s->code4 offset:0 atIndex:7];
++        [e setBuffer:s->scale4 offset:0 atIndex:8];
++        [e setComputePipelineState:s->scan4];
++        [e dispatchThreadgroups:MTLSizeMake(98304*32/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
++        if(s->refine4){
++            [e setComputePipelineState:s->refine4];
++            [e dispatchThreadgroups:MTLSizeMake(98304/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
++        }
++        [e endEncoding];
++        return 1;
++    }
+     [e setComputePipelineState:s->pipeline];
+     [e setBytes:&s->lanes length:sizeof(s->lanes) atIndex:5];
+     // The first 33 logits come from prepare. Head rows 33..16416 are
+@@ -216,6 +249,33 @@
+
+ #include "native_qwen4_vocab.h"
+ extern int q4_rank_map(native_qwen4_vocab *,id<MTLDevice>,uint32_t *,unsigned);
++extern int screen_rows(native_qwen4_vocab *,uint32_t *);
++static int screen_init(native_qwen4_head *s,native_qwen4_vocab *v) {
++    id<MTLDevice> dev=s->pipeline.device;
++    const unsigned count=98304;
++    s->rows=allocate(dev,count*4);
++    s->code4=allocate(dev,count*1024);
++    s->scale4=allocate(dev,count*128);
++    if (!s->rows || !s->code4 || !s->scale4 || !screen_rows(v,s->rows.contents))return 0;
++    id<MTLCommandQueue> queue=[dev newCommandQueue];
++    id<MTLCommandBuffer> cmd=[queue commandBuffer];
++    id<MTLComputeCommandEncoder> e=[cmd computeCommandEncoder];
++    if(!e)return 0;
++    [e setComputePipelineState:s->pack4];
++    [e setBuffer:s->packed offset:0 atIndex:0];
++    [e setBuffer:s->luts offset:0 atIndex:1];
++    [e setBuffer:s->rows offset:0 atIndex:6];
++    [e setBuffer:s->code4 offset:0 atIndex:7];
++    [e setBuffer:s->scale4 offset:0 atIndex:8];
++    [e dispatchThreadgroups:MTLSizeMake(count*64/256,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
++    [e endEncoding];
++    [cmd commit];
++    [cmd waitUntilCompleted];
++    if(cmd.status!=MTLCommandBufferStatusCompleted)return 0;
++    fprintf(stderr,"q4screen %u %u %u %.9f\n",count,count*(1024+128+4),s->refine4!=nil,cmd.GPUEndTime-cmd.GPUStartTime);
++    return 1;
++}
++
+ int q4_init_rows(native_qwen4_head *s,native_qwen4_vocab *v) {
+     if (!s || !s->four_rows || !s->ranked || s->lanes!=16 ||
+         s->ranked.maxTotalThreadsPerThreadgroup<256 || s->ranked.threadExecutionWidth!=32) return 0;
+@@ -223,6 +283,55 @@
+     s->indices=allocate(s->pipeline.device,cap*4);
+     int n=q4_rank_map(v,s->pipeline.device,s->indices.contents,cap);
+     if (n<=0 || n%64) return 0;
++    if(s->scan4 && !screen_init(s,v))return 0;
+     s->group_count=n/64;
+     return 1;
+ }
++
++// Each row keeps its own rotations, 33 special logits and packed output.
++// Buffers are distinct allocations owned by the caller and tracked to fence.
++int q4_quad_head(native_qwen4_head *s,void *command,void *const inputs[4],
++                  void *const rotations[4],void *const outputs[4],unsigned rows) {
++    if (!s || !command || !inputs || !rotations || !outputs || s->lanes!=16 || !s->four_rows ||
++        rows!=4) return 0;
++    id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
++    if (cb.status!=MTLCommandBufferStatusNotEnqueued || cb.device!=s->pipeline.device) return 0;
++    id<MTLBuffer> args[14]={s->packed,s->luts};
++    const size_t sizes[14]={PackedBytes,LutBytes,ScratchBytes,ScratchBytes,ScratchBytes,ScratchBytes,
++                            4*248320,4*248320,4*248320,4*248320,4096,4096,4096,4096};
++    for (unsigned i=0;i<4;i++) {
++        args[i+2]=(__bridge id<MTLBuffer>)rotations[i];
++        args[i+6]=(__bridge id<MTLBuffer>)outputs[i];
++        args[i+10]=(__bridge id<MTLBuffer>)inputs[i];
++    }
++    uint64_t gpu[14]={0},host[14]={0};
++    for (unsigned i=0;i<14;i++) {
++        id<MTLBuffer> buf=args[i];
++        if (buf.device!=cb.device || buf.length<sizes[i] ||
++            buf.hazardTrackingMode!=MTLHazardTrackingModeTracked) return 0;
++        if (@available(macOS 13.0,*)) gpu[i]=buf.gpuAddress;
++        if (buf.storageMode==MTLStorageModeShared) {
++            host[i]=(uintptr_t)buf.contents;
++            if (!host[i]) return 0;
++        } else if (buf.storageMode!=MTLStorageModePrivate) return 0;
++        for (unsigned j=0;j<i;j++)
++            if (buf==args[j] || overlap(gpu[i],gpu[j],sizes[i],sizes[j]) ||
++                overlap(host[i],host[j],sizes[i],sizes[j])) return 0;
++    }
++    id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
++    if (!e) return 0;
++    [e setComputePipelineState:s->prepare];
++    [e setBuffer:s->packed offset:0 atIndex:0];
++    for (unsigned i=0;i<4;i++) {
++        [e setBuffer:args[2+i] offset:0 atIndex:2];
++        [e setBuffer:args[10+i] offset:0 atIndex:3];
++        [e setBuffer:args[6+i] offset:0 atIndex:4];
++        [e dispatchThreadgroups:MTLSizeMake(16,1,1) threadsPerThreadgroup:MTLSizeMake(Threads,1,1)];
++    }
++    [e setComputePipelineState:s->quad];
++    for (unsigned i=0;i<10;i++) [e setBuffer:args[i] offset:0 atIndex:i];
++    NSUInteger tiles=16384u+(248320u-16417u+rows-1)/rows;
++    [e dispatchThreadgroups:MTLSizeMake((tiles+15)/16,1,1) threadsPerThreadgroup:MTLSizeMake(Threads,1,1)];
++    [e endEncoding];
++    return 1;
++}
+--- a/native_qwen4_model.m
++++ b/native_qwen4_model.m
+@@ -1357,3 +1357,10 @@
+     m->step_ready=1;
+     return 1;
+ }
++
++extern float q4_draft_margin(native_qwen4_vocab *,void *,uint32_t,int);
++float q4_get_margin(native_qwen4_model *m,uint32_t id) {
++    if (!draft_ready(m) || !m->mode.active) return -1;
++    native_qwen4_tail *t=&m->w->tail;
++    return q4_draft_margin(t->vocab,t->packed,id,!m->mode.disabled);
++}
+--- a/native_qwen4_ple_conv.m
++++ b/native_qwen4_ple_conv.m
+@@ -58,7 +58,7 @@
+     uint32_t position,void *hidden,void *key,void *value,
+     const native_qwen4_ple_conv_weights *w) {
+     if (!s || !command || !w ||
+-        (s->batch ? (s->batch!=(__bridge id<MTLCommandBuffer>)command || s->pending>=(s->prompt_width?s->prompt_width:3)) : s->pending!=0) ||
++        (s->batch ? (s->batch!=(__bridge id<MTLCommandBuffer>)command || s->pending>=(s->prompt_width?s->prompt_width:4)) : s->pending!=0) ||
+         position!=s->position+s->pending ||
+         position==UINT32_MAX) return 0;
+     id<MTLDevice> dev=s->pipeline.device;
+--- a/native_qwen4_ple_runtime.m
++++ b/native_qwen4_ple_runtime.m
+@@ -5,7 +5,7 @@
+ #include "undo.h"
+ struct native_qwen4_ple_runtime {
+     q4_undo undo;
+-    unsigned batch;
++    unsigned batch,group_size;
+     native_qwen4_ple_ids before;
+     native_qwen4_aux *aux;
+     native_qwen4_ple_lookup *lookup;
+@@ -93,8 +93,8 @@
+     native_qwen4_ple_runtime *s=ctx;
+     if (!s || s->invalid || s->encoded || s->history.pending || i>=4) return 0;
+     if (s->batch) {
+-        if (s->batch!=4 || !restore || i>=3 || s->saved[i].position!=pos ||
+-            !q4_ple_resolve(s->conv,pos,i+1,&s->undo)) return 0;
++        if (s->batch!=s->group_size+1 || !restore || i>=s->group_size || s->saved[i].position!=pos ||
++            !q4_ple_resolve(s->conv,pos,i+1,s->group_size,&s->undo)) return 0;
+         s->history=s->saved[i];
+         s->batch=0;
+         fprintf(stderr,"q4ple_ring %u %u\n",pos-i-1,i+1);
+--- a/native_qwen4_project.m
++++ b/native_qwen4_project.m
+@@ -27,6 +27,9 @@
+         }
+         NSString *text=[NSString stringWithUTF8String:source];
+         if (!text) return NULL;
++        NSRange cut=[text rangeOfString:@"// Q4_PAIR_COLUMNS is fixed"];
++        if(cut.location==NSNotFound)return NULL;
++        text=[[text substringToIndex:cut.location] stringByAppendingString:@PACKET_FOUR_SOURCE];
+         NSError *failure=nil;
+         MTLCompileOptions *options=lamq_safe_options(NO);
+         id<MTLLibrary> library=[(__bridge id<MTLDevice>)device
+@@ -127,13 +130,41 @@
+ }
+
+ #include "plan.h"
+-_Static_assert(sizeof(q4_packet)==24,"Metal packet layout changed");
++_Static_assert(sizeof(q4_packet)==28,"Metal packet layout changed");
+
+ // Private bulk-group interface. Caller owns distinct tracked allocations
+ // and must keep this exact slab generation pinned through the fence.
+-int q4_pairs(native_qwen4_project *p,void *command,void *slab,void *const tables[7],
++
++// Validate all visits, including repeated uses of a slot at another
++// position. A whole packet goes to exactly one of the two commands.
++static inline int q4_hit_plan(q4_schedule *all,q4_schedule *early,uint64_t mask,
++                              unsigned width,unsigned limit){
++    if(!all || !early || all==early || !width || width>8 || !all->count ||
++        all->count>8*width || !limit)return 0;
++    uint64_t seen=0;
++    q4_schedule a={0},b={0};
++    for(unsigned i=0;i<all->count;i++){
++        q4_packet p=all->packets[i];
++        unsigned slots[4]={p.first,p.second,p.third,p.fourth};
++        if(p.first>=8*width)return 0;
++        unsigned hit=(mask>>p.first)&1;
++        for(unsigned j=0;j<4;j++){
++            unsigned k=slots[j];
++            if(k==UINT32_MAX)continue;
++            if(k>=8*width || (seen&(UINT64_C(1)<<k)) || ((mask>>k)&1)!=hit)return 0;
++            seen|=UINT64_C(1)<<k;
++        }
++        q4_schedule *dst=hit && a.count<limit?&a:&b;
++        dst->packets[dst->count++]=p;
++    }
++    if(seen!=(UINT64_MAX>>(64-8*width)) || !a.count || !b.count)return 0;
++    *early=a;
++    *all=b;
++    return 1;
++}
++int q4_partition(native_qwen4_project *p,void *command,void *slab,void *const tables[7],
+              const native_qwen4_route_job (*jobs)[8],unsigned width,
+-             void *const x[8],void *const y[8],unsigned *packets) {
++             void *const x[8],void *const y[8],unsigned *packets,void *front,uint64_t hits,unsigned limit,unsigned *moved) {
+     if (!p || !p->pairs || !command || !slab || !tables || !x || !y || !packets) return 0;
+     id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
+     id<MTLBuffer> b=(__bridge id<MTLBuffer>)slab;
+@@ -160,6 +191,23 @@
+     }
+     for (unsigned i=12;i<20;++i)
+         for (unsigned j=0;j<i;++j) if (all[i]==all[j]) return 0;
++    *packets=s.count;
++    if(front){
++        id<MTLCommandBuffer> pre=(__bridge id<MTLCommandBuffer>)front;
++        q4_schedule early;
++        if(dn || !moved || pre==cb || pre.commandQueue!=cb.commandQueue ||
++           pre.status!=MTLCommandBufferStatusNotEnqueued ||
++           !q4_hit_plan(&s,&early,hits,width,limit))return 0;
++    id<MTLComputeCommandEncoder> enc=[pre computeCommandEncoder];
++    if (!enc) return 0;
++    [enc setComputePipelineState:p->pairs];
++    for (unsigned i=0;i<20;++i) [enc setBuffer:all[i] offset:0 atIndex:i+(i>=4)];
++    [enc setBytes:early.packets length:early.count*sizeof(q4_packet) atIndex:4];
++    [enc dispatchThreadgroups:MTLSizeMake(early.count*(rows/64),1,1)
++        threadsPerThreadgroup:MTLSizeMake(256,1,1)];
++    [enc endEncoding];
++        *moved=early.count;
++    }
+     id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+     if (!enc) return 0;
+     [enc setComputePipelineState:p->pairs];
+@@ -168,6 +216,12 @@
+     [enc dispatchThreadgroups:MTLSizeMake(s.count*(rows/64),1,1)
+         threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+     [enc endEncoding];
+-    *packets=s.count;
+-    return 1;
+-}
++
++    return 1;
++}
++
++int q4_pairs(native_qwen4_project *p,void *command,void *slab,void *const tables[7],
++             const native_qwen4_route_job (*jobs)[8],unsigned width,
++             void *const x[8],void *const y[8],unsigned *packets) {
++    return q4_partition(p,command,slab,tables,jobs,width,x,y,packets,NULL,0,0,NULL);
++}
+--- a/native_qwen4_rotate.m
++++ b/native_qwen4_rotate.m
+@@ -11,7 +11,7 @@
+ #endif
+
+ struct native_qwen4_rotate {
+-    __strong id<MTLComputePipelineState> pipeline, direct;
++    __strong id<MTLComputePipelineState> pipeline, direct, grid;
+ #if NATIVE_QWEN4_FUSE_EXPERT_MID
+     __strong id<MTLComputePipelineState> mid;
+ #endif
+@@ -23,6 +23,7 @@
+         if (!device || !source) return NULL;
+         NSString *text=lamq_shader_source(source);
+         if (!text) return NULL;
++        text=[text stringByAppendingString:@EXPERT_MIDDLE_SOURCE];
+         id<MTLDevice> dev=(__bridge id<MTLDevice>)device;
+         MTLCompileOptions *opts=lamq_safe_options(YES);
+         if (!opts) return NULL;
+@@ -34,7 +35,10 @@
+         id<MTLFunction> direct_fn=[lib newFunctionWithName:@"q4_direct_rotation"];
+         id<MTLComputePipelineState> direct=direct_fn ?
+             [dev newComputePipelineStateWithFunction:direct_fn error:&failure] : nil;
+-        if (!direct || direct.threadExecutionWidth!=32 || direct.maxTotalThreadsPerThreadgroup<256 ||
++        id<MTLFunction> gf=[lib newFunctionWithName:@"mid_grid"];
++        id<MTLComputePipelineState> grid=gf?[dev newComputePipelineStateWithFunction:gf error:&failure]:nil;
++        if (!grid || grid.threadExecutionWidth!=32 || grid.maxTotalThreadsPerThreadgroup<256 ||
++            !direct || direct.threadExecutionWidth!=32 || direct.maxTotalThreadsPerThreadgroup<256 ||
+             !pipeline || pipeline.maxTotalThreadsPerThreadgroup<256) {
+             if (error && error_bytes)
+                 snprintf(error,error_bytes,"%s",failure.localizedDescription.UTF8String?:
+@@ -54,7 +58,7 @@
+ #endif
+         native_qwen4_rotate *s=calloc(1,sizeof(*s));
+         if (s) {
+-            s->pipeline=pipeline; s->direct=direct;
++            s->pipeline=pipeline; s->direct=direct; s->grid=grid;
+ #if NATIVE_QWEN4_FUSE_EXPERT_MID
+             s->mid=mid;
+ #endif
+@@ -65,7 +69,7 @@
+
+ void native_qwen4_rotate_destroy(native_qwen4_rotate *s) {
+     if (!s) return;
+-    s->pipeline=nil; s->direct=nil;
++    s->pipeline=nil; s->direct=nil; s->grid=nil;
+ #if NATIVE_QWEN4_FUSE_EXPERT_MID
+     s->mid=nil;
+ #endif
+@@ -151,3 +155,39 @@
+     void *input, void *slab, void *routes) {
+     return rows && encode(s,command,NATIVE_QWEN4_DN_OUT,jobs,count,disabled,input,slab,routes,0,rows);
+ }
++
++int mid_grid_encode(native_qwen4_rotate *s,void *cmd,void *slab,
++        const native_qwen4_route_job jobs[8][8],unsigned width,
++        unsigned gu,void *const *src,void *const *dst) {
++    if (!s || !s->grid || !cmd || !slab || !jobs || !src || !dst || width<2 || width>8) return 0;
++    id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)cmd;
++    id<MTLBuffer> b[17];
++    uint64_t offsets[8][16];
++    for(unsigned i=0;i<17;++i){
++        b[i]=(__bridge id<MTLBuffer>)(i<8?src[i]:i<16?dst[i-8]:slab);
++        if(!b[i] || b[i].device!=cb.device || b[i].length<(i<8?32768:i<16?8192:1) ||
++           b[i].hazardTrackingMode!=MTLHazardTrackingModeTracked)return 0;
++        for(unsigned j=0;j<i;++j){
++            if(b[i]==b[j])return 0;
++            if(@available(macOS 13.0,*)){
++                if(b[i].gpuAddress && b[j].gpuAddress &&
++                   overlap(b[i].gpuAddress,b[j].gpuAddress,b[i].length,b[j].length))return 0;
++            }
++            if(b[i].storageMode==MTLStorageModeShared && b[j].storageMode==MTLStorageModeShared &&
++               overlap((uintptr_t)b[i].contents,(uintptr_t)b[j].contents,b[i].length,b[j].length))return 0;
++        }
++    }
++    for(unsigned i=0;i<width;i++){
++        if(!native_qwen4_rotate_offsets(NATIVE_QWEN4_GU_OUT,jobs[i],8,gu,b[16].length,
++                                          offsets[i],offsets[i]+8))return 0;
++        for(unsigned j=0;j<8;j++)if(jobs[i][j].token || jobs[i][j].scatter>=8)return 0;
++    }
++    id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
++    if(!e || s->grid.device!=cb.device)return 0;
++    [e setComputePipelineState:s->grid];
++    for(unsigned i=0;i<17;i++) [e setBuffer:b[i] offset:0 atIndex:i];
++    [e setBytes:offsets length:width*sizeof(offsets[0]) atIndex:17];
++    [e dispatchThreadgroups:MTLSizeMake(8,width,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
++    [e endEncoding];
++    return 1;
++}
+--- a/native_qwen4_stage.m
++++ b/native_qwen4_stage.m
+@@ -114,3 +114,9 @@
+     if (!s) { errno=EINVAL; return 0; }
+     return native_qwen4_cold_get_stats(s->store,stats);
+ }
++
++extern int q4_cold_hits(native_qwen4_cold *,const uint32_t *,size_t,const native_qwen4_cold_range *,uint64_t *);
++int q4_stage_hits(native_qwen4_stage *s,const uint32_t *keys,size_t count,
++        const native_qwen4_stage_range *ranges,uint64_t *mask){
++    return s && count==s->pending && q4_cold_hits(s->store,keys,count,ranges,mask);
++}
+--- a/native_qwen4_vocab.m
++++ b/native_qwen4_vocab.m
+@@ -117,7 +117,7 @@
+         id<MTLBuffer> inverse=[dev newBufferWithBytes:map.bytes length:map.length
+             options:MTLResourceStorageModeShared|MTLResourceHazardTrackingModeTracked];
+         id<MTLBuffer> scratch=[dev newBufferWithLength:16*(GROUPS+1)
+-            options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
++            options:MTLResourceStorageModeShared|MTLResourceHazardTrackingModeTracked];
+         if (!inverse || !scratch) return NULL;
+         native_qwen4_vocab *s=calloc(1,sizeof(*s));
+         if (s) {
+@@ -1235,3 +1235,51 @@
+     }
+     return n==98304;
+ }
++
++// After the draft head fence, the private reduction has left one
++// maximum for every 256 token IDs. Only the winning bucket needs
++// rescanning. Unselected rows in the ranked map are UINT32_MAX.
++#include <math.h>
++typedef struct {float score; uint32_t token;} GapWinner;
++_Static_assert(sizeof(GapWinner)==8,"Metal winner layout");
++float q4_draft_margin(native_qwen4_vocab *s,void *packed,uint32_t winner,int ranked) {
++    if (!s || !packed || winner>=V) return -1;
++    const GapWinner *top=s->scratch.contents;
++    const uint32_t *indices=ranked ? s->subset.contents : s->inverse.contents;
++    const float *scores=((__bridge id<MTLBuffer>)packed).contents;
++    if (!top || !indices || !scores || top[winner/WIDTH].token!=winner || indices[winner]>=V) return -1;
++    float first=top[winner/WIDTH].score, second=-INFINITY;
++    if (!isfinite(first) || scores[indices[winner]]!=first) return -1;
++    for (unsigned k=0;k<GROUPS;k++)
++        if (k!=winner/WIDTH && top[k].score>second) second=top[k].score;
++    for (unsigned k=winner/WIDTH*WIDTH;k<(winner/WIDTH+1)*WIDTH;k++)
++        if (k!=winner && indices[k]<V && scores[indices[k]]>second) second=scores[indices[k]];
++    if (getenv("Q4_GAP_AUDIT")) {
++        float runner=-INFINITY;
++        for (unsigned k=0;k<V;k++) {
++            if (indices[k]>=V || k==winner) continue;
++            float x=scores[indices[k]];
++            if (x>runner) runner=x;
++        }
++        if (runner!=second) return -1;
++    }
++    return isfinite(second) && second<=first ? first-second : -1;
++}
++
++int screen_rows(native_qwen4_vocab *s,uint32_t *rows){
++    if (!s || !s->subset.contents || !rows)return 0;
++    const uint32_t *ids=s->subset.contents;
++    uint8_t *mark=calloc(V,1);
++    if(!mark)return 0;
++    for(uint32_t i=0;i<V;++i)if(ids[i]!=UINT32_MAX){
++        if(ids[i]>=V || mark[ids[i]]){free(mark);return 0;}
++        mark[ids[i]]=1;
++    }
++    unsigned n=0;
++    for(uint32_t i=0;i<V;i++)if(mark[i]){
++        if(n>=98304){free(mark);return 0;}
++        rows[n++]=i;
++    }
++    free(mark);
++    return n==98304;
++}
+--- a/plan.h
++++ b/plan.h
+@@ -4,7 +4,7 @@
+
+ // Only after route_bind, within one layer, one side and a single fenced
+ // slab generation. Slots address the job order, separate from scatter.
+-typedef struct { uint32_t format,code,scale,first,second,third; } q4_packet;
++typedef struct { uint32_t format,code,scale,first,second,third,fourth; } q4_packet;
+ typedef struct { q4_packet packets[64]; unsigned count; } q4_schedule;
+
+ static inline int q4_plan(const native_qwen4_route_job (*jobs)[8],unsigned width,
+@@ -26,12 +26,12 @@
+             unsigned slot=8*t+j;
+             unsigned k=s.count;
+             // The newest packet for this expert is the only one that
+-            // might still have space. Up to three distinct rows share one packet.
++            // might still have space. Up to four distinct rows share one packet.
+             while (k && s.packets[k-1].code!=b->code_word) --k;
+             if (k) {
+                 q4_packet *p=&s.packets[k-1];
+                 if (p->format!=f || p->scale!=b->scale_half || p->first/8==t ||
+-                    (p->second!=UINT32_MAX && p->second/8==t) || (p->third!=UINT32_MAX && p->third/8==t)) return 0;
++                    (p->second!=UINT32_MAX && p->second/8==t) || (p->third!=UINT32_MAX && p->third/8==t) || (p->fourth!=UINT32_MAX && p->fourth/8==t)) return 0;
+                 if (p->second==UINT32_MAX) {
+                     p->second=slot;
+                     continue;
+@@ -40,8 +40,12 @@
+                     p->third=slot;
+                     continue;
+                 }
++                if (p->fourth==UINT32_MAX) {
++                    p->fourth=slot;
++                    continue;
++                }
+             }
+-            q4_packet next={f,b->code_word,b->scale_half,slot,UINT32_MAX,UINT32_MAX};
++            q4_packet next={f,b->code_word,b->scale_half,slot,UINT32_MAX,UINT32_MAX,UINT32_MAX};
+             s.packets[s.count++]=next;
+         }
+     }
+--- a/ring.inc
++++ b/ring.inc
+@@ -1,22 +1,22 @@
+ #include "undo.h"
+ _Static_assert(NATIVE_QWEN4_PLE_CONV_BYTES==ple_rows*row_bytes,"history shape");
+ extern int q4_ple_open(native_qwen4_ple_conv *,void *,uint32_t,q4_undo *);
+-extern int q4_ple_resolve(native_qwen4_ple_conv *,uint32_t,unsigned,const q4_undo *);
+-int q4_ple_start(void *ctx,void *cmd,unsigned pos) {
++extern int q4_ple_resolve(native_qwen4_ple_conv *,uint32_t,unsigned,unsigned,const q4_undo *);
++int q4_ple_start(void *ctx,void *cmd,unsigned pos,unsigned n) {
+     native_qwen4_ple_runtime *s=ctx;
+     if (s->invalid || s->encoded || s->history.pending || s->history.position!=pos ||
+-        s->batch || !q4_ple_open(s->conv,cmd,pos,&s->undo)) return 0;
+-    s->batch=1;
++        (n<2 || n>4) || s->batch || !q4_ple_open(s->conv,cmd,pos,&s->undo)) return 0;
++    s->batch=1; s->group_size=n;
+     s->before=s->history;
+     return 1;
+ }
+ int q4_ple_record(void *ctx,unsigned pos,unsigned i) {
+     native_qwen4_ple_runtime *s=ctx;
+-    if (s->batch!=i+1 || !s->encoded || i>=3 ||
++    if (s->batch!=i+1 || !s->encoded || i>=s->group_size ||
+         !native_qwen4_ple_ids_finish(&s->history,pos,1)) return 0;
+     s->encoded=0;
+     s->saved[i]=s->history;
+     s->batch++;
+-    if (i==2) s->history=s->before;
++    if (i+1==s->group_size) s->history=s->before;
+     return 1;
+ }
+--- a/undo.h
++++ b/undo.h
+@@ -2,18 +2,18 @@
+ #include <string.h>
+ #include <stdint.h>
+ enum { row_bytes=8192*2, ple_rows=10 };
+-typedef struct { unsigned char before[2][row_bytes]; } q4_undo;
++typedef struct { unsigned char before[3][row_bytes]; } q4_undo;
+ static inline unsigned q4_slot_for(uint32_t pos,unsigned i) {
+     return (pos%ple_rows+9+i)%ple_rows;
+ }
+ static inline void q4_snapshot(q4_undo *u,const unsigned char *ring,uint32_t pos) {
+-    // The anchor always commits. Only its two successors may need undo.
+-    for (unsigned i=1;i<3;i++)
++    // The anchor always commits. Only its three successors may need undo.
++    for (unsigned i=1;i<4;i++)
+         memcpy(u->before[i-1],ring+row_bytes*q4_slot_for(pos,i),row_bytes);
+ }
+ static inline int q4_rollback(const q4_undo *u,unsigned char *ring,uint32_t pos,unsigned keep) {
+-    if (keep<1 || keep>3) return 0;
+-    for (unsigned i=keep;i<3;i++)
++    if (keep<1 || keep>4) return 0;
++    for (unsigned i=keep;i<4;i++)
+         memcpy(ring+row_bytes*q4_slot_for(pos,i),u->before[i-1],row_bytes);
+     return 1;
+ }

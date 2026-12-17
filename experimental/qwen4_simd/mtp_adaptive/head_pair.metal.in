@@ -1,0 +1,106 @@
+
+// The original prepare stage owns rows 0..32 and all eleven rotations.
+// The screening map contains only eligible packed rows, in order.
+inline uint draft_bucket(uint id) {
+    uint g=0;
+    while (g<10 && id>=buckets[g+1].first) ++g;
+    return g;
+}
+
+// One thread per 32 values. Store four interleaved low/high half4 pairs.
+kernel void draft_pack(device const uchar *packed [[buffer(0)]],
+        device const uchar *tables [[buffer(1)]],
+        device const uint *ids [[buffer(6)]],
+        device uint4 *codes [[buffer(7)]],device half *sc [[buffer(8)]],
+        uint i [[thread_position_in_grid]]) {
+    uint id=ids[i/64];
+    if(id<33)return;
+    HeadBucket d=buckets[draft_bucket(id)];
+    device const uchar *p=packed+3816+d.codes+(id-d.first)*d.bits*256;
+    device const float *lut=(device const float *)(tables+520+d.lut);
+    float a[32];
+    float peak=0;
+    #pragma unroll
+    for(uint j=0;j<32;j++){
+        float x=float(half(lut[head_index(p,d.bits,(i%64)*32+j)]));
+        a[j]=x;
+        peak=max(peak,abs(x));
+    }
+    float inv=peak>0?7.0f/peak:0;
+    uint4 z=0;
+    #pragma unroll
+    for(uint j=0;j<32;j++){
+        uint q=uint(clamp(rint(a[j]*inv)+8.0f,1.0f,15.0f));
+        z[j/8]|=q<<(8*(j%4)+4*((j/4)%2));
+    }
+    codes[i]=z;
+    sc[i]=half(peak/7.0f);
+}
+
+kernel void draft_scan(device const uchar *packed [[buffer(0)]],
+        device const half4 *rot [[buffer(2)]],device float *out [[buffer(4)]],
+        device const uint *ids [[buffer(6)]],device const uint4 *codes [[buffer(7)]],
+        device const half *sc [[buffer(8)]],uint t [[thread_position_in_grid]]) {
+    uint i=t/32, lane=t%32;
+    uint id=ids[i],g=draft_bucket(id);
+    if(id<33)return;
+    HeadBucket d=buckets[g];
+    float sum=0;
+    #pragma unroll
+    for(uint k=lane;k<64;k+=32){
+        uint4 z=codes[i*64+k];
+        device const half4 *x=rot+512*g+8*k;
+        half h=0;
+        #pragma unroll
+        for(uint j=0;j<4;j++){
+            uchar4 q=as_type<uchar4>(z[j]);
+            h+=dot(half4(q&15u)-8.0h,x[2*j]);
+            h+=dot(half4(q>>4)-8.0h,x[2*j+1]);
+        }
+        sum+=float(h)*float(sc[i*64+k]);
+    }
+    sum=simd_sum(sum);
+    if(!lane)out[id]=sum*float(((device const half *)(packed+3816+d.scales))[id-d.first]);
+}
+
+// Two winners per 32 eligible rows. No cross-SIMD scratch or CPU fence.
+// Recompute in the original half-dot order and FP32 lane reduction.
+kernel void draft_refine(device const uchar *packed [[buffer(0)]],
+        device const uchar *tables [[buffer(1)]],
+        device const half4 *rot [[buffer(2)]],device float *out [[buffer(4)]],
+        device const uint *ids [[buffer(6)]],uint t [[thread_position_in_grid]]) {
+    uint row=ids[t],lane=t%32;
+    float x=out[row];
+    if(!simd_all(isfinite(x)))return;
+    float peak=simd_max(x);
+    uint best=simd_min(x==peak?row:UINT_MAX);
+    x=row==best?-INFINITY:x;
+    float second=simd_max(x);
+    uint next=simd_min(x==second?row:UINT_MAX);
+    if(row>=33 && row!=best && row!=next)out[row]=-FLT_MAX;
+    uint selected=lane<16?best:next;
+    uint id=max(selected,33u);
+    uint g=draft_bucket(id);
+    HeadBucket d=buckets[g];
+    device const uchar *p=packed+3816+d.codes+(id-d.first)*d.bits*256;
+    device const float *lut=(device const float *)(tables+520+d.lut);
+    float sum=0;
+    for(uint c=lane%16;c<128;c+=16){
+        half h=0;
+        #pragma unroll
+        for(uint j=0;j<4;j++){
+            half4 w;
+            #pragma unroll
+            for(uint k=0;k<4;k++)w[k]=half(lut[head_index(p,d.bits,c*16+j*4+k)]);
+            half4 v=rot[g*512+c*4+j];
+            if(d.bits<4){h+=dot(w.xy,v.xy);h+=dot(w.zw,v.zw);}
+            else h+=dot(w,v);
+        }
+        sum+=float(h);
+    }
+    sum+=simd_shuffle_xor(sum,8);
+    sum+=simd_shuffle_xor(sum,4);
+    sum+=simd_shuffle_xor(sum,2);
+    sum+=simd_shuffle_xor(sum,1);
+    if(selected>=33 && lane%16==0)out[id]=sum*float(((device const half *)(packed+3816+d.scales))[id-d.first]);
+}

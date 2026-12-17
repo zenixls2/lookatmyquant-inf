@@ -7,9 +7,12 @@ from build_mtp_packed import check, digest, inputs, require_delta, HOST, LIB
 from check_mtp_trellis import evidence, read
 
 
-def traffic(lines, packed):
-    slots = 1120 if packed else 960
-    bank = ['q4banks slots=28 slab=1264320512'] if packed else []
+def traffic(lines, packed, *, per_layer=28):
+    if per_layer not in (28, 32) or (not packed and per_layer!=28):
+        raise ValueError('Unknown layer bank layout')
+    slots = 40*per_layer if packed else 960
+    slab = {28: 1264320512, 32: 1444937728}[per_layer]
+    bank = [f'q4banks slots={per_layer} slab={slab}'] if packed else []
     if [l for l in lines if l.startswith('q4banks ')] != bank:
         raise ValueError('Unexpected layer bank sizes')
     records = [l for l in lines if l.startswith('qwen4_layer_cache ')]

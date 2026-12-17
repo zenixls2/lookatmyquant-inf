@@ -1,0 +1,59 @@
+
+template<uint Bits>
+inline float2 q4_hc_lm2(device const float *x,device const float *y,
+                        device const uint *p,device const float *lut,float scale,uint lane,uint n) {
+    float2 sums=0;
+    for (uint base=0;base<n;base+=256,p+=8*Bits) {
+        uint lo=p[lane],hi=0;
+        if (Bits==5) hi=((device const uchar *)(p+32))[lane];
+        if (Bits==6) hi=((device const ushort *)(p+32))[lane];
+        if (Bits==8) hi=p[32+lane];
+        #pragma unroll
+        for (uint j=0;j<8;++j) {
+            float a=lut[hc_lane_index<Bits>(lo,hi,j)];
+            float weight=Bits>=6 ? float(half(a)) : a*scale;
+            uint i=base+lane+32*j;
+            sums=fma(float2(x[i],y[i]),float2(weight),sums);
+        }
+    }
+    return sums;
+}
+
+kernel void q4_hc_two(device const float *x [[buffer(0)]],
+    device const uint *codes [[buffer(1)]],device const uchar *scales [[buffer(2)]],
+    device const float *lut [[buffer(3)]],device const half *post [[buffer(4)]],
+    device bfloat *a [[buffer(5)]],constant uint2 &config [[buffer(6)]],
+    device const float *y [[buffer(7)]], device const float *z [[buffer(8)]],
+    device bfloat *b [[buffer(9)]], device bfloat *c [[buffer(10)]],
+    uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint n=config.x,fmt=config.y;
+    float2 s=0;
+    if (fmt) {
+        device const uint *p=codes+row*(n/32)*(fmt==12 ? 4 : fmt);
+        float scale=float(((device const half *)scales)[row]);
+        if (fmt==4) s=q4_hc_lm2<4>(x,y,p,lut,scale,lane,n);
+        else if (fmt==5) s=q4_hc_lm2<5>(x,y,p,lut,scale,lane,n);
+        else if (fmt==6) s=q4_hc_lm2<6>(x,y,p,lut,scale,lane,n);
+        else if (fmt==8) s=q4_hc_lm2<8>(x,y,p,lut,scale,lane,n);
+        else for (uint i=lane;i<n;i+=32) {
+            float weight=float(half(lut[hc_index(p,n,fmt,i)]));
+            s=fma(float2(x[i],y[i]),float2(weight),s);
+        }
+        s=float2(simd_sum(s.x),simd_sum(s.y));
+        if (fmt>=6) s*=scale;
+    } else {
+        device const uchar *p=(device const uchar *)codes;
+        for (uint i=lane;i<n;i+=32) {
+            uint j=row*n+i;
+            uint idx=(p[j/2]>>((i%2)*4))&15;
+            float weight=hc_e2m1[idx]*hc_e4m3(scales[j/16])*lut[0];
+            s=fma(float2(x[i],y[i]),float2(weight),s);
+        }
+        s=float2(float(bfloat(simd_sum(s.x))),float(bfloat(simd_sum(s.y))))*float(post[row]);
+    }
+    if (!lane) {
+        a[row]=bfloat(s.x);
+        b[row]=bfloat(s.y);
+
+    }
+}

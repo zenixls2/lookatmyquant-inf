@@ -1,0 +1,233 @@
+--- a/decode.cpp
++++ b/decode.cpp
+@@ -31,7 +31,8 @@
+     auto head=symbol<int(*)(Model*,const float*,uint32_t*)>(lib,"native_qwen4_model_propose");
+     auto embed=symbol<int(*)(Model*,uint32_t,float*)>(lib,"native_qwen4_model_embedding");
+     uint32_t prompt[64];
+-    constexpr unsigned depth=2;
++    const bool adaptive=getenv("Q4_LONG")!=nullptr;
++    const unsigned depth=adaptive?3:2;
+     FILE *logits=fopen(argv[7],"wbx");
+     assert(logits);
+     using Verify=int(*)(Model*,unsigned,const uint32_t*,unsigned,uint32_t*,uint16_t*,float*);
+@@ -75,28 +76,78 @@
+     }
+     assert(send_verified(token));
+     F first(scores.begin(),scores.begin()+Vocab);
++    double neural=0, vocabulary=0, repair=0, verify=0;
++    auto elapsed=[](Clock::time_point from){return std::chrono::duration<double>(Clock::now()-from).count();};
+     unsigned rounds=0,offered=0,accepted=0;
++    const bool retry=getenv("Q4_RETRY")!=nullptr;
++    if(retry){
++        assert(draft && draft->experts.direct && draft->experts.simd);
++        draft->experts.init_pairs();
++        fprintf(stderr,"q4retry_enabled 1\n");
++    }
++    auto margin=symbol<float(*)(Model*,uint32_t)>(lib,"q4_get_margin");
++    const float cutoff=getenv("Q4_STOP_SECOND") ? 0.5f : 0.f;
+     for(unsigned pos=64;pos<191;){
+         unsigned n=std::min(depth+1,191-pos),keep=1;
+         uint32_t input[4]={token},picks[4]={};
++        float gap=-1,second=-1;
++        std::unique_ptr<PairDot> parked;
++        for(;;){
+         F x=h;
++        bool again=false;
+         for(unsigned i=0;i+1<n;i++){
+             assert(embed(model,input[i],emb.data()));
++            auto t=Clock::now();
+             x=draft->step(pos+i,emb,x);
+             auto check=draft->final.mix(x);
++            neural+=elapsed(t);
++            t=Clock::now();
+             assert(head(model,check.data(),&input[i+1]));
++            vocabulary+=elapsed(t);
++            // Only inspect margins already available at a depth decision.
++            if(retry && !parked && ((i==0 && n>=3) || (i==1 && n==4))){
++                float delta=margin(model,input[i+1]);
++                assert(std::isfinite(delta) && delta>=0);
++                if(delta<0.1f){
++                    fprintf(stderr,"q4retry %u %u %.9g\n",pos,i+1,delta);
++                    parked=std::move(draft->experts.direct);
++                    draft->truncate(pos-1);
++                    n=std::min(depth+1,191-pos);
++                    gap=second=-1;
++                    input[1]=input[2]=input[3]=0;
++                    again=true;
++                    break;
++                }
++            }
++            if(i==0 && n>=3){
++                gap=margin(model,input[1]);
++                assert(std::isfinite(gap) && gap>=0);
++                if(gap<cutoff)n=2;
++                else if(n==4 && gap<2.f)n=3;
++            }else if(i==1 && n==4){
++                second=margin(model,input[2]);
++                assert(std::isfinite(second) && second>=0);
++                if(second<2.f)n=3;
++            }
+         }
++        if(!again)break;
++        }
++        if(parked)draft->experts.direct=std::move(parked);
++        assert(draft->keys.size()==pos+n-2);
++        auto t0=Clock::now();
+         if(n==1){
+             assert(step(model,pos,token,picks,nullptr));
+         }else{
+             keep=group(model,pos,input,n,picks,raw.data(),nullptr);
+             assert(keep && keep<=n);
+         }
++        verify+=elapsed(t0);
+         for(unsigned i=0;i<keep;i++){
+             token=picks[i];
+             if(i+1<n) assert((token==input[i+1])==(i+1<keep));
+             assert(send_verified(token));
+         }
++        t0=Clock::now();
+         if(draft && n>1){
+             // The first proposed row has the exact target feature. Replace
+             // every later retained draft KV row using the verified residual.
+@@ -110,11 +161,15 @@
+             }
+             assert(draft->keys.size()==pos+keep-1);
+         }
++        fprintf(stderr,"q4extra %u %.9g %u\n",pos,second,input[3]);
++        fprintf(stderr,"q4stop %u %u %u %.9g %u %u %u\n",pos,n,keep,gap,input[0],input[1],input[2]);
++        repair+=elapsed(t0);
+         ++rounds;
+         offered+=n-1;
+         accepted+=keep-1;
+         pos+=keep;
+     }
++    fprintf(stderr,"q4time %.9f %.9f %.9f %.9f\n",neural,vocabulary,repair,verify);
+     fprintf(stderr,"q4served %u %u %u\n",rounds,accepted,offered);
+     assert(close_model(model));
+     assert(fwrite(first.data(),sizeof(float),Vocab,logits)==Vocab && !fclose(logits));
+--- a/predict.hpp
++++ b/predict.hpp
+@@ -1,5 +1,8 @@
+ #pragma once
+ #include "pack.hpp"
++#include "draft_i8.hpp"
++#include "expert_i8.hpp"
++#include "pair_dot.hpp"
+ #include "lamq_compact_gemv.hpp"
+ #include <sys/sysctl.h>
+ #include <arm_neon.h>
+@@ -42,6 +45,7 @@
+ struct Matrix {
+     int m,n;
+     F w;
++    draft_i8::Matrix integer;
+     unsigned jobs=0;
+     std::vector<uint16_t> small;
+     const int8_t *signs=nullptr;
+@@ -51,14 +55,24 @@
+             if(key=="self_attn.o_proj") jobs=8;
+             if(key=="fc_hidden" || key=="fc_embedding") jobs=4;
+         }
+-        if(jobs) small.resize(m*n);
+-        else w.resize(m*n);
++        const bool quant=lm && draft_i8::supported() &&
++            (getenv("Q4_I8_ALL") || (jobs && getenv("Q4_I8_QO")));
++        if(!quant){
++            if(jobs) small.resize(m*n);
++            else w.resize(m*n);
++        }
+         if(lm){
+             S name="lin."+key+".";
+             auto codes=p.dense.get<uint8_t>(name+"codes","U8",{m,n});
+             auto scale=p.dense.get<__fp16>(name+"scales","F16",{m});
+             auto levels=p.lut.get<float>("lm8","F32",{256});
+             signs=p.dense.get<int8_t>(name+"s_in","I8",{n});
++            if(quant){
++                jobs=m*n>=16000000?32:m*n>=8000000?8:4;
++                integer.init(codes,levels,scale,m,n);
++                fprintf(stderr,"q4i8 %s %d %d %u\n",key.c_str(),m,n,jobs);
++                return;
++            }
+             for(int i=0;i<m;i++) for(int j=0;j<n;j++)
+             {
+                 float value=levels[codes[i*n+j]]*float(scale[i]);
+@@ -67,6 +81,22 @@
+             }
+         } else {
+             auto raw=p.steer.get<uint16_t>("mtp."+key+".weight","BF16",{m,n});
++            if(getenv("Q4_STEER_I8") && draft_i8::supported() &&
++                 (key=="layers.0.self_attn.k_proj" || key=="layers.0.self_attn.v_proj" ||
++                  key=="hyper_connection_mixer.input_mix_weight_down" ||
++                  key=="hyper_connection_mixer.input_mix_weight_up")){
++                F().swap(w);
++                jobs=4;
++                integer.weights.resize(m*n);
++                integer.scales.resize(m);
++                F row(n);
++                for(int i=0;i<m;i++){
++                    for(int j=0;j<n;j++)row[j]=unpack(raw[i*n+j]);
++                    integer.scales[i]=draft_i8::quantize(row.data(),integer.weights.data()+i*n,n);
++                }
++                fprintf(stderr,"q4steer8 %s %d %d\n",key.c_str(),m,n);
++                return;
++            }
+             if(jobs) std::copy(raw,raw+m*n,small.begin());
+             else for(int i=0;i<m*n;i++) w[i]=unpack(raw[i]);
+         }
+@@ -74,7 +104,8 @@
+     void mul(const float *v,float *out,bool round=true)const{
+         F tmp;
+         if(signs){tmp.assign(v,v+n);rotate(tmp,signs);v=tmp.data();}
+-        if(jobs) lamq_compact::gemv(small.data(),v,out,m,n,!signs,jobs);
++        if(!integer.weights.empty()) integer.mul(v,out,m,n,jobs);
++        else if(jobs) lamq_compact::gemv(small.data(),v,out,m,n,!signs,jobs);
+         else cblas_sgemv(CblasRowMajor,CblasNoTrans,m,n,1,w.data(),n,v,1,0,out,1);
+         if(round) for(int i=0;i<m;i++) out[i]=bf(out[i]);
+     }
+@@ -119,6 +150,8 @@
+     const int8_t *sign;
+     const uint8_t *bits;
+     float lut[4096];
++    expert_i8::Bank g8,d8;
++    std::unique_ptr<PairDot> direct;
+     bool simd=getenv("Q4_NEON")!=nullptr;
+ // Adjacent trellis states share nine bits. Indexing by their 15-bit
+     // union halves the number of dependent table loads. Values are exact
+@@ -164,7 +197,19 @@
+         bits=f.get<uint8_t>("exp.dn.rtr3.s_in_bits","U8",{256,64});
+         auto levels=p.lut.get<float>("rtr3","F32",{4096});
+         for(unsigned i=0;i<4096;i++) lut[i]=halfround(levels[i]);
+-        if(simd) init_pairs();
++        if(getenv("Q4_PAIR_DOT")){
++            assert(!getenv("Q4_EXPERT_I8"));
++            direct=std::make_unique<PairDot>();
++            direct->init(lut);
++            fprintf(stderr,"q4pairdot %zu\n",sizeof(direct->pairs));
++        }else if(getenv("Q4_EXPERT_I8")){
++            auto t=std::chrono::steady_clock::now();
++            g8.init(gu,gs,lut,1024,2048);
++            d8.init(dn,ds,lut,2048,512);
++            auto secs=std::chrono::duration<double>(std::chrono::steady_clock::now()-t).count();
++            fprintf(stderr,"q4expert8 %zu %zu %.9f\n",g8.weights.size()+d8.weights.size(),
++                (g8.scales.size()+d8.scales.size())*sizeof(float),secs);
++        }else if(simd) init_pairs();
+         for(S side:{"exp.gu.","exp.dn."}){
+             auto slot=f.get<int>(side+"slot","I32",{256});
+             auto eids=f.get<int>(side+"rtr3.eids","I32",{256});
+@@ -190,6 +235,16 @@
+     }
+     F expert(int e,const F &x)const{
+         F mid(512),out(2048);
++        if(g8.rows || direct){
++            alignas(64) float both[1024];
++            if(direct)direct->mul(gu+192*1024*e,gs+1024*e,x.data(),both,1024,2048);
++            else g8.mul(e,x.data(),both);
++            for(int i=0;i<512;i++)mid[i]=bf(silu(bf(both[i]))*bf(both[512+i]));
++            rotate(mid,nullptr,bits+64*e);
++            if(direct)direct->mul(dn+48*2048*e,ds+2048*e,mid.data(),out.data(),2048,512);
++            else d8.mul(e,mid.data(),out.data());
++            return out;
++        }
+         for(int i=0;i<512;i++){
+             int r=e*1024+i;
+             float a=bf(dot(gu+192*r,x)*float(gs[r]));

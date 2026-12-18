@@ -382,6 +382,28 @@ def pressure_inputs(recipe):
                          for name in PRESSURE_FILES}}
 
 
+def cascade_inputs(recipe):
+    return {**recipe, **{'mtp_adaptive/cascade/'+name: digest(ADAPTIVE/'cascade'/name)
+                         for name in ('head.patch', 'dispatch.inc', 'screen.metal.in')}}
+
+
+def validate_cascade(enabled, pressure):
+    if type(enabled) is not bool or (enabled and pressure is not True):
+        raise ValueError('Draft cascade requires the pressure overlap recipe')
+
+
+def install_cascade(src):
+    folder = ADAPTIVE/'cascade'
+    mtp.apply(src, 'mtp_adaptive/cascade/head.patch')
+    head = src/'native_qwen4_head.m'
+    text = head.read_text()
+    if text.count('@Q4_CASCADE_SHADER') != 1:
+        raise ValueError('Missing or ambiguous draft shader insertion point')
+    shader = (folder/'screen.metal.in').read_text()
+    head.write_text(text.replace('@Q4_CASCADE_SHADER', '@'+json.dumps(chr(10)+shader)))
+    shutil.copy2(folder/'dispatch.inc', src/'draft_cascade.inc')
+
+
 def validate_pressure(enabled, ranked, grid, packed_draft, async_history, dflash):
     if type(enabled) is not bool or (enabled and
             (not (ranked and grid and packed_draft and async_history) or dflash)):
@@ -430,6 +452,13 @@ def check(root):
         # Exact builder used by the ranked grid before pressure scheduling.
         recipes.append({**recipes[0], 'build_mtp_adaptive.py':
                         '8027f50b15518a742a639f401b40ee21e2bc2b70f71df569ae5361b64dc09027'})
+    cascade = doc.get('draft_cascade', False)
+    validate_cascade(cascade, pressure)
+    if cascade:
+        recipes = [cascade_inputs(recipes[0])]
+    else:
+        recipes.append({**recipes[0], 'build_mtp_adaptive.py':
+                        '379f23b8d2b7078c9cacb0c0518214cb6b84ea1f5bf4577fbcc27861d031dc6e'})
     if not output_grid:
         recipes.append({**recipes[0], 'build_mtp_adaptive.py': 'f25e0b81d5e5a0587f05773567138edb96f21922478339fa7226f255855bb96b'})
     if not ranked and not output_grid:
@@ -467,7 +496,8 @@ def validate_grid(enabled, eight, reuse, scatter):
         raise ValueError('Output grid requires adaptive prompt expert reuse without scatter rows')
 
 
-def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, boundaries=False, ple_tiles=False, warm_chain=False, temporal=False, causal=False, packed_draft=False, prompt_hc8=False, cross_prompt=False, async_history=False, prepare_stage=False, reuse_prompt_experts=False, *, dflash=False, scatter=False, ranked=False, output_grid=False, pressure=False):
+def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, boundaries=False, ple_tiles=False, warm_chain=False, temporal=False, causal=False, packed_draft=False, prompt_hc8=False, cross_prompt=False, async_history=False, prepare_stage=False, reuse_prompt_experts=False, *, dflash=False, scatter=False, ranked=False, output_grid=False, pressure=False, cascade=False):
+    validate_cascade(cascade, pressure)
     validate_pressure(pressure, ranked, output_grid, packed_draft, async_history, dflash)
     validate_grid(output_grid, eight, reuse_prompt_experts, scatter)
     if ranked and (eight or not reuse_prompt_experts):
@@ -487,6 +517,8 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
     recipe = draft_inputs(inputs(eight, overlap, concurrent, moe, boundaries, ple_tiles, warm_chain, temporal, causal, packed_draft, prompt_hc8, cross_prompt, async_history, prepare_stage, reuse_prompt_experts), dflash, scatter, ranked, output_grid)
     if pressure:
         recipe = pressure_inputs(recipe)
+    if cascade:
+        recipe = cascade_inputs(recipe)
     variant = doc['variants'][mtp.ARM]
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
@@ -560,6 +592,9 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
             for name in PRESSURE_FILES[1:]:
                 mtp.apply(src, 'mtp_adaptive/warm/'+name)
             doc['pressure_overlap'] = True
+        if cascade:
+            install_cascade(src)
+            doc['draft_cascade'] = True
         extra = []
         if dflash:
             extra = draft_object(src, work)
@@ -582,6 +617,8 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
         current = draft_inputs(inputs(eight, overlap, concurrent, moe, boundaries, ple_tiles, warm_chain, temporal, causal, packed_draft, prompt_hc8, cross_prompt, async_history, prepare_stage, reuse_prompt_experts), dflash, scatter, ranked, output_grid)
         if pressure:
             current = pressure_inputs(current)
+        if cascade:
+            current = cascade_inputs(current)
         if current!=recipe or digest(base/'build.json')!=original or inventory(src)!=sources:
             raise ValueError('Adaptive source changed during compilation')
         variant.update(files=files, sources=sources)
@@ -633,7 +670,11 @@ if __name__=='__main__':
                         help='Distribute expert output reductions across SIMD lanes and enable prepared staging')
     parser.add_argument('--pressure-overlap', action='store_true',
                         help='Build wide ranked MTP with overlapped prompt and decode expert reads')
+    parser.add_argument('--draft-cascade', action='store_true',
+                        help='Screen packed MTP rows on GPU and enable pressure overlap')
     args = parser.parse_args()
+    if args.draft_cascade:
+        args.pressure_overlap = True
     if args.pressure_overlap:
         args.ranked_experts = args.output_grid = args.async_history = args.packed_draft = True
     if args.ranked_experts or args.output_grid:
@@ -663,4 +704,4 @@ if __name__=='__main__':
     if args.eight and args.concurrent_projections:
         parser.error('--concurrent-projections requires the adaptive verifier')
     build(args.base.resolve(strict=True), args.out.resolve(), args.eight, args.overlap, args.concurrent_projections, args.concurrent_moe,
-          args.group_boundaries, args.tile_ple, args.warm_chain, args.temporal_gdn, args.causal_rows, args.packed_draft, args.prompt_hc8, args.cross_prompt, args.async_history, args.prepare_stage, args.reuse_prompt_experts, scatter=args.scatter_rows, ranked=args.ranked_experts, output_grid=args.output_grid, pressure=args.pressure_overlap)
+          args.group_boundaries, args.tile_ple, args.warm_chain, args.temporal_gdn, args.causal_rows, args.packed_draft, args.prompt_hc8, args.cross_prompt, args.async_history, args.prepare_stage, args.reuse_prompt_experts, scatter=args.scatter_rows, ranked=args.ranked_experts, output_grid=args.output_grid, pressure=args.pressure_overlap, cascade=args.draft_cascade)

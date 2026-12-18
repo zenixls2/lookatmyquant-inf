@@ -1,0 +1,56 @@
+--- a/native_qwen4_head.m
++++ b/native_qwen4_head.m
+@@ -27,3 +27,4 @@
+     __strong id<MTLComputePipelineState> ranked;
+-    __strong id<MTLComputePipelineState> joint[3], quad;
++    __strong id<MTLComputePipelineState> joint[3], quad, prefix, decision;
++    __strong id<MTLBuffer> partials, launch;
+ };
+@@ -95,2 +96,3 @@
+     s->quad=nil;
++    s->prefix=nil; s->decision=nil; s->partials=nil; s->launch=nil;
+     free(s);
+@@ -119,2 +121,3 @@
+         text=[text stringByReplacingOccurrencesOfString:@"device float *,device float *,device float *,uint)" withString:@"device float *,device float *,device float *,constant uint &,uint)"];
++        text=[text stringByAppendingString:@Q4_CASCADE_SHADER];
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
+@@ -138,2 +141,11 @@
+         if (!s) return NULL;
++        {
++            s->prefix=lamq_pipeline(dev,lib,(LamqKernel){@"q4_screen_prefix",128,32},&failure);
++            s->decision=lamq_pipeline(dev,lib,(LamqKernel){@"q4_screen_decide",32,32},&failure);
++            s->partials=allocate(dev,192*8);
++            s->launch=allocate(dev,32);
++            if(!s->prefix || !s->decision || !s->partials || !s->launch){
++                native_qwen4_head_destroy(s);return NULL;
++            }
++        }
+         s->four_rows=four_rows;
+@@ -218,7 +230,3 @@
+         [e setComputePipelineState:s->scan4];
+-        [e dispatchThreadgroups:MTLSizeMake(s->scan_count*32/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+-        if(s->refine4){
+-            [e setComputePipelineState:s->refine4];
+-            [e dispatchThreadgroups:MTLSizeMake(98304/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+-        }
++#include "draft_cascade.inc"
+         [e endEncoding];
+@@ -365 +373,11 @@
+ }
++
++// Emit diagnostics after the normal draft fence. No extra synchronization.
++void q4_report_scan(native_qwen4_head *s,uint32_t token,double gpu){
++    if(!s->launch || !getenv("LAMQ_CASCADE_TRACE"))return;
++    const uint32_t *r=s->launch.contents;
++    float a,b;
++    memcpy(&a,r+4,4);
++    memcpy(&b,r+5,4);
++    fprintf(stderr,"cascade %u %u %u %.9g %.9g %.9f\n",r[3],r[0],token,a,b,gpu);
++}
+--- a/native_qwen4_model.m
++++ b/native_qwen4_model.m
+@@ -1301,2 +1301,4 @@
+         }
++        extern void q4_report_scan(native_qwen4_head *,uint32_t,double);
++        if(limit==98304)q4_report_scan(m->head,*token,cmd.GPUEndTime-cmd.GPUStartTime);
+         *pick=*token;

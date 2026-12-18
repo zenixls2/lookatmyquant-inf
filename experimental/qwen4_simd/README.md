@@ -1564,3 +1564,22 @@ and 5.067 s at 31.71 tok/s with `--prefill-down`. These are single
 post-warmup checks. Both matched the reference first logits, 128 IDs,
 190 KV digests and 2,080 route groups. Neither reached the 4.9371 s
 request target. Independent corpus qualification remains open.
+
+### Optional packed MTP vocabulary screen
+
+Build with `--draft-cascade` to include the pressure overlap recipe and
+a two-stage draft scan. Use a fresh build directory and the same base,
+weights and prompt as the pressure example. Leave the flag off for the
+control. Set `LAMQ_CASCADE_TRACE=1` for post-fence diagnostics. Each
+`cascade` line reports eligible rows, remaining threadgroups, proposed
+ID, prefix peak, runner-up and GPU seconds.
+
+The first dispatch scans 24,576 ranked INT4 rows. Each SIMD group
+reduces 128 scores to two maxima, preserving ties, and clears stale
+suffix scores. A second reduction sets the indirect launch count to
+zero for a peak of at least 27 or a gap of at least 6. Otherwise scan
+the remaining rows up to 65,536 or 98,304. The full vocabulary fallback
+and target verification remain unchanged. This is a heuristic. It can
+alter draft IDs, margins and speculative widths on unseen input.
+The three tuning prompts are regression fixtures. See the
+[optimization board](../../docs/qwen4-optimization-board.md) for timing.

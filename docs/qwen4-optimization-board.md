@@ -80,3 +80,16 @@ The two grouped-output runs took 4994.429 and 4995.774 ms.
   Neither the online residual correction nor the held-out linear model
   reduced stock passes. Use more independent prompts before fitting
   another correction. Keep the current production policy.
+* **Skip packed MTP suffix reads on confident prefixes.** Build 222
+  uses a Metal indirect dispatch after 24,576 ranked rows. On M3 24 GB,
+  64 prompt IDs, 128 greedy outputs, stock eight experts, BF16 KV,
+  FP32 GDN, prefill down and no reused request cache, two stock pairs
+  skipped 40/113 suffixes each (22.12% of rows). Draft head savings
+  were 19.56 and 17.35 ms. Whole requests changed by −78.38 and
+  +58.15 ms. Code skipped 61/104 and documentation 19/121, saving
+  53.53 and 15.35 ms of head time. These prompts informed the thresholds.
+  All three repository runs matched proposals, first logits, 128 output
+  IDs and 190 MTP KV hashes. The repository stock run took 6.758 s at
+  26.224 decode tokens/s. Keep `--draft-cascade` optional. Validate on
+  independent prompts before switching defaults. Build 214 perplexity
+  results apply only to the earlier scheduler.

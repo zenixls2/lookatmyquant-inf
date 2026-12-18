@@ -1,0 +1,46 @@
+// Each SIMD group ranks 128 entries. Keep ties as separate candidates.
+// The same pass invalidates stale suffix scores before optional expansion.
+kernel void q4_screen_prefix(device float *out [[buffer(4)]],
+        device const uint *ids [[buffer(6)]], device float2 *partials [[buffer(9)]],
+        constant uint &total [[buffer(10)]], uint t [[thread_position_in_grid]]) {
+    float a=-FLT_MAX,b=-FLT_MAX;
+    uint valid=1;
+    for(uint j=0;j<4;j++){
+        float v=out[ids[t*4+j]];
+        valid &= uint(isfinite(v));
+        b=max(b,min(a,v));
+        a=max(a,v);
+    }
+    float best=simd_max(a);
+    uint lane=t&31u;
+    uint leader=simd_min(a==best?lane:32u);
+    float second=simd_max(lane==leader?b:a);
+    bool ok=simd_all(valid!=0);
+    if(!lane)partials[t>>5]=ok?float2(best,second):float2(-INFINITY);
+    for(uint j=24576u+t;j<total;j+=6144u)out[ids[j]]=-FLT_MAX;
+}
+
+kernel void q4_screen_decide(device const float2 *partial [[buffer(9)]],
+        constant uint &total [[buffer(10)]],device uint *launch [[buffer(11)]],
+        uint lane [[thread_index_in_threadgroup]]) {
+    float a=-FLT_MAX,b=-FLT_MAX;
+    uint valid=1;
+    for(uint j=lane;j<192u;j+=32u){
+        float2 x=partial[j];
+        valid &= uint(isfinite(x.x));
+        b=max(b,max(min(a,x.x),x.y));
+        a=max(a,x.x);
+    }
+    float best=simd_max(a);
+    uint leader=simd_min(a==best?lane:32u);
+    float second=simd_max(lane==leader?b:a);
+    bool stop=simd_all(valid!=0) && (best>=27.f || best-second>=6.f);
+    if(!lane){
+        launch[0]=stop?0u:(total-24576u)/4u;
+        launch[1]=1;
+        launch[2]=1;
+        launch[3]=total;
+        launch[4]=as_type<uint>(best);
+        launch[5]=as_type<uint>(second);
+    }
+}

@@ -1493,3 +1493,21 @@ storage pressure averaged 25.83 tok/s and 6.461 s with the first patch,
 424 ms and 3 ms. All seven runs including warmup and two other prompts
 matched reference output IDs and first logits. These timings do not
 establish a corpus quality result or a low-pressure speedup.
+
+Apply `down_pressure.patch` after both pressure patches to extend the
+same expanded grants through the middle and down projections. Only
+direct grids up to four rows qualify. All visits to a cached expert
+fit one packet. The masked middle shader skips ungranted threadgroups
+before accessing the slab. Final rotation and reduction wait for the
+full join. For each expanded grant check the corresponding `q4resdown`
+record in order against width, cached expert count, unique expert
+count and number of granted visits.
+
+On a separate M3 trial with the same 64+128 setup, the expanded gate/up
+control averaged 29.38 tok/s and adding early down averaged 30.29 tok/s.
+The two reversed pairs saved 118 and 142 ms in decode. First-token
+timing differed by 1.484 s in the first pair. In the second pair, with
+first-token times within 2 ms, whole-request time fell from 5.758 to
+5.618 s. Output IDs and first logits matched on stock, code and
+documentation probes. Full corpus quality and low-pressure performance
+remain unverified for this variant.

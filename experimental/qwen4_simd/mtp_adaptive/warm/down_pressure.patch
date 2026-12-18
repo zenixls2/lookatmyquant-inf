@@ -1,0 +1,69 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -246,5 +246,5 @@
+ int mid_grid_encode(native_qwen4_rotate *s,void *cmd,void *slab,
+         const native_qwen4_route_job jobs[8][8],unsigned width,
+-        unsigned gu,void *const *src,void *const *dst) ;
++        unsigned gu,void *const *src,void *const *dst,uint64_t visits) ;
+ int q4_partition(native_qwen4_project *p,void *command,void *slab,void *const tables[7],
+              const native_qwen4_route_job (*jobs)[8],unsigned width,
+@@ -336,7 +336,11 @@
+         if((hits>>(8*i+view))&1)job_hits|=UINT64_C(1)<<(8*i+j);
+     }
++    // At most four visits per expert. Both projections use one packet per key.
++    const int split=front && limit==32 && width<=4 && direct && getenv("Q4_GRID");
+     if(!q4_partition(c->gu,cmd,slab,c->gu_luts,jobs,width,a,u,&ng,front,job_hits,limit,moved))return 0;
+     if (direct && getenv("Q4_GRID")) {
+-        if (!mid_grid_encode(c->rotate,cmd,slab,jobs,width,gu,u,z)) return 0;
++        if(split &&
++           !mid_grid_encode(c->rotate,front,slab,jobs,width,gu,u,z,job_hits))return 0;
++        if(!mid_grid_encode(c->rotate,cmd,slab,jobs,width,gu,u,z,split?~job_hits:UINT64_MAX))return 0;
+         ++r[0].grids;
+         r[0].experts+=8*width;
+@@ -353,5 +357,10 @@
+ #endif
+     }
+-    if (!q4_pairs(c->dn,cmd,slab,c->dn_luts,jobs,width,z,v,&nd) || ng!=nd) return 0;
++    if(split){
++        unsigned early=0;
++        if(!q4_partition(c->dn,cmd,slab,c->dn_luts,jobs,width,z,v,&nd,front,job_hits,32,&early) ||
++           early!=*moved || ng!=nd || !early || early>=ng)return 0;
++        fprintf(stderr,"q4resdown %u %u %u %u\n",width,early,ng,__builtin_popcountll(job_hits));
++    }else if (!q4_pairs(c->dn,cmd,slab,c->dn_luts,jobs,width,z,v,&nd) || ng!=nd) return 0;
+     if(direct){
+         if(!edge_outputs(b,cmd,width,jobs,current,state,r,slab,dn))return 0;
+--- a/native_qwen4_project.m
++++ b/native_qwen4_project.m
+@@ -201,5 +201,5 @@
+         id<MTLCommandBuffer> pre=(__bridge id<MTLCommandBuffer>)front;
+         q4_schedule early;
+-        if(dn || !moved || pre==cb || pre.commandQueue!=cb.commandQueue ||
++        if((dn && (limit!=32 || width>4)) || !moved || pre==cb || pre.commandQueue!=cb.commandQueue ||
+            pre.status!=MTLCommandBufferStatusNotEnqueued ||
+            !q4_hit_plan(&s,&early,hits,width,limit))return 0;
+--- a/native_qwen4_rotate.m
++++ b/native_qwen4_rotate.m
+@@ -28,5 +28,5 @@
+         NSString *text=lamq_shader_source(source);
+         if (!text) return NULL;
+-        text=[text stringByAppendingString:@"\n// Each SIMD group starts on 32 consecutive columns. Transpose ownership\n// to eight lanes per column for strides 32, 64 and 128. The register pair\n// handles stride 256. Keep the final gate/up sum and difference separate.\ninline uint mid_slot(uint i) { return i^((i>>5)*4u); }\ninline float mid_value(float gate,float up) {\n    const bfloat x=bfloat(gate);\n    const bfloat e=bfloat(metal::precise::exp(metal::abs(float(x))));\n    const bfloat y=1/(1+e);\n    const bfloat sigmoid=x<0 ? y : 1-y;\n    const bfloat silu=x*sigmoid;\n    return float(bfloat(silu*bfloat(up)));\n}\nkernel void mid_grid(\n    device const float *src0 [[buffer(0)]],\n    device const float *src1 [[buffer(1)]],\n    device const float *src2 [[buffer(2)]],\n    device const float *src3 [[buffer(3)]],\n    device const float *src4 [[buffer(4)]],\n    device const float *src5 [[buffer(5)]],\n    device const float *src6 [[buffer(6)]],\n    device const float *src7 [[buffer(7)]],\n    device half *dst0 [[buffer(8)]],\n    device half *dst1 [[buffer(9)]],\n    device half *dst2 [[buffer(10)]],\n    device half *dst3 [[buffer(11)]],\n    device half *dst4 [[buffer(12)]],\n    device half *dst5 [[buffer(13)]],\n    device half *dst6 [[buffer(14)]],\n    device half *dst7 [[buffer(15)]],\n    device const uchar *slab [[buffer(16)]],\n    constant ulong *offsets [[buffer(17)]],\n    uint2 group [[threadgroup_position_in_grid]],\n    uint tid [[thread_index_in_threadgroup]]) {\n#pragma clang fp contract(off)\n    const uint job=group.x, token=group.y, base=token*16+job;\n    const ulong sign=offsets[base];\n    device const float *src=(token==0?src0:token==1?src1:token==2?src2:token==3?src3:token==4?src4:token==5?src5:token==6?src6:src7)+job*1024;\n    device half *dst=(token==0?dst0:token==1?dst1:token==2?dst2:token==3?dst3:token==4?dst4:token==5?dst5:token==6?dst6:dst7)+job*512;\n    device const uchar *down=slab+offsets[base+8];\n    threadgroup float4 gu[256];\n    threadgroup float2 act[256];\n    const uint t=(tid&7)*32+(tid>>3);\n    float2 gate,up;\n    if(sign!=~0ul) {\n        float4 a=float4(src[tid],src[tid+256],src[tid+512],src[tid+768]);\n        gu[mid_slot(tid)]=lamq_hadamard(a,tid,32u);\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n        float4 b=lamq_hadamard(gu[mid_slot(t)],tid,8u);\n        float2 lo=float2(b.x+b.y,b.x-b.y), hi=float2(b.z+b.w,b.z-b.w);\n        device const uchar *bits=slab+sign;\n        gate=(lo+hi)*rsqrt(1024.0f)*float2(packed_sign(bits,t),packed_sign(bits,t+256));\n        up=(lo-hi)*rsqrt(1024.0f)*float2(packed_sign(bits,t+512),packed_sign(bits,t+768));\n    } else {\n        gate=float2(src[t],src[t+256]);\n        up=float2(src[t+512],src[t+768]);\n    }\n    act[mid_slot(t)]=float2(mid_value(gate.x,up.x),mid_value(gate.y,up.y))*\n                     float2(packed_sign(down,t),packed_sign(down,t+256));\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    act[mid_slot(tid)]=lamq_hadamard(act[mid_slot(tid)],tid,32u);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float2 c=lamq_hadamard(act[mid_slot(t)],tid,8u);\n    dst[t]=half((c.x+c.y)*rsqrt(512.0f));\n    dst[t+256]=half((c.x-c.y)*rsqrt(512.0f));\n}\n"];
++        text=[text stringByAppendingString:@"\n// Each SIMD group starts on 32 consecutive columns. Transpose ownership\n// to eight lanes per column for strides 32, 64 and 128. The register pair\n// handles stride 256. Keep the final gate/up sum and difference separate.\ninline uint mid_slot(uint i) { return i^((i>>5)*4u); }\ninline float mid_value(float gate,float up) {\n    const bfloat x=bfloat(gate);\n    const bfloat e=bfloat(metal::precise::exp(metal::abs(float(x))));\n    const bfloat y=1/(1+e);\n    const bfloat sigmoid=x<0 ? y : 1-y;\n    const bfloat silu=x*sigmoid;\n    return float(bfloat(silu*bfloat(up)));\n}\nkernel void mid_grid(\n    device const float *src0 [[buffer(0)]],\n    device const float *src1 [[buffer(1)]],\n    device const float *src2 [[buffer(2)]],\n    device const float *src3 [[buffer(3)]],\n    device const float *src4 [[buffer(4)]],\n    device const float *src5 [[buffer(5)]],\n    device const float *src6 [[buffer(6)]],\n    device const float *src7 [[buffer(7)]],\n    device half *dst0 [[buffer(8)]],\n    device half *dst1 [[buffer(9)]],\n    device half *dst2 [[buffer(10)]],\n    device half *dst3 [[buffer(11)]],\n    device half *dst4 [[buffer(12)]],\n    device half *dst5 [[buffer(13)]],\n    device half *dst6 [[buffer(14)]],\n    device half *dst7 [[buffer(15)]],\n    device const uchar *slab [[buffer(16)]],\n    constant ulong *offsets [[buffer(17)]],\n    uint2 group [[threadgroup_position_in_grid]],\n    uint tid [[thread_index_in_threadgroup]]) {\n#pragma clang fp contract(off)\n    const uint job=group.x, token=group.y, base=token*16+job;\n    if(offsets[base+8]==~0ul)return;   const ulong sign=offsets[base];\n    device const float *src=(token==0?src0:token==1?src1:token==2?src2:token==3?src3:token==4?src4:token==5?src5:token==6?src6:src7)+job*1024;\n    device half *dst=(token==0?dst0:token==1?dst1:token==2?dst2:token==3?dst3:token==4?dst4:token==5?dst5:token==6?dst6:dst7)+job*512;\n    device const uchar *down=slab+offsets[base+8];\n    threadgroup float4 gu[256];\n    threadgroup float2 act[256];\n    const uint t=(tid&7)*32+(tid>>3);\n    float2 gate,up;\n    if(sign!=~0ul) {\n        float4 a=float4(src[tid],src[tid+256],src[tid+512],src[tid+768]);\n        gu[mid_slot(tid)]=lamq_hadamard(a,tid,32u);\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n        float4 b=lamq_hadamard(gu[mid_slot(t)],tid,8u);\n        float2 lo=float2(b.x+b.y,b.x-b.y), hi=float2(b.z+b.w,b.z-b.w);\n        device const uchar *bits=slab+sign;\n        gate=(lo+hi)*rsqrt(1024.0f)*float2(packed_sign(bits,t),packed_sign(bits,t+256));\n        up=(lo-hi)*rsqrt(1024.0f)*float2(packed_sign(bits,t+512),packed_sign(bits,t+768));\n    } else {\n        gate=float2(src[t],src[t+256]);\n        up=float2(src[t+512],src[t+768]);\n    }\n    act[mid_slot(t)]=float2(mid_value(gate.x,up.x),mid_value(gate.y,up.y))*\n                     float2(packed_sign(down,t),packed_sign(down,t+256));\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    act[mid_slot(tid)]=lamq_hadamard(act[mid_slot(tid)],tid,32u);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float2 c=lamq_hadamard(act[mid_slot(t)],tid,8u);\n    dst[t]=half((c.x+c.y)*rsqrt(512.0f));\n    dst[t+256]=half((c.x-c.y)*rsqrt(512.0f));\n}\n"];
+         id<MTLDevice> dev=(__bridge id<MTLDevice>)device;
+         MTLCompileOptions *opts=lamq_safe_options(YES);
+@@ -217,5 +217,5 @@
+ int mid_grid_encode(native_qwen4_rotate *s,void *cmd,void *slab,
+         const native_qwen4_route_job jobs[8][8],unsigned width,
+-        unsigned gu,void *const *src,void *const *dst) {
++        unsigned gu,void *const *src,void *const *dst,uint64_t visits) {
+     if (!s || !s->grid || !cmd || !slab || !jobs || !src || !dst || width<2 || width>8) return 0;
+     id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)cmd;
+@@ -239,5 +239,8 @@
+         if(!native_qwen4_rotate_offsets(NATIVE_QWEN4_GU_OUT,jobs[i],8,gu,b[16].length,
+                                           offsets[i],offsets[i]+8))return 0;
+-        for(unsigned j=0;j<8;j++)if(jobs[i][j].token || jobs[i][j].scatter>=8)return 0;
++        for(unsigned j=0;j<8;j++){
++            if(jobs[i][j].token || jobs[i][j].scatter>=8 || offsets[i][8+j]>=b[16].length)return 0;
++            if(!(visits&(UINT64_C(1)<<(8*i+j))))offsets[i][8+j]=UINT64_MAX;
++        }
+     }
+     id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];

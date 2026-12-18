@@ -53,3 +53,11 @@ The two grouped-output runs took 4994.429 and 4995.774 ms.
   but decode grew 246 ms. Request times were 6741 and 6838 ms versus
   7006 and 6381 ms for the controls. Keep this in the lab. The next test
   should isolate the final prompt stage and control for run variability.
+* **Share MTP projection weights across four prompt rows.** Build 219
+  kept BF16 accumulation order and used 16 int32 NEON accumulators for
+  four inputs by four outputs. On the same M3, CPU history fell from
+  16.04 to 15.28 ms and 19.97 to 14.65 ms in two real stock pairs.
+  Cache hashes and greedy output matched on stock, code and documentation.
+  The tiled requests took 6042 and 5977 ms. Decode timing varied much
+  more than the 3 ms mean CPU saving. Keep this in the lab and prioritize
+  verification costs over further prompt KV microbenchmarks.

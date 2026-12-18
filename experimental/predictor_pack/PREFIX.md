@@ -242,3 +242,62 @@ A validation-only LR=0.0001 run reduced suffix cross-entropy from 6.826
 to 6.080 at step 24 (6.087 after packing). It also added zero validation
 tokens. Keep the production MTP path. Before further tuning, increase
 the number of distinct training prompts and reserve fresh test prompts.
+
+## Train both stages from scratch
+
+Use the environment, pinned runtime and QWEN above. This path does
+not need a trained MTP. It downloads checksum-verified architecture
+metadata and quantizer tables for the first stage. Give each domain its
+own folder of independent UTF-8 text documents under CORPUS. Use at
+least ten tokens per opening. Remove related passages across splits
+beforehand. Keep the stock benchmark prompts and quality corpora out
+of all three splits. The following small example uses 12 training,
+three validation and three test documents per domain.
+
+```bash
+export CORPUS="$HOME/qwen-training-docs"
+export SPLITS="$HOME/qwen-hybrid-splits"
+"$PYTHON" -B "$P/prepare_prompts.py" --corpus "$CORPUS" --target "$QWEN" \
+  --counts 12 3 3 --seed 1234 --out "$SPLITS"
+recipe=(--target "$QWEN" --runtime "$RUNTIME" --splits "$SPLITS" \
+  --near 2 --length 64 --tokens 14 --seed 1234 --mtp-steps 100 --steps 24)
+"$PYTHON" -B "$P/train_hybrid.py" "${recipe[@]}" \
+  --prepare-only --work "$HOME/qwen-hybrid-plan"
+"$PYTHON" -B "$P/train_hybrid.py" "${recipe[@]}" \
+  --work "$HOME/qwen-hybrid-run"
+```
+
+The CPU preflight snapshots the splits, checks their hashes when a
+split manifest exists, checks for duplicate token windows at both
+training lengths and writes recipe.json. It needs no GPU or runtime
+checkout. The full run checks the pinned MLX runtime before training.
+For a preflight with the tiny checked-in fixture use SPLITS=$P/examples.
+Allow space for a 1.72 GB BF16 checkpoint, a 374 MB packed MTP,
+the bundle, training traces, temporary files and system swap. Use
+a separate fresh output directory for every invocation.
+
+1. Train randomly initialized causal MTP weights against frozen stock
+   Qwen4 features. Select by validation loss. The packer verifies the
+   native RTR3 qwen4-mtp-1 files in base/mtp-lamq. No validation
+   improvement stops this stage before export.
+2. Freeze that exact pack and regenerate greedy trajectories. Keep
+   only windows where MTP matches both near tokens for training the
+   two-slot LM6 diffusion extension. Validation retains misses. A weak
+   MTP may leave zero eligible training windows. Inspect the capture
+   hit counts, improve the base training set or try a separate
+   --near 1 experiment with three suffix slots. Keep test data sealed
+   until the training decisions are fixed.
+3. Train the extension twice on identical traces. Compare the packed
+   payload, manifest and report byte for byte. Verify the bundled MTP
+   hashes against stage one. Inspect hybrid/test.json for consecutive
+   matches against equal-width repeated MTP. Only the frozen Qwen4
+   reference determines the correct tokens.
+
+The output is hybrid/checkpoint, an experimental LAMQ2 directory with
+a native MTP and a separate MLX diffusion extension. The native worker
+can use the MTP portion. Hybrid scheduling still needs native integration
+and timed verification. Compare independent full runs by checking
+base/mtp/training.json checkpoint_sha256 and the per-file hashes in
+hybrid/checkpoint/bundle.json. Only the extension repeats automatically.
+The example step counts exercise the workflow. A randomly initialized
+859M-parameter MTP can require substantially more training.

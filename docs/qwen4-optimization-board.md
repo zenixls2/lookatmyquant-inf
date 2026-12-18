@@ -93,3 +93,13 @@ The two grouped-output runs took 4994.429 and 4995.774 ms.
   26.224 decode tokens/s. Keep `--draft-cascade` optional. Validate on
   independent prompts before switching defaults. Build 214 perplexity
   results apply only to the earlier scheduler.
+* **Train the two predictors in order.** Use the [hybrid training
+  recipe](../experimental/predictor_pack/PREFIX.md#train-both-stages-from-scratch).
+  Each new packed MTP needs new trajectories. Keep both near-token
+  matches as a training filter and count all validation misses. The
+  prior frozen-MTP pilot reached only 3 correct third tokens versus
+  22 for repeated MTP across 27 held-out starts. A smaller hidden-state
+  error alone cannot justify deploying diffusion. Check consecutive
+  matches after packing, then measure target-verified request time.
+  The new two-stage launcher passed CPU preflight. Its randomly
+  initialized MTP has no hybrid benchmark yet.

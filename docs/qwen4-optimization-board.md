@@ -45,11 +45,11 @@ The two grouped-output runs took 4994.429 and 4995.774 ms.
   three tokens over 23 eligible windows. Continuing MTP added 22. Keep
   Qwen4 as verifier. Compare against continued MTP on fresh prompts and
   include drafting time before promoting a checkpoint.
-
-## In progress
-
-* Test an eight-row final prompt group in place of seven rows and a
-  separate target step. CPU MTP history needs only the first 63 target
-  states. Its KV-only path may fill disjoint positions concurrently.
-  Check the last vocabulary projection, position counters, expert bank
-  handoff and draft state before measuring. No measured gain yet.
+* **Batch the last prompt token.** Build 218 used eight full tiles and
+  eight CPU lanes to fill disjoint MTP KV rows. Each lane reused scratch
+  and skipped query and injection work. Stock, code and documentation
+  matched first logits, 128 greedy tokens and 190 MTP KV hashes. On two
+  interleaved stock pairs, time to first token fell 150 ms on average
+  but decode grew 246 ms. Request times were 6741 and 6838 ms versus
+  7006 and 6381 ms for the controls. Keep this in the lab. The next test
+  should isolate the final prompt stage and control for run variability.

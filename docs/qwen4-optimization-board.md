@@ -70,3 +70,13 @@ The two grouped-output runs took 4994.429 and 4995.774 ms.
   quad head time averaged 346.87 ms before and 346.79 ms after. Shared
   trellis decoding still runs. Keep this in the lab. Future work should
   reduce the weight reads or number of verification passes themselves.
+* **Use current native traces for MTP training.** Build 221 replayed
+  every legal draft start after generation. Restore the small vocabulary
+  mask, then replay prior IDs in order. Old traces disagreed on two
+  documentation proposals. Train only through the first mismatch and
+  split by prompt. Of 962 eligible packed examples, 940 had the target
+  in the top 16. With perfect hindsight, changing only the final proposal
+  to the runner-up can reduce stock verification passes from 44 to 42.
+  Neither the online residual correction nor the held-out linear model
+  reduced stock passes. Use more independent prompts before fitting
+  another correction. Keep the current production policy.

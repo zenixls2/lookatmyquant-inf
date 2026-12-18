@@ -103,3 +103,14 @@ The two grouped-output runs took 4994.429 and 4995.774 ms.
   matches after packing, then measure target-verified request time.
   The new two-stage launcher passed CPU preflight. Its randomly
   initialized MTP has no hybrid benchmark yet.
+* **Keep the current MTP depth rule.** Build 223 lowered the threshold
+  for a second proposal to 0.25 and required gaps of 2.5 and 1.5 for
+  a third. On two clean stock pairs, passes fell from 44 to 43 and
+  requests fell 22 and 31 ms. Independent literature, code and
+  documentation prompts still used 73, 37 and 56 passes. Literature and
+  documentation needed 11 and 8 additional draft calls. A large apparent
+  code gain disappeared in reverse order as reader waits normalized.
+  Keep the thresholds experimental. When auditing, a final scalar
+  target step at position 190 appends no draft KV. Require 189 digests
+  in that case and 190 for a grouped finish. Verify the full position
+  sequence before choosing the expected count.

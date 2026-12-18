@@ -175,3 +175,24 @@ The two grouped-output runs took 4994.429 and 4995.774 ms.
   60 ms longer. All eleven runs matched target IDs, first logits and
   common KV hashes. Keep in the lab pending broader transfer evidence.
   The ongoing Build 214 quality grid cannot qualify this worker.
+* **Count newly exposed reads when moving expert slots.** Build 230
+  moved slots between layers of equal stride. The 64-row prompt view
+  temporarily borrowed empty space in future banks. Publish only the
+  physical prefix that fits. This retained exactly 2,560 descriptors
+  and 2,889,875,456 bytes. Dynamic programming on code and documentation
+  reduced held-out stock misses from 5,006 to 4,766 and logical reads
+  from 4,709 to 4,462 MB. All five runs matched the predicted per-layer
+  misses and bytes, grant replay, routes, first logits, IDs and KV hashes.
+  The layout introduced 48 new read batches and eliminated 29. Shorter
+  waits on 273 improved batches saved 21 and 20 ms, offset by 23 and
+  18 ms of added waits on 235 others. Excluding the opener, request
+  deltas were −805 and +302 ms. Keep uniform banks. A separate replay
+  charging for nonempty queues still added queues on every held-out
+  prompt. No new quality qualification.
+
+  | Build 230 stock | First token ms | Decode tok/s | Request ms |
+  |---|---:|---:|---:|
+  | Uniform A1 | 1754 | 22.830 | 7317 |
+  | Variable B1 | 1758 | 26.711 | 6512 |
+  | Variable B2 | 1704 | 25.148 | 6754 |
+  | Uniform A2 | 1761 | 27.070 | 6452 |

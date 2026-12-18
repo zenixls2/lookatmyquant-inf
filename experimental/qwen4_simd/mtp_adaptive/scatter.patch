@@ -1,0 +1,104 @@
+--- a/packet_four.metal.in
++++ b/packet_four.metal.in
+@@ -9,22 +9,28 @@
+     return value&4095u;
+ }
+ 
+-inline float q4_sum(float s) {
+-    s+=simd_shuffle_xor(s,8);
+-    s+=simd_shuffle_xor(s,4);
+-    s+=simd_shuffle_xor(s,2);
+-    s+=simd_shuffle_xor(s,1);
+-    return s;
++// Each half SIMD group computes four output rows. XOR 8 assigns a
++// pair to each half, XOR 4 assigns one row to each quartet. Preserve
++// the reference FP32 addition tree before the four independent stores.
++inline float scatter_row(float a,float b,float c,float d,uint lane){
++    bool hi=(lane&8u)!=0, odd=(lane&4u)!=0;
++    float x=(hi?c:a)+simd_shuffle_xor(hi?a:c,8);
++    float y=(hi?d:b)+simd_shuffle_xor(hi?b:d,8);
++    float z=(odd?y:x)+simd_shuffle_xor(odd?x:y,4);
++    z+=simd_shuffle_xor(z,2);
++    z+=simd_shuffle_xor(z,1);
++    return z;
+ }
+-
+ template<uint Bits, bool Two, bool Three, bool Four>
+ inline void q4_dual(device const uint *codes,device const half *scales,
+-                    threadgroup const half *lut,uint row,uint lane,
++                    threadgroup const half *lut,uint row,uint lane,uint halfBase,
+                     device const half4 *x,device const half4 *z,
+                     device float *y,device float *v,
+                     device const half4 *q,device float *o,device const half4 *m,device float *out4) {
+     constexpr uint columns=Q4_PAIR_COLUMNS, words=columns*Bits/32;
+     float a[4]={}, b[4]={}, f[4]={},g4[4]={};
++    ushort prev=ushort(halfBase|((lane+15u)&15u));
++    uint tails[4]={};
+     for (uint c=lane;c<columns/16;c+=16) {
+         half4 u[4],w[4],l[4],h4[4];
+         #pragma unroll
+@@ -39,12 +45,20 @@
+         #pragma unroll
+         for (uint r=0;r<4;++r) {
+             device const uint *p=codes+(row+r)*words+word;
+-            uint lo=p[0],hi=word+1<words?p[1]:0;
+-            uint extra=Bits>2 && word+2<words?p[2]:0;
++            uint lo=p[0], hi=Bits==2 ? 0 : p[1], extra=0;
+             if (Bits==3 && (base&16)) {
+                 lo=(lo>>16)|(hi<<16);
+-                hi=(hi>>16)|(extra<<16);
++                hi>>=16;
+             }
++            // The trellis stream runs backwards. The preceding lane owns
++            // the next carry bits. Lane zero uses lane 15 from the prior
++            // iteration, or zero at the start of each independent row.
++            uint nearWord=simd_shuffle(lo,prev);
++            uint edge=lane ? nearWord : tails[r];
++            tails[r]=nearWord;
++            if (Bits==2) hi=edge;
++            else if (Bits==3) hi=(hi&65535u)|(edge<<16);
++            else extra=edge;
+             half ha=0, hb=0, hf=0, hg=0;
+             #pragma unroll
+             for (uint j=0;j<4;++j) {
+@@ -81,19 +95,18 @@
+             if (Four) g4[r]+=float(hg);
+         }
+     }
+-    #pragma unroll
+-    for (uint r=0;r<4;++r) {
+-        float sa=q4_sum(a[r]);
+-        float sb=Two ? q4_sum(b[r]) : 0.0f;
+-        float sf=Three ? q4_sum(f[r]) : 0.0f;
+-        float sg=Four ? q4_sum(g4[r]) : 0.0f;
+-        if (lane==0) {
+-            float scale=float(scales[row+r]);
+-            y[row+r]=sa*scale;
+-            if (Two) v[row+r]=sb*scale;
+-            if (Three) o[row+r]=sf*scale;
+-            if (Four) out4[row+r]=sg*scale;
+-        }
++
++    float sa=scatter_row(a[0],a[1],a[2],a[3],lane);
++    float sb=Two ? scatter_row(b[0],b[1],b[2],b[3],lane):0;
++    float sf=Three ? scatter_row(f[0],f[1],f[2],f[3],lane):0;
++    float sg=Four ? scatter_row(g4[0],g4[1],g4[2],g4[3],lane):0;
++    if((lane&3u)==0){
++        uint j=row+(lane>>2);
++        float scale=float(scales[j]);
++        y[j]=sa*scale;
++        if(Two)v[j]=sb*scale;
++        if(Three)o[j]=sf*scale;
++        if(Four)out4[j]=sg*scale;
+     }
+ }
+ 
+@@ -143,7 +156,7 @@
+     uint u=quad?p.fourth:i;
+     device const half4 *m=xs[u/8]+(u%8)*(columns/4);
+     device float *out4=ys[u/8]+(u%8)*rows;
+-#define Q4_DISPATCH(B,P,T,F) q4_dual<B,P,T,F>(codes,scales,lut,row,tid%16,x,z,y,v,q,o,m,out4)
++#define Q4_DISPATCH(B,P,T,F) q4_dual<B,P,T,F>(codes,scales,lut,row,tid%16,tid&16u,x,z,y,v,q,o,m,out4)
+ #define Q4_RUN(B) do { if (quad) Q4_DISPATCH(B,true,true,true); else if (triple) Q4_DISPATCH(B,true,true,false); else if (paired) Q4_DISPATCH(B,true,false,false); else Q4_DISPATCH(B,false,false,false); } while (false)
+     if (p.format==4) Q4_RUN(2);
+     else if (p.format==5) Q4_RUN(3);

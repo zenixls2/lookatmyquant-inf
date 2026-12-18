@@ -1,0 +1,148 @@
+#include <metal_stdlib>
+using namespace metal;
+#define Q4_PAIR_COLUMNS 2048
+struct Q4Pair { uint format, code, scale, first, second, third, fourth; };
+
+template<uint Bits>
+inline uint q4_value(uint lo,uint hi,uint extra,uint i) {
+    uint bit=(15-i)*Bits;
+    uint offset=bit&31u;
+    uint value=(bit<32 ? lo : hi)>>offset;
+    if (offset>20) value|=(bit<32 ? hi : extra)<<(32-offset);
+    return value&4095u;
+}
+
+inline float q4_sum(float s) {
+    s+=simd_shuffle_xor(s,8);
+    s+=simd_shuffle_xor(s,4);
+    s+=simd_shuffle_xor(s,2);
+    s+=simd_shuffle_xor(s,1);
+    return s;
+}
+
+template<uint Bits, bool Two, bool Three, bool Four>
+inline void q4_dual(device const uint *codes,device const half *scales,
+                    threadgroup const half *lut,uint row,uint lane,
+                    device const half4 *x,device const half4 *z,
+                    device float *y,device float *v,
+                    device const half4 *q,device float *o,device const half4 *m,device float *out4) {
+    constexpr uint columns=Q4_PAIR_COLUMNS, words=columns*Bits/32;
+    float a[4]={}, b[4]={}, f[4]={},g4[4]={};
+    for (uint c=lane;c<columns/16;c+=16) {
+        half4 u[4],w[4],l[4],h4[4];
+        #pragma unroll
+        for (uint i=0;i<4;++i) {
+            u[i]=x[c*4+i];
+            if (Two) w[i]=z[c*4+i];
+            if (Three) l[i]=q[c*4+i];
+            if (Four) h4[i]=m[c*4+i];
+        }
+        uint base=(columns-16*(c+1))*Bits;
+        uint word=base>>5;
+        #pragma unroll
+        for (uint r=0;r<4;++r) {
+            device const uint *p=codes+(row+r)*words+word;
+            uint lo=p[0],hi=word+1<words?p[1]:0;
+            uint extra=Bits>2 && word+2<words?p[2]:0;
+            if (Bits==3 && (base&16)) {
+                lo=(lo>>16)|(hi<<16);
+                hi=(hi>>16)|(extra<<16);
+            }
+            half ha=0, hb=0, hf=0, hg=0;
+            #pragma unroll
+            for (uint j=0;j<4;++j) {
+                const uint k=j*4;
+                half4 d=half4(lut[q4_value<Bits>(lo,hi,extra,k)],
+                              lut[q4_value<Bits>(lo,hi,extra,k+1)],
+                              lut[q4_value<Bits>(lo,hi,extra,k+2)],
+                              lut[q4_value<Bits>(lo,hi,extra,k+3)]);
+                if (Bits==4) {
+                    ha+=dot(d,u[j]);
+                    if (Two) hb+=dot(d,w[j]);
+                    if (Three) hf+=dot(d,l[j]);
+                    if (Four) hg+=dot(d,h4[j]);
+                } else {
+                    ha+=dot(d.xy,u[j].xy);
+                    ha+=dot(d.zw,u[j].zw);
+                    if (Two) {
+                        hb+=dot(d.xy,w[j].xy);
+                        hb+=dot(d.zw,w[j].zw);
+                    }
+                    if (Three) {
+                        hf+=dot(d.xy,l[j].xy);
+                        hf+=dot(d.zw,l[j].zw);
+                    }
+                    if (Four) {
+                        hg+=dot(d.xy,h4[j].xy);
+                        hg+=dot(d.zw,h4[j].zw);
+                    }
+                }
+            }
+            a[r]+=float(ha);
+            if (Two) b[r]+=float(hb);
+            if (Three) f[r]+=float(hf);
+            if (Four) g4[r]+=float(hg);
+        }
+    }
+    #pragma unroll
+    for (uint r=0;r<4;++r) {
+        float sa=q4_sum(a[r]);
+        float sb=Two ? q4_sum(b[r]) : 0.0f;
+        float sf=Three ? q4_sum(f[r]) : 0.0f;
+        float sg=Four ? q4_sum(g4[r]) : 0.0f;
+        if (lane==0) {
+            float scale=float(scales[row+r]);
+            y[row+r]=sa*scale;
+            if (Two) v[row+r]=sb*scale;
+            if (Three) o[row+r]=sf*scale;
+            if (Four) out4[row+r]=sg*scale;
+        }
+    }
+}
+
+kernel void qwen4_prompt_pairs(
+    device const uint *slab [[buffer(0)]],
+    device const half4 *two [[buffer(1)]],
+    device const half4 *three [[buffer(2)]],
+    device const half4 *four [[buffer(3)]],
+    constant const Q4Pair *packets [[buffer(4)]],
+    device const half4 *input [[buffer(5)]],
+    device float *output [[buffer(6)]],
+    uint g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint columns=Q4_PAIR_COLUMNS, rows=columns==2048?1024:2048;
+    const Q4Pair p=packets[g/(rows/64)];
+    threadgroup half4 table[1024];
+    for (uint i=tid;i<1024;i+=256) {
+        if (columns==512 && p.format==6) table[i]=four[i];
+        else {
+            device const half4 *src=p.format==4?two:three;
+            table[i]=half4(src[2*i].yw,src[2*i+1].yw);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const half *lut=(threadgroup const half *)table;
+    bool paired=p.second!=UINT_MAX;
+    uint i=p.first,j=paired?p.second:i;
+    uint row=(g%(rows/64))*64+(tid/16)*4;
+    device const uint *codes=slab+p.code;
+    device const half *scales=(device const half *)slab+p.scale;
+    device const half4 *x=input+(i/8)*(columns/4);
+    device const half4 *z=input+(j/8)*(columns/4);
+    device float *y=output+i*rows;
+    device float *v=output+j*rows;
+    bool triple=p.third!=UINT_MAX;
+    uint t=triple?p.third:i;
+    device const half4 *q=input+(t/8)*(columns/4);
+    device float *o=output+t*rows;
+    bool quad=p.fourth!=UINT_MAX;
+    uint u=quad?p.fourth:i;
+    device const half4 *m=input+(u/8)*(columns/4);
+    device float *out4=output+u*rows;
+#define Q4_DISPATCH(B,P,T,F) q4_dual<B,P,T,F>(codes,scales,lut,row,tid%16,x,z,y,v,q,o,m,out4)
+#define Q4_RUN(B) do { if (quad) Q4_DISPATCH(B,true,true,true); else if (triple) Q4_DISPATCH(B,true,true,false); else if (paired) Q4_DISPATCH(B,true,false,false); else Q4_DISPATCH(B,false,false,false); } while (false)
+    if (p.format==4) Q4_RUN(2);
+    else if (p.format==5) Q4_RUN(3);
+    else if (columns==512) Q4_RUN(4);
+#undef Q4_RUN
+#undef Q4_DISPATCH
+}

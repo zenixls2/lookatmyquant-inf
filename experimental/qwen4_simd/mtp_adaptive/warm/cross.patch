@@ -1,0 +1,52 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -22,6 +22,7 @@
+     unsigned early_layer;
+     __strong id<MTLCommandBuffer> launched;
+     __strong id<MTLCommandBuffer> warm_prefix;
++    unsigned warm_layer;
+     uint32_t next_keys[32];
+     native_qwen4_cold_stats prior;
+     __strong NSMutableArray *pool;
+@@ -725,7 +726,12 @@
+     unsigned bank=overlap ? (first/BulkWidth)&1u : 0;
+     bulk_inputs *current=inputs[bank];
+     const int batch=s->picks && (n>=2 && n<=4) && getenv("Q4_PLE_RING");
+-    if ((!first || !overlap) && !(s->picks && layer>=(batch?1:3))) {
++    if (!first && s->warm_layer) {
++        // Both the previous shared command and its reduction have completed.
++        if (!s->warm || n!=63 || s->warm_layer!=layer || bank || width!=8) return 0;
++        s->warm_layer=0;
++        fprintf(stderr,"warm_cross %u\n",layer);
++    } else if ((!first || !overlap) && !(s->picks && layer>=(batch?1:3))) {
+         id<MTLCommandBuffer> prefix=[queue commandBuffer];
+         if(layer==1 && s->warm && width>1){
+             extern int prompt_begin(void *,void *,unsigned,unsigned);
+@@ -908,6 +914,16 @@
+                 for(unsigned i=0;i<count;i++)
+                     if(!native_qwen4_shared_runtime_encode(d->shared,(__bridge void *)job,
+                         layer,other[i].x,r[i].shared))return 0;
++                // The preceding reduction on this queue releases bank zero.
++                // Keep the final seven inputs live in bank one. Only the
++                // first eight carries feed the following layer's prefix.
++                if (after==n && layer>=2 && layer<39) {
++                    if (bank || first!=48 || next!=56 || count!=7 || s->warm_layer) return 0;
++                    bulk_carry *base=state-first;
++                    if (!bulk_prefix(s,(__bridge void *)job,tokens,0,BulkWidth,
++                                     layer+1,base,current,router)) return 0;
++                    s->warm_layer=layer+1;
++                }
+                 s->launched=job;
+                 [job commit];
+                 if(after<n){
+@@ -1219,6 +1235,10 @@
+             if (!ok) fprintf(stderr,"q4bulk failure layer=%u position=%u\n",l,j);
+             ++groups;
+         }
++    }
++    if (s->warm_layer) {
++        s->warm_layer=0;
++        ok=0;
+     }
+     // Drain both ahead commands on failure, before releasing any row.
+     if(s->warm_prefix){

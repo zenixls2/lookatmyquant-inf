@@ -1,0 +1,277 @@
+--- a/native_qwen4_rotate.m
++++ b/native_qwen4_rotate.m
+@@ -11,7 +11,7 @@
+ #endif
+ 
+ struct native_qwen4_rotate {
+-    __strong id<MTLComputePipelineState> pipeline, direct, grid;
++    __strong id<MTLComputePipelineState> pipeline, direct, grid, output;
+ #if NATIVE_QWEN4_FUSE_EXPERT_MID
+     __strong id<MTLComputePipelineState> mid;
+ #endif
+@@ -31,6 +31,56 @@
+         id<MTLDevice> dev=(__bridge id<MTLDevice>)device;
+         MTLCompileOptions *opts=lamq_safe_options(YES);
+         if (!opts) return NULL;
++        text=[text stringByAppendingString:@
++            "\n"
++            "kernel void output_grid(\n"
++            "    device const float *input0 [[buffer(0)]],\n"
++            "    device const float *input1 [[buffer(1)]],\n"
++            "    device const float *input2 [[buffer(2)]],\n"
++            "    device const float *input3 [[buffer(3)]],\n"
++            "    device const float *input4 [[buffer(4)]],\n"
++            "    device const float *input5 [[buffer(5)]],\n"
++            "    device const float *input6 [[buffer(6)]],\n"
++            "    device const float *input7 [[buffer(7)]],\n"
++            "\n"
++            "    device const uchar *slab [[buffer(8)]],\n"
++            "    device float *target [[buffer(9)]],\n"
++            "    constant ulong *addresses [[buffer(10)]],\n"
++            "    constant uint *indices [[buffer(11)]],\n"
++            "    uint2 group [[threadgroup_position_in_grid]],\n"
++            "    uint tid [[thread_index_in_threadgroup]]) {\n"
++            "#pragma clang fp contract(off)\n"
++            "    threadgroup float buf[2048];\n"
++            "    uint row=group.y,job=group.x;\n"
++            "    device const float *src=row==0?input0:row==1?input1:row==2?input2:row==3?input3:row==4?input4:row==5?input5:row==6?input6:input7;\n"
++            "    device float *routes=target+row*16384;\n"
++            "    constant ulong *offsets=addresses+8*row;\n"
++            "    constant uint *slots=indices+8*row;\n"
++            "    device const float *in=src+2048*job;\n"
++            "    device float *out=routes+2048*slots[job];\n"
++            "    if (offsets[job]==~0ul) {\n"
++            "        for (uint i=tid;i<2048;i+=256)\n"
++            "            ((device uint *)out)[i]=((device const uint *)in)[i];\n"
++            "        return;\n"
++            "    }\n"
++            "    // Store each 32-wide row cyclically shifted by whole float4s.\n"
++            "    // The same permutation on read spreads column accesses across banks.\n"
++            "    for (uint i=tid;i<2048;i+=256)\n"
++            "        buf[i^((i>>3)&28u)]=lamq_hadamard(in[i],tid,32u);\n"
++            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
++            "    // The SIMD lane now represents row bits 5..9 instead of 0..4.\n"
++            "    uint col=(tid>>5)*4, base=(tid&31)*32+col;\n"
++            "    uint index=base^((base>>3)&28u);\n"
++            "    float4 a=lamq_hadamard(*(threadgroup float4 *)(buf+index),tid,32u);\n"
++            "    float4 b=lamq_hadamard(*(threadgroup float4 *)(buf+index+1024),tid,32u);\n"
++            "    device const uchar *bits=slab+offsets[job];\n"
++            "    float4 low=(0.0f+(a+b))*rsqrt(2048.0f);\n"
++            "    float4 high=(0.0f+(a-b))*rsqrt(2048.0f);\n"
++            "    for (uint k=0;k<4;++k) {\n"
++            "        out[base+k]=low[k]*packed_sign(bits,base+k);\n"
++            "        out[base+k+1024]=high[k]*packed_sign(bits,base+k+1024);\n"
++            "    }\n"
++            "}\n"];
+         NSError *failure=nil;
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
+         id<MTLFunction> fn=[lib newFunctionWithName:@"qwen4_rotate"];
+@@ -63,6 +113,10 @@
+         native_qwen4_rotate *s=calloc(1,sizeof(*s));
+         if (s) {
+             s->pipeline=pipeline; s->direct=direct; s->grid=grid;
++        s->output=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"output_grid"] error:&failure];
++        if(!s->output || s->output.threadExecutionWidth!=32 || s->output.maxTotalThreadsPerThreadgroup<256){
++            native_qwen4_rotate_destroy(s);return NULL;
++        }
+ #if NATIVE_QWEN4_FUSE_EXPERT_MID
+             s->mid=mid;
+ #endif
+@@ -73,7 +127,7 @@
+ 
+ void native_qwen4_rotate_destroy(native_qwen4_rotate *s) {
+     if (!s) return;
+-    s->pipeline=nil; s->direct=nil; s->grid=nil;
++    s->pipeline=nil; s->direct=nil;     s->output=nil; s->grid=nil;
+ #if NATIVE_QWEN4_FUSE_EXPERT_MID
+     s->mid=nil;
+ #endif
+@@ -195,3 +249,5 @@
+     [e endEncoding];
+     return 1;
+ }
++
++id<MTLComputePipelineState> q4_output_rotation(native_qwen4_rotate *s){return s?s->output:nil;}
+--- a/native_qwen4_reduce.m
++++ b/native_qwen4_reduce.m
+@@ -11,7 +11,8 @@
+ #endif
+ 
+ struct native_qwen4_reduce {
+-    __strong id<MTLComputePipelineState> pipeline;
++    __strong id<MTLComputePipelineState> pipeline, sum;
++    __strong id<MTLBuffer> routes;
+ };
+ 
+ native_qwen4_reduce *native_qwen4_reduce_create(void *device, const char *source,
+@@ -27,14 +28,58 @@
+         id<MTLComputePipelineState> pipeline=lamq_compile_kernel(dev,text,opts,kernel,error,error_bytes);
+         if (!pipeline) return NULL;
+         native_qwen4_reduce *s=calloc(1,sizeof(*s));
+-        if (s) s->pipeline=pipeline;
++        if(s){
++            s->pipeline=pipeline;
++            text=[text stringByAppendingString:@
++            "\n"
++            "kernel void sum_grid(\n"
++            "    device const float *weight0 [[buffer(0)]],\n"
++            "    device const float *weight1 [[buffer(1)]],\n"
++            "    device const float *weight2 [[buffer(2)]],\n"
++            "    device const float *weight3 [[buffer(3)]],\n"
++            "    device const float *weight4 [[buffer(4)]],\n"
++            "    device const float *weight5 [[buffer(5)]],\n"
++            "    device const float *weight6 [[buffer(6)]],\n"
++            "    device const float *weight7 [[buffer(7)]],\n"
++            "    device const bfloat *shared0 [[buffer(8)]],\n"
++            "    device const bfloat *shared1 [[buffer(9)]],\n"
++            "    device const bfloat *shared2 [[buffer(10)]],\n"
++            "    device const bfloat *shared3 [[buffer(11)]],\n"
++            "    device const bfloat *shared4 [[buffer(12)]],\n"
++            "    device const bfloat *shared5 [[buffer(13)]],\n"
++            "    device const bfloat *shared6 [[buffer(14)]],\n"
++            "    device const bfloat *shared7 [[buffer(15)]],\n"
++            "    device bfloat *dest0 [[buffer(16)]],\n"
++            "    device bfloat *dest1 [[buffer(17)]],\n"
++            "    device bfloat *dest2 [[buffer(18)]],\n"
++            "    device bfloat *dest3 [[buffer(19)]],\n"
++            "    device bfloat *dest4 [[buffer(20)]],\n"
++            "    device bfloat *dest5 [[buffer(21)]],\n"
++            "    device bfloat *dest6 [[buffer(22)]],\n"
++            "    device bfloat *dest7 [[buffer(23)]],\n"
++            "\n"
++            "    device const float *routes [[buffer(24)]],\n"
++            "    uint2 pos [[thread_position_in_grid]]) {\n"
++            "#pragma clang fp contract(off)\n"
++            "    uint row=pos.y, col=pos.x;\n"
++            "    device const float *top=row==0?weight0:row==1?weight1:row==2?weight2:row==3?weight3:row==4?weight4:row==5?weight5:row==6?weight6:weight7;\n"
++            "    device const bfloat *gated=row==0?shared0:row==1?shared1:row==2?shared2:row==3?shared3:row==4?shared4:row==5?shared5:row==6?shared6:shared7;\n"
++            "    device bfloat *out=row==0?dest0:row==1?dest1:row==2?dest2:row==3?dest3:row==4?dest4:row==5?dest5:row==6?dest6:dest7;\n"
++            "    float total=lamq_mix_experts<2048>(routes+row*16384+col,top,8);\n"
++            "    out[col]=bfloat(float(bfloat(total))+float(gated[col]));\n"
++            "}\n"];
++            LamqKernel sum={@"sum_grid",256,0};
++            s->sum=lamq_compile_kernel(dev,text,opts,sum,error,error_bytes);
++            s->routes=[dev newBufferWithLength:8*65536 options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
++            if(!s->routes || !s->sum){native_qwen4_reduce_destroy(s);return NULL;}
++        }
+         return s;
+     }
+ }
+ 
+ void native_qwen4_reduce_destroy(native_qwen4_reduce *s) {
+     if (!s) return;
+-    s->pipeline=nil;
++    s->sum=nil; s->routes=nil; s->pipeline=nil;
+     free(s);
+ }
+ 
+@@ -72,3 +117,6 @@
+     [encoder endEncoding];
+     return 1;
+ }
++
++id<MTLComputePipelineState> q4_sum_pipeline(native_qwen4_reduce *s){return s?s->sum:nil;}
++id<MTLBuffer> q4_route_scratch(native_qwen4_reduce *s){return s?s->routes:nil;}
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -248,6 +248,66 @@
+              const native_qwen4_route_job (*jobs)[8],unsigned width,
+              void *const x[8],void *const y[8],unsigned *packets,void *front,uint64_t hits,unsigned limit,unsigned *moved);
+ extern int q4_stage_hits(native_qwen4_stage *,const uint32_t *,size_t,const native_qwen4_stage_range *,uint64_t *);
++#include "lamq_metal.h"
++extern id<MTLComputePipelineState> q4_output_rotation(native_qwen4_rotate *);
++extern id<MTLComputePipelineState> q4_sum_pipeline(native_qwen4_reduce *);
++extern id<MTLBuffer> q4_route_scratch(native_qwen4_reduce *);
++static _Thread_local unsigned output_calls,output_rows;
++static int valid_scatter(const native_qwen4_route_job *jobs,uint32_t *slots){
++    unsigned mask=0;
++    for(unsigned j=0;j<8;j++){
++        unsigned slot=jobs[j].scatter;
++        if(jobs[j].token || slot>=8 || (mask&(1u<<slot)))return 0;
++        mask|=1u<<slot;
++        if(slots)slots[j]=slot;
++    }
++    return mask==255;
++}
++static int edge_outputs(const native_qwen4_moe_batch *b,void *cmd,unsigned width,
++        const native_qwen4_route_job jobs[8][8],const bulk_inputs *current,
++        const bulk_carry *state,bulk_row *rows,void *slab,unsigned disabled){
++    id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)cmd;
++    id<MTLComputePipelineState> rot=q4_output_rotation(b->chain->rotate);
++    id<MTLComputePipelineState> reduce=q4_sum_pipeline(b->reduce);
++    id<MTLBuffer> scratch=q4_route_scratch(b->reduce),bank=(__bridge id<MTLBuffer>)slab;
++    const unsigned stride=8*2048*sizeof(float);
++    if(!cb || !bank.length || rot.device!=cb.device || reduce.device!=cb.device ||
++       !scratch || width<2 || width>8)return 0;
++    uint64_t offsets[8][8];
++    uint32_t slots[8][8];
++    // Check each phase separately. Only scratch is shared by both tracked dispatches.
++    void *sources[10]={slab,(__bridge void *)scratch},*outputs[25]={(__bridge void *)scratch};
++    size_t sizes[10]={1,stride*width},lengths[25]={stride*width};
++    for(unsigned i=0;i<width;i++){
++        if(!valid_scatter(jobs[i],slots[i]) ||
++           !native_qwen4_rotate_offsets(NATIVE_QWEN4_DN_OUT,jobs[i],8,disabled,bank.length,offsets[i],NULL))return 0;
++        sources[2+i]=rows[i].dn_raw;sizes[2+i]=stride;
++        outputs[1+3*i]=current[i].top;lengths[1+3*i]=32;
++        outputs[2+3*i]=rows[i].shared;lengths[2+3*i]=4096;
++        outputs[3+3*i]=state[i].out;lengths[3+3*i]=4096;
++    }
++    if(!lamq_validate_buffers(cb.device,sources,sizes,2+width) ||
++       !lamq_validate_buffers(cb.device,outputs,lengths,1+3*width))return 0;
++
++    id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
++    if(!e)return 0;
++    [e setComputePipelineState:rot];
++    for(unsigned i=0;i<8;i++)[e setBuffer:(__bridge id<MTLBuffer>)sources[2+(i<width?i:0)] offset:0 atIndex:i];
++    [e setBuffer:bank offset:0 atIndex:8];
++    [e setBuffer:scratch offset:0 atIndex:9];
++    [e setBytes:offsets length:width*sizeof(offsets[0]) atIndex:10];
++    [e setBytes:slots length:width*sizeof(slots[0]) atIndex:11];
++    [e dispatchThreadgroups:MTLSizeMake(8,width,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
++    [e setComputePipelineState:reduce];
++    for(unsigned i=0;i<8;i++)for(unsigned j=0;j<3;j++)
++        [e setBuffer:(__bridge id<MTLBuffer>)outputs[1+3*(i<width?i:0)+j] offset:0 atIndex:8*j+i];
++    [e setBuffer:scratch offset:0 atIndex:24];
++    [e dispatchThreadgroups:MTLSizeMake(8,width,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
++    [e endEncoding];
++    output_rows+=width;
++    ++output_calls;
++    return 1;
++}
+ static int q4_group_experts(const native_qwen4_moe_batch *b,void *cmd,
+         unsigned width,const native_qwen4_route_layout *layout,
+         const native_qwen4_stage_range *ranges,const bulk_inputs *current,
+@@ -291,19 +351,11 @@
+ #endif
+     }
+     if (!q4_pairs(c->dn,cmd,slab,c->dn_luts,jobs,width,z,v,&nd) || ng!=nd) return 0;
+-    for (unsigned i=0;i<width;++i) {
+-        if (direct) {
+-            // This token owns the tracked routes scratch until the reduction
+-            // below consumes it. Every destination must be produced once.
+-            unsigned mask=0;
+-            for (unsigned j=0;j<8;++j) {
+-                unsigned slot=jobs[i][j].scatter;
+-                if (slot>=8 || jobs[i][j].token || (mask & (1u<<slot))) return 0;
+-                mask|=1u<<slot;
+-            }
+-            if (!q4_direct_encode(c->rotate,cmd,jobs[i],8,1,dn,v[i],slab,b->routes)) return 0;
+-            ++r[0].direct;
+-        } else if (!native_qwen4_rotate_encode(c->rotate,cmd,NATIVE_QWEN4_DN_OUT,
++    if(direct){
++        if(!edge_outputs(b,cmd,width,jobs,current,state,r,slab,dn))return 0;
++        r[0].direct+=width;
++    }else for (unsigned i=0;i<width;++i) {
++        if (!native_qwen4_rotate_encode(c->rotate,cmd,NATIVE_QWEN4_DN_OUT,
+                                                jobs[i],8,dn,v[i],slab,s->dn_rot) ||
+                    !native_qwen4_scatter_encode(c->scatter,cmd,s->dn_rot,b->routes,jobs[i],8,1))
+             return 0;
+@@ -1367,6 +1419,8 @@
+     extern void causal_count(unsigned);
+     causal_count(s->position);
+     temporal_count(s->position);
++    fprintf(stderr,"out_grid %u %u %u\n",s->position,output_calls,output_rows);
++    output_calls=output_rows=0;
+     q4_shared_counts(s->position);
+     q4_route_counts(s->position);
+     if (s->picks) {

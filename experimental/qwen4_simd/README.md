@@ -899,6 +899,249 @@ rtk proxy python3 -B experimental/qwen4_simd/run_mtp_adaptive.py --gpu \
     --prompt "$PROMPT" --out "$ADAPTIVE_OUTPUT" --router-mode stock
 ```
 
+For the optional MTP overlap path, add `--overlap` to the adaptive
+build command. Use the same runner and a fresh output directory.
+This variant supports the adaptive three- and four-position heads.
+The separate `--eight` build has a different command schedule.
+
+On Apple silicon with macOS 13 or newer, add `--concurrent-projections`
+to the adaptive build to run independent attention projections concurrently.
+It can be combined with `--overlap`. Both options are off by default and
+incompatible with `--eight`. In the grouped attention path the input
+rotation and the first rank-16 LoRA product read the same BF16 row.
+Their outputs are disjoint. Metal tracks dependencies across encoders
+for the main projection and the final LoRA correction. Each postprocessor
+has a 2 KiB private buffer with a separate aligned slot per active row.
+KV reservations and recurrent updates retain their original order.
+The `parallel_proj` record reports the starting position, width, input
+and output encoder counts, and corresponding row counts.
+
+Use `--concurrent-moe` to include the concurrent attention projections
+and extend that scheduling to shared experts and the stock router.
+Combine it with `--overlap` for the measured MTP path. This option
+uses the existing attention scratch layout. Gate and up have separate
+rank-16 slots. Special pairs with a reused raw output stay serial.
+Grouped router rows write distinct private logits, then a Metal buffer
+barrier precedes softmax and top-eight selection. The router uses
+16 KiB of extra scratch. The `q4_shared` counter includes scalar steps
+since the previous report. The `q4_route` counter covers grouped
+attention prefixes only. Full-corpus quality is still under evaluation.
+
+Use `--group-boundaries` on the adaptive build to extend grouping to
+layers 1 and 39. This includes `--concurrent-moe` and its projection
+prerequisite. Combine with `--overlap` for the measured MTP schedule.
+This build supports verification widths 2–4 and leaves prompt processing
+unchanged. Use the same runner and a fresh output directory.
+
+At layer 1, each token consumes the preceding expert output, applies
+PLE and saves its history checkpoint in sequence. The resulting
+per-token vectors share the projection dispatches. GDN and KV updates
+remain ordered. The last attention layer reuses the same grouped
+projection and routing path. Each group reports 51 interior tiles in
+`q4verify_tile` and two additional tiles covering both boundary layers
+in `q4boundary`. The native verifier checks the additional row count
+before committing. This mode is experimental. The documentation
+prompt showed a longer request time in the paired lab trial and
+full-corpus quality is under evaluation.
+
+Add `--tile-ple` to the adaptive build for the experimental tiled PLE
+projection path. It enables grouped boundary layers and their prerequisites.
+Use `--overlap --tile-ple` to also overlap the MTP predictor and target
+head. Build into a fresh directory and use the existing adaptive runner.
+The eight-position verifier has a different scratch layout and cannot
+use this option.
+
+The key and value projections depend on proposed token IDs. They can
+run during layer zero before the convolution consumes the expert result.
+Each Metal kernel shares a decoded weight vector across 2, 3 or 4 input
+rows and keeps separate accumulators. Prompt groups use 4+4 or 4+3 rows.
+The existing tracked rotation, raw and auxiliary buffers are reused before
+attention needs them. The worker verifies the position and all 16 lookup
+IDs for each row before applying the convolution in order. The
+`ple_stage` trace records the first position, width and whether the
+projection ran in the shared expert command. Resident experts use the
+same command as their prefix. Validate each export separately before
+choosing it for a workload.
+
+To compare tiled and scalar key/value outputs on your GPU, run the
+following from this directory on a free GPU with a fresh report path.
+
+```sh
+rtk proxy python3 -B check_ple_tiles.py --build "$ADAPTIVE_BUILD" --report "$PLE_GUARD_REPORT"
+```
+
+The test links the exported library, checks width 2–4 input vectors
+against the same packed weights and rejects aliased key/value buffers.
+A pass covers 1,105,920 BF16 values. Corpus scoring remains a separate
+quality check.
+
+Use `--warm-chain` to enable the experimental prompt schedule, grouped
+outer layers, tiled PLE and MTP overlap together. It uses the adaptive
+three/four-position verifier. Build from the original prompt-tiles
+export and run with split prefill enabled, the adaptive runner default.
+
+```sh
+rtk proxy python3 -B build_mtp_adaptive.py --base "$PROMPT_BUILD" --out "$CHAIN_BUILD" --warm-chain
+rtk proxy env Q4_ADAPTIVE_BUILD="$CHAIN_BUILD" python3 -B -m unittest test_mtp_warm_chain test_mtp_adaptive test_mtp_overlap
+```
+
+The 63-row warm pass alternates two banks. After submitting the current
+routed expert reduction, the CPU encodes and submits the next shared
+experts and, when available, the following prefix. The same Metal
+queue orders tracked scratch accesses. Expert IDs and slab slots stay
+behind the existing completion checks. Layers 1 and 39 keep their
+history and final-layer fences. Expect 266 `warm_chain` records, of
+which 228 include a prefix. The grouped layer-zero projection uses
+the 4,096-entry RTR3 table in threadgroup memory. It decodes reverse
+48-bit groups and applies eight half2 dots in the original order.
+
+Single warm 64+128 stock request on M3 with BF16 KV and stock routing
+measured 1.190 s to first token, 28.814 tok/s over 127 transitions and
+5.598 s total. The opening request took 6.804 s. This change targets
+prefill. Decode differences are within observed run variation.
+Full-corpus qualification is pending.
+
+### Temporal GDN on Apple GPUs
+
+Build with `--temporal-gdn` to enable the grouped linear-attention
+kernels and all `--warm-chain` prerequisites. This is an opt-in
+adaptive verifier variant. Use the same prompt-tiles base for the build
+and the state comparison, and a fresh output and guard report.
+
+```sh
+rtk proxy python3 -B build_mtp_adaptive.py --base "$PROMPT_BUILD" --out "$TEMPORAL_BUILD" --temporal-gdn
+rtk proxy python3 -B check_temporal.py --base "$PROMPT_BUILD" --build "$TEMPORAL_BUILD" --report "$STATE_REPORT"
+```
+
+The verifier reserves convolution and recurrent slots in token order.
+A SIMD group owns a 128-element recurrent row. Each lane keeps four
+FP32 elements in registers and steps through the proposed tokens,
+saving every candidate state for rollback. A seven- or eight-row prompt
+group needs only the final state. The bridge uses one 395,264-byte
+tracked private buffer for normalized inputs, readouts and gates.
+Grouped steering, convolution, recurrence and output normalization
+share one encoder. Full attention and the single-token path are unchanged.
+
+The probe reconstructs the export source inventory, then compares the
+Metal kernels against the scalar pipeline for widths 2, 3, 4, 7 and 8
+at all four ring starts. On M3 all 96 BF16 outputs and 44 required
+pairs of FP32 state buffers matched byte for byte. The 64+128 stock
+request measured 29.21 tok/s and 5.482 s warm. Documentation reached
+23.43 tok/s in a separate single run. Full quality scoring is pending.
+
+Use `--causal-rows` to group full attention as well. It enables the
+temporal path and its prerequisites. This option requires the adaptive
+verifier and cannot be combined with `--eight`.
+
+```sh
+rtk proxy python3 -B build_mtp_adaptive.py --base "$PROMPT_BUILD" --out "$CAUSAL_BUILD" --causal-rows
+rtk proxy python3 -B check_temporal.py --base "$PROMPT_BUILD" --build "$CAUSAL_BUILD" --report "$CAUSAL_REPORT" --attention
+```
+
+For compatible LM6/8 projections, group the 512-wide K and V outputs
+across input rows. Append each row to its own KV slot, issue one buffer
+barrier, then dispatch queries concurrently. Query i reads only through
+position first + i. The encoder reuses projection scratch. Unsupported
+K/V shapes retain the previous path.
+
+The attention probe matched scalar queries, outputs and KV bytes in
+25 cases spanning widths 2, 3, 4, 7 and 8 and positions up to the
+2048-token limit. A warm stock 64+128 request measured 29.50 decode
+tok/s and 5.4095 s overall with adaptive MTP. The 4.9371 s target
+and the independent corpus quality gates remain open.
+
+Use `--prompt-hc8` to share the hyperconnection projection weights across
+eight prompt tokens. This enables `--causal-rows` and works with either
+the standard or packed adaptive draft. It changes only prompt processing.
+Each SIMD group keeps two sets of four FP32 accumulators and decodes
+each weight once. The normalizations and rotations still use four rows.
+Complete eight-token groups need 264,192 extra bytes of scratch before
+allocator overhead. The seven-row tail uses the existing four-plus-three
+path. A 63-row warm pass must log `hc_octets 546`.
+
+```sh
+rtk proxy python3 -B build_mtp_adaptive.py --base "$PROMPT_BUILD" --out "$HC8_BUILD" --prompt-hc8 --packed-draft
+rtk proxy python3 -B check_temporal.py --base "$PROMPT_BUILD" --build "$HC8_BUILD" --report "$HC8_REPORT" --hc8
+```
+
+The guarded probe compares BF16 output bytes from one eight-row projection
+and two four-row projections for both matrix shapes, six formats and
+four input patterns. All 48 comparisons passed on M3. Across two paired
+stock trials the measured prompt GPU span fell by 8.9 and 20.6 ms.
+First-token latency fell 11.4 ms in one pair and rose 1.8 ms in the
+other. This option remains experimental.
+
+Use `--cross-prompt` to enable `--prompt-hc8` and schedule the first
+eight rows of layers 3 through 39 with the preceding layer's last shared
+expert command. The same tracked Metal queue orders both input banks.
+The final seven rows retain bank one until reduction. The normal fence
+protects the CPU read of the next router IDs. A full 63-row warm pass
+logs 37 consecutive `warm_cross` records. PLE commits and decode retain
+their original schedule.
+
+```sh
+rtk proxy python3 -B build_mtp_adaptive.py --base "$PROMPT_BUILD" --out "$CROSS_BUILD" --cross-prompt --packed-draft
+```
+
+On M3, two paired stock 64+128 trials reduced mean first-token latency
+from 1.0941 to 1.0505 s. The repository export completed two warm stock
+requests in 5.3051 and 5.4771 s. First logits, warm hashes, proposal
+history and output IDs matched the packed HC8 control on stock, code
+and documentation. Corpus qualification is separate.
+
+Use `--async-history` to build MTP prompt KV on a user-initiated
+CPU queue while Metal processes the last prompt token. It implies
+`--overlap`. The job reads the immutable prompt features and fetches
+embedding rows through the same verified archive as anchor prediction.
+Only that job updates the draft. The request waits for all 63 history
+rows before publishing the first token. A successful run logs
+`async_history 63`. With overlap disabled the serial path remains
+available. This option does not change the target model or routing.
+
+```sh
+rtk proxy python3 -B build_mtp_adaptive.py --base "$PROMPT_BUILD" --out "$HISTORY_BUILD" --cross-prompt --packed-draft --async-history
+```
+
+Two paired M3 stock requests reduced mean time from the end of batched
+prefill to first-token readiness from 115.60 to 85.54 ms. On stock,
+code and documentation, all 63 prompt and 127 later draft KV hashes
+matched the serial control. These checks cover the greedy requests.
+They do not establish corpus perplexity.
+
+To try the smaller draft scan, build with `--packed-draft`. It includes
+`--causal-rows` and requires the adaptive verifier. Use a fresh directory.
+
+```sh
+rtk proxy python3 -B build_mtp_adaptive.py --base "$PROMPT_BUILD" --out "$PACKED_BUILD" --packed-draft
+```
+
+The MTP screen scans the first 65,536 eligible rows in packed weight
+order. The builder retains the complete 98,304-row INT4 screen. At load
+time the runtime creates a second inverse map (993,280 bytes) to mask
+unwritten logits. If the prompt or any committed input contains a token
+in the omitted suffix, the worker restores the original map and scan
+width for the rest of the request. The existing full-vocabulary fallback
+also remains active. `draft_count` logs the position and new scan width.
+
+The target always verifies with all 248,320 rows. A shorter draft list
+can change both guesses and confidence margins. The fallback observes
+only committed history and cannot prevent every missed guess. On a
+64+128 stock prompt the lab comparison saved 50 ms in draft vocabulary
+work and 54 ms overall on average. Code restored all ranked rows at 64
+and documentation at 124. This is an opt-in result on three prompts.
+
+The draft is autoregressive. While Metal scores the target vocabulary,
+the CPU repairs draft KV from completed hidden rows. After 65,569 packed
+rows are ready, a NEON scan selects a tentative token. The CPU can run
+one step of the next proposal while Metal finishes all 248,320 rows.
+Only the full target result commits tokens. The worker reuses the
+tentative step only when position, token, embedding and hidden state
+match. On a mismatch it discards the temporary KV and computes the
+step with verified inputs. A nonfinite provisional score skips prediction.
+The worker logs `anchor_span` for the split commands and `anchor_reuse`
+for each attempted reuse. A pending command measures opportunity for
+overlap and does not establish simultaneous hardware execution.
+
 The runner takes 64 little-endian uint32 IDs and emits 128 greedy
 tokens through the existing loopback SSE client. Use `--serial-prefill`
 to keep the shared expert and following prefix in a single command.
@@ -921,6 +1164,184 @@ during the batch. Before consuming those records the runtime joins
 all reads and checks the actual byte ranges against the preview.
 The launcher verifies draft decisions, layer visits, event order,
 cache traffic, and the observed resident work.
+
+### Expert policies and verification width
+
+The standalone decoder built by `build_qwen4_native.py` accepts `--mtp`
+as its first argument. It locates this checkout's Python launcher and
+starts the guarded native C++/Metal worker using the supplied export.
+Keep the checkout available and put the intended python3 on PATH.
+This mode still requires a 64-ID binary prompt, the supported MTP weights
+and a fresh output directory. Ordinary standalone requests are unchanged.
+
+```sh
+rtk proxy build/qwen4/native_qwen4 --mtp --gpu --build "$ADAPTIVE_BUILD" \
+    --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$RESIDENT_OUTPUT" \
+    --router-mode stock --resident-layers 2
+rtk proxy python3 -B experimental/qwen4_simd/check_mtp_resident.py \
+    "$ADAPTIVE_OUTPUT" "$RESIDENT_OUTPUT"
+```
+
+| `--expert-policy` | Verification cache |
+| --- | --- |
+| `standard` (default) | 32 LRU slots per layer |
+| `wide` | 64 LRU slots per layer |
+| `auto` | Use 64 if the extra slab fits both `--extra-cache-mib` and current guarded headroom, otherwise 32. The extra budget defaults to zero. |
+| `lru` | Variable banks from `--expert-plan`, all slots evictable |
+| `fixed` | Same banks with dedicated slots for calibrated keys |
+| `demand` | Promote a calibrated key after its second distinct request batch |
+
+For a new compatible split archive, rebuild the export and capture
+separate calibration requests with `--expert-trace "$TRACE"` on the
+standard streamed path. Keep a held-out evaluation prompt. Run the
+[residency planner](../expert_residency/README.md) on those fresh traces.
+The native reader checks the plan against local file identities, timestamps
+and record layouts. Recalibrate after replacing weights or changing routers.
+The 384 MiB budget below applies to extra plan slots.
+
+```sh
+rtk proxy python3 -B experimental/expert_residency/regenerate.py \
+    "$PLAN" "$CODE_TRACE" "$DOC_TRACE" --extra-bytes 402653184
+rtk proxy build/qwen4/native_qwen4 --mtp --gpu --build "$ADAPTIVE_BUILD" \
+    --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$PLAN_OUTPUT" \
+    --expert-policy lru --expert-plan "$PLAN"
+```
+
+### Preparing the streaming verifier during prefill
+
+Add `--prepare-stage` to `build_mtp_adaptive.py` to enable cross-prompt
+prefill and prepare the verifier's Metal buffer in parallel. For example,
+use `--prepare-stage --packed-draft --async-history` with the usual
+`--base` and `--out` arguments. The normal launcher needs no new flags.
+
+During the 63-row prompt pass a background job creates the streaming
+stage, then fills four bytes of its empty buffer on a separate Metal
+queue. This moves the first GPU access into prefill. The prompt keeps
+its own reader. The worker waits for both operations before publishing
+the new stage, including on failure. No cache entry is marked valid by
+the fill. Each expert must still be loaded before verification reads it.
+The log entry `stage_prepared 1 N` records the successful join and exposed
+wait in nanoseconds. Setup remains inside the client request.
+Run `check_mtp_resident.py CONTROL CANDIDATE --require-stage` to check
+that only the candidate prepared a stage and report `stage_wait_ms`.
+
+The option applies to standard banked streaming. Resident layers, custom
+expert plans and trace capture keep their usual stage creation path.
+Overlapping the two buffer lifetimes can raise the sampled memory peak.
+The original build remains available by omitting the flag.
+
+### Retaining prompt experts for verification
+
+Build with `--reuse-prompt-experts` to enable `--prepare-stage` and
+retain expert weights from prefill. Use the same cache policy for
+the control and candidate. Custom plans, trace capture and resident
+layers skip this handoff.
+
+The prompt uses its usual storage for layers 0–3 while the verification
+stage initializes. Later layers use a 64-slot view of the same buffer.
+
+* With the standard policy, layers 4–37 retain up to 32 slots each.
+  The second half borrows space in unused later banks. The final two
+  layers use the original prompt storage.
+* With `--expert-policy wide` on the runner, layers 4–39 retain up to
+  64 slots each. Each prompt view fits entirely inside its layer's bank.
+  This model's wide slab requires 2,756 MiB versus 1,378 MiB standard.
+
+Each layer uses the stride from the packed index. After the layer's
+GPU work finishes, the decoder validates the buffer bounds and publishes
+the retained keys and ages. Reuse adds no weight copies or Metal buffers
+to the selected policy. Only immutable expert weights survive the handoff.
+Prompt KV and cross-request prefix reuse are unchanged.
+
+Compare a prepared control with the reuse candidate using
+`check_mtp_resident.py CONTROL CANDIDATE --require-windows`.
+This checks all 34 standard or 36 wide handoffs and permits changes
+in read counts only within the corresponding layers. To test both
+cache sizes and the metadata handoff with unequal
+layer strides and no model, run the following from this directory.
+
+```sh
+rtk proxy xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=bounds,undefined -fsanitize-trap=all test_mtp_window.c -o /tmp/test_mtp_window
+rtk proxy /tmp/test_mtp_window
+```
+
+### Ranked expert retention
+
+Build with `--ranked-experts` and run with `--expert-policy wide`.
+The build option enables prompt expert reuse. In a wide bank, the
+reader pins all requested experts, then chooses eviction victims by
+router rank and recent reuse. Each visit advances the layer clock by
+32 route positions. Rank adds up to 112 positions of priority and
+a repeated hit carries forward up to 256 more. The standard 32-slot
+bank and explicit residency plans keep their existing eviction rules.
+The policy changes retention only. The same eight experts run per row.
+
+```sh
+python3 -B build_mtp_adaptive.py --base "$PROMPT_TILES_TARGET" --out "$RANKED_BUILD" \
+    --ranked-experts --packed-draft --async-history
+Q4_RANKED_BUILD="$RANKED_BUILD" python3 -B test_mtp_ranked.py
+python3 -B run_mtp_adaptive.py --build "$RANKED_BUILD" --weights "$MTP_WEIGHTS" \
+    --prompt "$PROMPT_BIN" --out "$OUT" --gpu --expert-policy wide
+```
+
+Three stock 64+128 runs per arm on M3 averaged 5.243 s with wide LRU
+and 5.206 s with ranked retention. Decode averaged 30.31 and 30.55
+tok/s respectively. The ranked build matched the original greedy IDs,
+first logits and draft history checks. This is an opt-in experiment
+with no corpus perplexity qualification.
+
+### Resident layers
+
+`--resident-layers N` loads all 256 experts in each of the first N
+layers. With a new `--cross-prompt` export and N of at least two, a
+GCD job loads the requested layers during batched prefill. The job
+reads the immutable index and builds the resident buffers while
+prefill uses its own stage. The request drains the job even if warm
+processing fails. Setup remains inside the timed request. Other builds
+and the single-layer option load at first verification. Streaming is
+the default. `--resident-layer0` selects one.
+Use an explicit policy for this experiment. The decoder derives offsets,
+formats and rotations from the live index. One SIMD group per layer
+combines repeated IDs across two to four positions and sets the indirect
+projection grid sizes. One tracked command buffer covers the resident
+layers through the next streamed prefix. Each layer has its own error
+record. Prefill and later layers keep their existing readers.
+The launcher checks the allocation estimate before starting the worker.
+The comparison script reports total loader time as `setup_ms` and
+exposed join time as `preload_wait_ms` (null for synchronous loading).
+Neither number alone measures end-to-end benefit. In an M3 sizing
+sweep, four resident layers added 0.91 GiB to the sampled peak. Eight
+and sixteen layers slowed the request despite fewer streamed bytes.
+On this checkpoint 40 padded banks alone require 11,559,501,824 bytes,
+above the 10 GiB worker stop threshold. Keep the watchdog enabled.
+
+For eight positions build a separate export. The manifest selects a
+64-slot cache, seven draft positions, transactional rollback and a second
+four-row head tile only when the first four predictions match. This
+configuration keeps the original projection arithmetic. The experimental
+matrix variant that diverged in the lab is disabled. Additional cache
+options and serial prefill are rejected for this export.
+
+```sh
+rtk proxy python3 -B experimental/qwen4_simd/build_mtp_adaptive.py \
+    --base "$TILED_TARGET" --out "$EIGHT_BUILD" --eight
+rtk proxy build/qwen4/native_qwen4 --mtp --gpu --build "$EIGHT_BUILD" \
+    --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$EIGHT_OUTPUT"
+```
+
+The pair checker compares the prompt, first logits, warm hashes and
+128 output IDs. Adaptive pairs must also match draft decisions. Equal
+cache policies must reproduce the remaining streamed layers' read counts
+and bytes. Eight-position requests have their own draft, commit and
+head checks. Staged bytes include preload and verification reads and
+exclude prefill. They measure logical reader traffic.
+
+One matched stock request per arm measured 21.24 tokens/s streamed and
+18.63 with eight resident layers plus variable LRU. Logical reads fell
+from 10.30 to 8.35 GB while sampled peak footprint rose from 3,509 to
+5,799 MiB. The separate eight-position verifier measured 13.12 tokens/s.
+These are smoke measurements. Streaming with adaptive widths remains the
+default.
 
 To exercise the native allocation checks for both exports, run from
 the repository root with absolute build paths.
@@ -950,3 +1371,125 @@ path remains experimental and requires per-corpus quality checks.
 On 2,979 code targets, adaptive scoring matched stock at every position.
 Perplexity was 2.86275 against 2.91301 for Unsloth (−1.73%). Documentation
 and literature still need separate checks against the 1.5% regression limit.
+
+### Concurrent DFlash2 for the adaptive verifier
+
+This experimental runner accepts the five-layer Qwen4 LM8 compact
+predictor produced by the lab's qwen4_dflash2/live_weights.py. Supply its
+trusted SHA-256 and the same model and MTP weights used for that pack.
+Use fresh export and result directories.
+
+```sh
+python run_dflash.py build "$PROMPT_TILES_TARGET" "$EXPORT"
+python run_dflash.py run "$EXPORT" "$MTP_WEIGHTS" "$PROMPT_BIN" "$OUT" \
+    "$COMPACT_WEIGHTS" "$SHA256"
+```
+
+The guarded worker processes one stock 64+128 greedy request. MTP chooses
+the width and generates its candidates sequentially. DFlash2 runs on a
+separate Metal queue while the target verifies the current block. It reads
+only committed features from layers 19, 23, 27, 31 and 35. The worker
+joins after verification. A prediction can supply the next block only
+when its prefix matches every committed token and its remaining suffix
+covers the entire proposal. The target still verifies every substitution.
+The final single-token step has no successor to predict.
+
+Use `--shadow` to measure concurrent execution without substituting tokens.
+Use `--predictions FILE` to compare with a prompt-specific offline reference
+of 127 × 7 uint32 IDs. The default checks timing and reuse without that
+reference. Require a successful exit and overlap.json. The audit rejects
+missing rounds, missing layers and any draft with zero overlap against the
+union of the recorded verifier command intervals. GPU timestamps establish
+overlapping command lifetimes, not simultaneous use of individual GPU cores.
+The output directory includes committed hidden features in features.bf16.
+
+The Qwen4 checkpoint uses causal sliding attention in all five layers.
+Each of the eight draft queries sees the committed prefix and draft rows
+through itself. The test below checks all 16 heads of every row against
+a double-precision CPU calculation at prefix lengths 64, 127 and 190.
+
+```sh
+xcrun clang++ -std=c++17 -O2 -fobjc-arc -framework Foundation -framework Metal test_dflash_gqa.mm -o /tmp/test_dflash_gqa
+/tmp/test_dflash_gqa
+```
+
+Rebuild older DFlash2 exports and regenerate offline predictions before
+passing `--predictions`. The original full-block mask produced different
+draft IDs. In a stock 64+128 run the causal version matched all target
+IDs. All 49 draft commands overlapped verification (78.47% of draft GPU
+time). Reuse changed eight blocks and achieved 22.60 decode tok/s in
+6.650 s. Shadow mode ran at 24.54 tok/s in 6.418 s. The archived
+prepared-stage MTP run reached 30.17 tok/s in 5.233 s. Concurrent
+DFlash2 remains experimental without corpus perplexity qualification.
+
+### Optional routed reduce-scatter
+
+Build with `--scatter-rows --packed-draft --async-history` and the usual
+`--base` and `--out` arguments. This enables prepared staging. Use the
+normal adaptive launcher. The build manifest binds the shader patch to
+the export. Set `Q4_SCATTER_BUILD` to the export directory when running
+`python -B -m unittest test_scatter` to include its manifest tests.
+
+Each group of 16 lanes shares the trellis carry bits from adjacent chunks
+of the same row. The first two XOR exchanges split four output rows
+among four quartets. The last two sum the remaining partials in the
+original order. Four lanes write one scaled result each. This applies
+to routed gate/up and down packets during prefill and verification.
+
+On the stock M3 64+128 test the two measured pairs saved an average of
+5.7 ms in prompt routed commands and 22.4 ms in decode routed commands.
+Longer gaps between layers offset the savings. Mean request time was
+5.215 s versus 5.213 s for prepared staging alone. Leave this option
+off by default. The greedy checks do not establish corpus perplexity.
+
+### Grouped expert outputs
+
+Add `--output-grid` to the ranked adaptive build above. This enables
+prompt expert reuse and requires the adaptive verifier without
+`--scatter-rows`. Set `Q4_GRID_BUILD` when running
+`python3 -B -m unittest test_mtp_output_grid` to check the export.
+
+For each group of two to eight rows, the first Metal dispatch rotates
+expert outputs into separate slices of 512 KiB of tracked private
+scratch. The second performs the eight-way sum in the original order
+and adds the shared branch with the same BF16 rounding. The stock
+64+128 request used 4,160 dispatches for these operations, down from
+17,360. In two paired M3 trials the mean request fell from 5.108 to
+4.995 s. The repository replay took 5.078 s at 31.42 decode tok/s.
+These measurements use MTP alone and do not establish corpus perplexity.
+
+For concurrent DFlash2, add `--output-grid` to the `run_dflash.py build`
+command. This option also selects ranked expert retention and the wide
+bank at runtime. The normal run command still requires the compact
+weights and their trusted digest. Inspect `overlap.json` after the run.
+
+With this option both causal reuse runs overlapped all 49 draft
+commands with verification. The repeat reached 23.04 tok/s in 6.623 s,
+with 79.68% of draft GPU time overlapping verification and 0.42 ms
+total join time. Both runs matched the prior causal reuse tokens,
+first logits and committed features. Reuse changed eight blocks per
+request. MTP alone remains faster on this prompt.
+
+### Experimental scheduling during expert reads
+
+The optional patches in `mtp_adaptive/warm` apply after the ranked wide
+output grid. Copy `read_pressure.h` beside the generated decoder, apply
+`read_pressure.patch` and then optionally `expand_pressure.patch` before
+compiling it. These are experimental source patches outside the standard
+builder. The pinned export and default inference flags remain unchanged.
+The scheduler uses only current and past request keys and join times.
+With at least three slow reads in the last eight sampled groups the
+expanded version starts all granted cached gate/up packets for a new-key
+batch that would launch an early command. Every new slot remains behind
+the reader fence. Check `q4grant` with `Q4_CHECK_HISTORY=1` against route
+order before using experimental results. The standard launcher only
+validates the original `q4hits` records. Additional commands are logged
+as `q4cold` and `q4expand`.
+
+On M3 with the same stock prompt, 64 inputs, 128 greedy outputs, 127
+timed transitions, BF16 KV and packed MTP, two reversed pairs under
+storage pressure averaged 25.83 tok/s and 6.461 s with the first patch,
+27.16 tok/s and 6.248 s with both. The individual request savings were
+424 ms and 3 ms. All seven runs including warmup and two other prompts
+matched reference output IDs and first logits. These timings do not
+establish a corpus quality result or a low-pressure speedup.

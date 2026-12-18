@@ -1,0 +1,65 @@
+--- a/native_qwen4_cold.c
++++ b/native_qwen4_cold.c
+@@ -499,2 +499,4 @@
+     return ok;
+ }
++
++#include "window.inc"
+--- a/native_qwen4_stage.m
++++ b/native_qwen4_stage.m
+@@ -15,4 +15,7 @@
+ struct native_qwen4_stage {
+     void *buffer;
++    // Non-owning view. The prepared verifier outlives this prompt stage.
++    void *borrowed;
++    size_t window[3];
+     uintptr_t base;
+     size_t length;
+@@ -114,5 +117,5 @@
+ 
+ void *native_qwen4_stage_buffer(native_qwen4_stage *s) {
+-    return s?s->buffer:NULL;
++    return s?(s->borrowed?s->borrowed:s->buffer):NULL;
+ }
+ 
+@@ -127,2 +130,5 @@
+     return s && count==s->pending && q4_cold_hits(s->store,keys,count,ranges,mask);
+ }
++
++#include "native_qwen4_route_layout.h"
++#include "window_stage.inc"
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -775,4 +775,6 @@
+             native_qwen4_route_keys(index,layer,ids,flags,8,1,&stats,l) ||
+             l->plan.unique!=8 || l->plan.batches!=1 || l->plan.job_offset[1]!=8) return 0;
++        extern int q4_window_layout(native_qwen4_stage *,native_qwen4_route_layout *);
++        if (!q4_window_layout(stage,l)) return 0;
+         memcpy(keys+8*i,l->plan.keys,8*sizeof(*keys));
+     }
+@@ -1278,7 +1280,16 @@
+         if(ok)ok=resident_group(s,tokens,n,carry,rows,inputs[0],store,router,resident);
+     }
++    // Leave four layers of independent work for stage preparation.
++    // Wide banks hold a complete prompt layer without borrowing scratch.
++    const unsigned window_end=preparation ? (Q4_VERIFY_SLOTS==64 ? 40 : 38) : 0;
+     unsigned groups=resident,advanced=0;
+     for (unsigned l=resident;ok && l<40;l++) {
+         unsigned width=l==1 && !prompt && !(s->picks && (n>=2 && n<=4) && getenv("Q4_PLE_RING")) ? 1 : BulkWidth;
++        extern int q4_move_window(native_qwen4_stage *,native_qwen4_stage *,unsigned,int);
++        int window=l>=4 && l<window_end;
++        if (window) {
++            if (l==4) dispatch_group_wait(preparation,DISPATCH_TIME_FOREVER);
++            if (!initialized || !q4_move_window(stage,prepared,l,0)) { ok=0; break; }
++        }
+         for (unsigned j=0;ok && j<n;j+=width) @autoreleasepool {
+             unsigned count=n-j<width ? n-j : width;
+@@ -1286,4 +1297,8 @@
+             if (!ok) fprintf(stderr,"q4bulk failure layer=%u position=%u\n",l,j);
+             ++groups;
++        }
++        if (ok && window) {
++            ok=q4_move_window(stage,prepared,l,1);
++            fprintf(stderr,"q4window %u %d\n",l,ok);
+         }
+     }

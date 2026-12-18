@@ -1,0 +1,275 @@
+--- a/native_qwen4_attn_block.c
++++ b/native_qwen4_attn_block.c
+@@ -67,5 +67,5 @@
+ 
+ static int tiled_format(unsigned fmt,unsigned width) {
+-    if(fmt==NATIVE_QWEN4_SHARED_RTR4)
++    if(fmt==NATIVE_QWEN4_SHARED_RTR3 || fmt==NATIVE_QWEN4_SHARED_RTR4)
+         return getenv(width<=3?"Q4_RTR4_VERIFY":"Q4_RTR4_PROMPT")!=NULL;
+     return fmt==NATIVE_QWEN4_SHARED_LM5 || fmt==NATIVE_QWEN4_SHARED_LM6 ||
+@@ -83,5 +83,5 @@
+         if (t->pack || t->dense) return 0;
+     } else {
+-        unsigned mask=p->format==NATIVE_QWEN4_SHARED_RTR4 ? 64u : p->format==NATIVE_QWEN4_SHARED_LM6 ? 1024u : 2048u;
++        unsigned mask=p->format==NATIVE_QWEN4_SHARED_RTR3 ? 32u : p->format==NATIVE_QWEN4_SHARED_RTR4 ? 64u : p->format==NATIVE_QWEN4_SHARED_LM6 ? 1024u : 2048u;
+         if (!t->pack || !t->dense || t->pack->columns!=p->n ||
+             t->pack->total_out!=p->m || t->pack->n_mats!=1 || t->pack->fid_mask!=mask) return 0;
+@@ -96,7 +96,7 @@
+     if(out && !q4_parallel_project(s->post,cmd,rot,p,x,w->rotated,w->raw,out,width,1))return 0;
+     if (lm5) { ++w->dispatches; w->positions+=width; }
+-    else if(p->format==NATIVE_QWEN4_SHARED_RTR4){++w->rtr;w->rtr_rows+=width;}
++    else if(p->format==NATIVE_QWEN4_SHARED_RTR3 || p->format==NATIVE_QWEN4_SHARED_RTR4){++w->rtr;w->rtr_rows+=width;}
+     // Keep the interior tile count comparable with older adaptive exports.
+-    else if (s->layer==1 || s->layer==39) {
++    else if (s->layer<=1 || s->layer==39) {
+         ++w->boundary_tiles;
+         w->boundary_rows+=width;
+@@ -109,6 +109,7 @@
+         unsigned first,unsigned width,q4_group *w) {
+     if (!p || !cmd || !w || !width || width>8 || first>2048-width || layer>=40) return -1;
+-    if (!layer || width==1) return 0;
+-    if ((layer==1 || layer==39) && (width>4 || w->warm_loop)) return 0;
++    if (width==1) return 0;
++    if ((layer<=1 || layer==39) && (width>4 || w->warm_loop) &&
++        !(w->warm_loop && w->prompt_hc && (width==7 || width==8))) return 0;
+     const native_qwen4_prefix_layer *l=p->layers+layer;
+     if (l->input!=input || l->output!=output || l->mixer!=mixer) return 0;
+@@ -127,6 +128,6 @@
+     const int share=verify || (w->prompt_hc && (width==7 || width==8));
+     if (!share && !(q || o || z || qkv)) return 0;
+-    // Layer one already produced each x row while advancing PLE history.
+-    if (layer!=1 && share && !prompt_mix(&s->attn,cmd,layer,0,w,width)) return -1;
++    // Embedding and PLE already materialized private input rows.
++    if (layer>=2 && share && !prompt_mix(&s->attn,cmd,layer,0,w,width)) return -1;
+     // Each preceding residual
+     // and the attention mixer use private per-position carry buffers.
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -22,4 +22,5 @@
+     unsigned early_layer;
+     __strong id<MTLCommandBuffer> launched;
++    __strong id<MTLCommandBuffer> warm_prefix;
+     uint32_t next_keys[32];
+     native_qwen4_cold_stats prior;
+@@ -102,4 +103,6 @@
+     s->resident_pipe=nil;
+     s->route_event=nil;
++    [s->warm_prefix waitUntilCompleted];
++    s->warm_prefix=nil;
+     [s->launched waitUntilCompleted];
+     s->launched=nil;
+@@ -350,5 +353,6 @@
+                           id<MTLCommandBuffer> routed,int submitted,int valid,
+                           int chain,uint64_t *start,unsigned *ahead,
+-                          native_qwen4_decode *s,int (^read_next)(void),id<MTLCommandBuffer> (^prepare)(void)) {
++                          native_qwen4_decode *s,int (^read_next)(void),id<MTLCommandBuffer> (^prepare)(void),
++                          int (^advance)(void)) {
+     if (!submitted || !valid || !shared || !routed || shared==routed ||
+         shared.commandQueue!=queue || routed.commandQueue!=queue) {
+@@ -386,4 +390,9 @@
+         fprintf(stderr,"q4event %u %u %llu %d %llu %llu\n",
+             s->position,s->early_layer,mark,pending,issued-signal,done-issued);
++    } else if(advance) {
++        [routed commit];
++        ok=advance();
++        [routed waitUntilCompleted];
++        ok=ok && routed.status==MTLCommandBufferStatusCompleted;
+     } else ok=bulk_fence(routed);
+     [shared waitUntilCompleted];
+@@ -412,12 +421,23 @@
+         w->result[i]=r[i].x;
+     }
+-    if (w->use3==2 && width==2 && layer>=1) {
++    if (w->use3==2 && width==2) {
+         w->hyper[2]=state[2].hyper; w->inj[2]=state[2].inj;
+         w->moe[2]=state[2].out; w->result[2]=r[2].x;
+     }
+-    if (layer==1 && width>1 && (!s->picks || first ||
+-        !ple_rows(d,cb,s->position,tokens,width,w))) return 0;
+-    int grouped=q4_group_prefix(d->prefix,cb,layer,s->position+first,width,w);
+-    if (grouped<0 || (!grouped && s->picks && width>1 &&
++    const int zero=!layer && width>1 &&
++        (s->picks || (s->warm && w->prompt_hc && width>=7));
++    if(zero){
++        native_qwen4_prefix *p=d->prefix;
++        native_qwen4_attn_block *b=p->layers[0].context;
++        if(!b || b->layer || !b->linear || b->ple)return 0;
++        for(unsigned i=0;i<width;i++)
++            if(tokens[first+i]>=NATIVE_QWEN4_EMBED_VOCAB ||
++               !native_qwen4_embed_encode(p->embed,cb,tokens[first+i],p->hidden) ||
++               !q4_residual_block(0,&b->attn,cb,0,p->hidden,w->x[i],w->hyper[i],w->inj[i]))return 0;
++    }
++    if (layer==1 && width>1 && ((!s->warm && (!s->picks || first)) ||
++        !ple_rows(d,cb,s->position+first,tokens+first,width,w))) return 0;
++    int grouped=(!layer && !zero)?0:q4_group_prefix(d->prefix,cb,layer,s->position+first,width,w);
++    if ((!grouped && (zero || (layer==1 && width>1))) || grouped<0 || (!grouped && s->picks && width>1 &&
+         (layer==1 || layer==39))) return 0;
+     if (grouped){
+@@ -716,5 +736,7 @@
+             if(!prompt_begin(d->ple,raw,pos,width))return 0;
+             int good=stage_ple_rows(d->ple,raw,pos,tokens+first,width,current->work,0);
+-            for(unsigned i=0;i<width && good;i++){
++            if(width>=7 && current->work->prompt_hc)
++                good=good && bulk_prefix(s,raw,tokens,first,width,layer,state,current,router);
++            else for(unsigned i=0;i<width && good;i++){
+                 current[i].work=current[0].work;
+                 good=bulk_prefix(s,raw,tokens,first+i,1,layer,state+i,current+i,router) &&
+@@ -757,4 +779,6 @@
+     } else if (!native_qwen4_stage_submit(stage,keys,8*width)) return 0;
+     int launched=s->launched!=nil;
++    int prefetched=s->warm_prefix!=nil;
++    if(prefetched && (!launched || !s->warm || !overlap || first+width>=n))return 0;
+     cmd=launched?s->launched:[queue commandBuffer];
+     s->launched=nil;
+@@ -772,9 +796,10 @@
+     if(ready && s->warm && overlap && next<n && getenv("Q4_ISOLATE")){
+         isolated=cmd;
+-        cmd=[queue commandBuffer];
++        cmd=prefetched?s->warm_prefix:[queue commandBuffer];
++        s->warm_prefix=nil;
+         cb=(__bridge void *)cmd;
+         ready=cmd!=nil;
+     }
+-    if (ready && overlap && next<n) {
++    if (ready && overlap && next<n && !prefetched) {
+         unsigned count=n-next<BulkWidth ? n-next : BulkWidth;
+         ready=bulk_prefix(s,cb,tokens,next,count,layer,state+width,inputs[bank^1u],router);
+@@ -790,11 +815,13 @@
+     const int submitted=ready;
+     if(isolated){
+-        if(!submitted || launched || !getenv("Q4_WARM_PIPE")){
++        if(!submitted || !getenv("Q4_WARM_PIPE")){
++            if(launched)[isolated waitUntilCompleted];
++            if(prefetched)[shared waitUntilCompleted];
+             native_qwen4_stage_wait(stage,actual,8*width);
+             return 0;
+         }
+-        [isolated commit];
+-    }
+-    if (submitted && !launched) [shared commit];
++        if(!launched)[isolated commit];
++    }
++    if (submitted && (!launched || (isolated && !prefetched))) [shared commit];
+     // The preview names pinned offsets only. Stage payloads are off limits
+     // until wait has succeeded and the returned ranges match byte for byte.
+@@ -866,5 +893,39 @@
+             return next;
+         };
+-        int ok=q4_submit_pair(queue,shared,cmd,submitted,valid,warm_pipe || s->chain,&go,&ahead,s,read_next,prepare);
++        // The next group uses the other input bank. Its x rows are produced
++        // by the already queued prefix. Shared scratch is read by this
++        // reduction before the next shared command can overwrite it.
++        // No expert staging or host ID reads happen inside this callback.
++        int (^advance)(void)=nil;
++        if(warm_pipe && isolated && n==63){
++            bulk_inputs *other=inputs[bank^1u];
++            unsigned count=n-next<BulkWidth?n-next:BulkWidth;
++            unsigned after=next+count;
++            advance=^int{
++                if(s->launched || s->warm_prefix)return 0;
++                id<MTLCommandBuffer> job=[queue commandBuffer];
++                if(!job)return 0;
++                for(unsigned i=0;i<count;i++)
++                    if(!native_qwen4_shared_runtime_encode(d->shared,(__bridge void *)job,
++                        layer,other[i].x,r[i].shared))return 0;
++                s->launched=job;
++                [job commit];
++                if(after<n){
++                    id<MTLCommandBuffer> prefix=[queue commandBuffer];
++                    unsigned tail=n-after<BulkWidth?n-after:BulkWidth;
++                    if(!prefix || !bulk_prefix(s,(__bridge void *)prefix,tokens,after,tail,
++                        layer,state+width+count,current,router))return 0;
++                    ++*advanced;
++                    s->warm_prefix=prefix;
++                    [prefix commit];
++                }
++                return 1;
++            };
++        }
++        int ok=q4_submit_pair(queue,shared,cmd,submitted,valid,warm_pipe || s->chain,&go,&ahead,s,read_next,prepare,advance);
++        if(warm_pipe && ok && launched)
++            fprintf(stderr,"warm_chain %u %u %d %.9f %.9f %.9f %.9f\n",layer,first,prefetched,
++                    (isolated?isolated:shared).GPUStartTime,(isolated?isolated:shared).GPUEndTime,
++                    cmd.GPUStartTime,cmd.GPUEndTime);
+         if(front){
+             [front waitUntilCompleted];
+@@ -1160,4 +1221,10 @@
+         }
+     }
++    // Drain both ahead commands on failure, before releasing any row.
++    if(s->warm_prefix){
++        [s->warm_prefix waitUntilCompleted];
++        s->warm_prefix=nil;
++        ok=0;
++    }
+     // A failed consumer may leave a command and disk reads in flight.
+     if (s->launched) {
+@@ -1202,9 +1269,10 @@
+         fprintf(stderr,"q4six %s %u %u\n",getenv("Q4_PROMPT_TILES")?"F":"A",s->position,work.hc_blocks);
+         fprintf(stderr,"q4hc3 %u %u\n",s->position,work.hc_blocks);
+-        if (work.boundary_tiles!=2 || work.boundary_rows!=2*n) return 0;
++        const unsigned edges=3;
++        if (work.boundary_tiles!=edges || work.boundary_rows!=edges*n) return 0;
+         fprintf(stderr,"q4boundary %u %u %u\n",s->position,work.boundary_tiles,work.boundary_rows);
+-        if(n==4 && work.tiles4!=77)return 0;
++        if(n==4 && work.tiles4!=75+edges)return 0;
+         if(n==4)fprintf(stderr,"q4four %u %u\n",s->position,work.tiles4);
+-        if (work.hc_blocks!=(work.use3?77u:0u)) return 0;
++        if (work.hc_blocks!=(work.use3?75+edges:0u)) return 0;
+         unsigned keep=q4_accept(s,carry,tokens,n);
+         if (!keep || keep>n || !q4_checkpoint(s->b.ple,s->position+keep,keep-1,1) ||
+--- a/ple_rows.inc
++++ b/ple_rows.inc
+@@ -1,4 +1,5 @@
+ // Finish the preceding MoE and consume the shared hidden buffer before
+ // the next row writes it. Only the resulting, private x rows leave here.
++extern int prompt_record(void *,unsigned,unsigned);
+ extern int q4_ple_record(void *,unsigned,unsigned);
+ extern int q4_residual_block(int,void *,void *,unsigned,void *,void *,void *,void *);
+@@ -8,5 +9,5 @@
+     native_qwen4_attn_block *b=p.layers[1].context;
+     if (!b || b->layer!=1 || !b->linear || !b->ple || b->ple_context!=d->ple ||
+-        n<2 || n>4 || !((n==2 && w->use3==2) || (n==3 && w->use3) ||
++        n<2 || !((w->warm_loop && w->prompt_hc && (n==7 || n==8)) || (n==2 && w->use3==2) || (n==3 && w->use3) ||
+                         (n==4 && w->prompt_hc))) return 0;
+     for(unsigned i=0;i<n;i++){
+@@ -21,5 +22,5 @@
+            !b->ple(b->ple_context,cmd,p.position,p.hidden) ||
+            !q4_residual_block(0,&b->attn,cmd,1,p.hidden,w->x[i],p.hyper,p.inj) ||
+-           !q4_ple_record(d->ple,p.position,i)) return 0;
++           !(n>4?prompt_record:q4_ple_record)(d->ple,p.position,i)) return 0;
+     }
+     return 1;
+--- a/native_qwen4_shared_dense.m
++++ b/native_qwen4_shared_dense.m
+@@ -54,8 +54,11 @@
+             return NULL;
+         }
+-        BOOL rtr=formats==64 && rows>512 && !strncmp(source,"// qwen4_attn_v1 ",17);
++        BOOL rtr=(formats==64 || (formats==32 && columns==2048)) && rows>512 && !strncmp(source,"// qwen4_attn_v1 ",17);
+         if(rtr){
+             text=[text stringByAppendingFormat:@"\n#define RTR_N %uu\n",columns];
++            if(formats==32)text=[text stringByAppendingString:@RTR3_SOURCE];
++            else {
+             text=[text stringByAppendingString:@"\n// Each half SIMD group computes two adjacent output rows. All tokens\n// consume the same four decoded weights before the next table fetch.\ntemplate<uint N,uint T>\ninline void rtr_tile(device const uint *codes,device const half *scales,\n    threadgroup const half *table,thread device const half **x,\n    thread device float **y,uint active,uint tid,uint block){\n    const uint l=tid&15, first=block*16+(tid>>4)*2;\n    float sum[2][T]={};\n    for(uint it=0;it<N/256;++it){\n        uint base=16*(l+16*it);\n        uint w=(N-16-base)/8;\n        half4 a[T][4];\n        #pragma unroll\n        for(uint t=0;t<T;t++){\n            device const half4 *src=(device const half4 *)(x[t]+base);\n            #pragma unroll\n            for(uint i=0;i<4;i++)a[t][i]=src[i];\n        }\n        #pragma unroll\n        for(uint r=0;r<2;r++){\n            device const uint *p=codes+(first+r)*(N/8)+w;\n            uint low=p[0],high=p[1],tail=w+2<N/8?p[2]:0;\n            half dot16[T]={};\n            #pragma unroll\n            for(uint i=0;i<4;i++){\n                uint word=i<2?high:low;\n                uint next=i<2?tail:high;\n                uint bits=(i&1)?word:((word>>16)|(next<<16));\n                half4 weight=half4(table[(bits>>12)&4095],table[(bits>>8)&4095],\n                                   table[(bits>>4)&4095],table[bits&4095]);\n                #pragma unroll\n                for(uint t=0;t<T;t++)dot16[t]+=dot(weight,a[t][i]);\n            }\n            #pragma unroll\n            for(uint t=0;t<T;t++)sum[r][t]+=float(dot16[t]);\n        }\n    }\n    #pragma unroll\n    for(uint r=0;r<2;r++){\n        float scale=float(scales[first+r]);\n        #pragma unroll\n        for(uint t=0;t<T;t++){\n            float v=sum[r][t];\n            v+=simd_shuffle_xor(v,8u);v+=simd_shuffle_xor(v,4u);\n            v+=simd_shuffle_xor(v,2u);v+=simd_shuffle_xor(v,1u);\n            if(!l && t<active)y[t][first+r]=v*scale;\n        }\n    }\n}\n\nkernel void q4_dense_loop(device const uint *codes [[buffer(0)]],\n    device const half *scales [[buffer(1)]], device const half4 *lut [[buffer(2)]],\n    constant uint &width [[buffer(3)]],device const half *x0 [[buffer(4)]],\ndevice const half *x1 [[buffer(5)]],\ndevice const half *x2 [[buffer(6)]],\ndevice const half *x3 [[buffer(7)]],\ndevice const half *x4 [[buffer(8)]],\ndevice const half *x5 [[buffer(9)]],\ndevice const half *x6 [[buffer(10)]],\ndevice const half *x7 [[buffer(11)]],\ndevice float *y0 [[buffer(12)]],\ndevice float *y1 [[buffer(13)]],\ndevice float *y2 [[buffer(14)]],\ndevice float *y3 [[buffer(15)]],\ndevice float *y4 [[buffer(16)]],\ndevice float *y5 [[buffer(17)]],\ndevice float *y6 [[buffer(18)]],\ndevice float *y7 [[buffer(19)]],\n    uint2 block [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {\n    threadgroup half4 table[1024];\n    for(uint j=tid;j<1024;j+=128)table[j]=lut[j];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    device const half *x[]={x0,x1,x2,x3,x4,x5,x6,x7};\n    device float *y[]={y0,y1,y2,y3,y4,y5,y6,y7};\n    uint offset=block.y*4;\n    rtr_tile<RTR_N,3>(codes,scales,(threadgroup const half *)table,\n        x+offset,y+offset,width-offset,tid,block.x);\n}\n\nkernel void q4_dense_prompt(device const uint *codes [[buffer(0)]],\n    device const half *scales [[buffer(1)]], device const half4 *lut [[buffer(2)]],\n    constant uint &width [[buffer(3)]],device const half *x0 [[buffer(4)]],\ndevice const half *x1 [[buffer(5)]],\ndevice const half *x2 [[buffer(6)]],\ndevice const half *x3 [[buffer(7)]],\ndevice const half *x4 [[buffer(8)]],\ndevice const half *x5 [[buffer(9)]],\ndevice const half *x6 [[buffer(10)]],\ndevice const half *x7 [[buffer(11)]],\ndevice float *y0 [[buffer(12)]],\ndevice float *y1 [[buffer(13)]],\ndevice float *y2 [[buffer(14)]],\ndevice float *y3 [[buffer(15)]],\ndevice float *y4 [[buffer(16)]],\ndevice float *y5 [[buffer(17)]],\ndevice float *y6 [[buffer(18)]],\ndevice float *y7 [[buffer(19)]],\n    uint2 block [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {\n    threadgroup half4 table[1024];\n    for(uint j=tid;j<1024;j+=128)table[j]=lut[j];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    device const half *x[]={x0,x1,x2,x3,x4,x5,x6,x7};\n    device float *y[]={y0,y1,y2,y3,y4,y5,y6,y7};\n    uint offset=block.y*4;\n    rtr_tile<RTR_N,4>(codes,scales,(threadgroup const half *)table,\n        x+offset,y+offset,width-offset,tid,block.x);\n}\n"];
++            }
+         }
+         NSError *failure=nil;
+@@ -176,5 +179,5 @@
+     void *const inputs[13],unsigned width,void *const x[8],void *const raw[8]) {
+     if (!s || !s->loop || !s->prompt || !command || !inputs || !x || !raw || width<2 || width>8 ||
+-        s->count!=1 || (s->formats!=1024 && s->formats!=2048 && s->formats!=64)) return 0;
++        s->count!=1 || (s->formats!=1024 && s->formats!=2048 && s->formats!=64 && s->formats!=32)) return 0;
+     id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
+     if (cb.device!=s->loop.device || cb.status>MTLCommandBufferStatusEnqueued) return 0;
+@@ -205,8 +208,8 @@
+     if (!enc) return 0;
+     [enc setComputePipelineState:(width==3 ? s->loop : s->prompt)];
+-    for (unsigned i=0;i<3;i++) [enc setBuffer:b[(i==2 && s->formats==64)?11:i+1] offset:0 atIndex:i];
++    for (unsigned i=0;i<3;i++) [enc setBuffer:b[(i==2 && s->formats==32)?10:(i==2 && s->formats==64)?11:i+1] offset:0 atIndex:i];
+     [enc setBytes:&width length:sizeof(width) atIndex:3];
+     for (unsigned i=0;i<16;i++) [enc setBuffer:b[i+14] offset:0 atIndex:4+i];
+-    [enc dispatchThreadgroups:(s->formats==64 ? MTLSizeMake(s->rows/16,(width+3)/4,1) : MTLSizeMake(s->rows/8,1,1)) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
++    [enc dispatchThreadgroups:((s->formats==64 || s->formats==32) ? MTLSizeMake(s->rows/16,(width+3)/4,1) : MTLSizeMake(s->rows/8,1,1)) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+     [enc endEncoding];
+     return 1;

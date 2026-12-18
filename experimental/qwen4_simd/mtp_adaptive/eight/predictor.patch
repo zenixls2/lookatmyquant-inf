@@ -1,0 +1,39 @@
+--- a/decode.cpp
++++ b/decode.cpp
+@@ -47,5 +47,5 @@
+     fprintf(stderr,"q4router %s\n",mode);
+     F h(8192),emb(2048),scores(4*Vocab);
+-    std::vector<uint16_t> raw(4*8192);
++    std::vector<uint16_t> raw(8*8192);
+     uint32_t token=0;
+     assert(begin_request(argv[6],prompt));
+@@ -89,6 +89,7 @@
+     const float cutoff=getenv("Q4_STOP_SECOND") ? 0.5f : 0.f;
+     for(unsigned pos=64;pos<191;){
+-        unsigned n=std::min(depth+1,191-pos),keep=1;
+-        uint32_t input[4]={token},picks[4]={};
++        const bool wide=getenv("Q4_VERIFY_EIGHT") && 191-pos>=8;
++        unsigned n=wide?8:std::min(depth+1,191-pos),keep=1;
++        uint32_t input[8]={token},picks[8]={};
+         float gap=-1,second=-1;
+         std::unique_ptr<PairDot> parked;
+@@ -106,5 +107,5 @@
+             vocabulary+=elapsed(t);
+             // Only inspect margins already available at a depth decision.
+-            if(retry && !parked && ((i==0 && n>=3) || (i==1 && n==4))){
++            if(!wide && retry && !parked && ((i==0 && n>=3) || (i==1 && n==4))){
+                 float delta=margin(model,input[i+1]);
+                 assert(std::isfinite(delta) && delta>=0);
+@@ -123,5 +124,5 @@
+                 gap=margin(model,input[1]);
+                 assert(std::isfinite(gap) && gap>=0);
+-                if(gap<cutoff)n=2;
++                if(!wide && gap<cutoff)n=2;
+                 else if(n==4 && gap<2.f)n=3;
+             }else if(i==1 && n==4){
+@@ -162,4 +163,5 @@
+             assert(draft->keys.size()==pos+keep-1);
+         }
++        if(wide)fprintf(stderr,"q4draft8 %u %u %u %u %u\n",pos,input[4],input[5],input[6],input[7]);
+         fprintf(stderr,"q4extra %u %.9g %u\n",pos,second,input[3]);
+         fprintf(stderr,"q4stop %u %u %u %.9g %u %u %u\n",pos,n,keep,gap,input[0],input[1],input[2]);

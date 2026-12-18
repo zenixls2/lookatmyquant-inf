@@ -1,0 +1,68 @@
+--- a/native_qwen4_attn_block.c
++++ b/native_qwen4_attn_block.c
+@@ -87,13 +87,12 @@
+             t->pack->total_out!=p->m || t->pack->n_mats!=1 || t->pack->fid_mask!=mask) return 0;
+     }
+-    for (unsigned i=0;i<width;i++)
+-        if (!native_qwen4_shared_input_encode(p->n==2048?s->rotation:s->out_rotation,
+-                cmd,p->n,0,x[i],p->s_in,w->rotated[i])) return 0;
++    extern int q4_parallel_project(native_qwen4_shared_post *,void *,void *,
++        const native_qwen4_shared_projection_view *,void **,void **,void **,void **,unsigned,int);
++    void *rot=p->n==2048?s->rotation:s->out_rotation;
++    if(!q4_parallel_project(s->post,cmd,rot,p,x,w->rotated,w->raw,out,width,0))return 0;
+     if (lm5) {
+         if (!q4_att_batch(s->lm5,cmd,p,width,w->rotated,w->raw)) return 0;
+     } else if (!q4_dense_loop(t->dense,cmd,t->pack->inputs,width,w->rotated,w->raw)) return 0;
+-    if (out) for (unsigned i=0;i<width;i++)
+-        if (!native_qwen4_shared_post_encode(s->post,cmd,p,x[i],w->raw[i],0,s->dx,out[i],0))
+-            return 0;
++    if(out && !q4_parallel_project(s->post,cmd,rot,p,x,w->rotated,w->raw,out,width,1))return 0;
+     if (lm5) { ++w->dispatches; w->positions+=width; }
+     else if(p->format==NATIVE_QWEN4_SHARED_RTR4){++w->rtr;w->rtr_rows+=width;}
+--- a/native_qwen4_gu_input.m
++++ b/native_qwen4_gu_input.m
+@@ -132,2 +132,7 @@
+     return encode(s,command,matrix+1,1,input,signs,output,&group,1,1);
+ }
++
++id<MTLComputePipelineState> q4_rotation_pipeline(void *ptr,unsigned n){
++    native_qwen4_gu_input *s=ptr;
++    return s && s->width==n ? s->pipeline : nil;
++}
+--- a/native_qwen4_shared_post.m
++++ b/native_qwen4_shared_post.m
+@@ -11,4 +11,5 @@
+ struct native_qwen4_shared_post {
+     __strong id<MTLComputePipelineState> a,b;
++    __strong id<MTLBuffer> parallelDX;
+ };
+ 
+@@ -40,4 +41,8 @@
+         native_qwen4_shared_post *s=calloc(1,sizeof(*s));
+         if (s) { s->a=pipelines[0]; s->b=pipelines[1]; }
++        if(s){
++            s->parallelDX=[dev newBufferWithLength:8*256 options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
++            if(!s->parallelDX){native_qwen4_shared_post_destroy(s);return NULL;}
++        }
+         return s;
+     }
+@@ -46,4 +51,5 @@
+ void native_qwen4_shared_post_destroy(native_qwen4_shared_post *s) {
+     if (!s) return;
++    s->parallelDX=nil;
+     s->a=nil;
+     s->b=nil;
+@@ -109,2 +115,4 @@
+     return 1;
+ }
++
++#include "project.inc"
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -1166,4 +1166,6 @@
+     if (!ok) return 0;
+     fprintf(stderr,"q4grid %u %u %u %u\n",s->position,n,rows[0].grids,rows[0].experts);
++    extern void q4_projection_counts(unsigned,unsigned);
++    q4_projection_counts(s->position,n);
+     if (s->picks) {
+         fprintf(stderr,"q4share %u %u %u\n",s->position,rows[0].jobs,rows[0].packets);

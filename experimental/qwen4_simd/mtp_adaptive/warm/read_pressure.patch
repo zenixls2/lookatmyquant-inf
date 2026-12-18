@@ -1,0 +1,60 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -1,4 +1,5 @@
+ #import <Metal/Metal.h>
+ #include "native_qwen4_decode.h"
++#include "read_pressure.h"
+ #include "native_qwen4_pipeline.h"
+ #include "native_qwen4_attn_block.h"
+@@ -21,4 +22,5 @@
+     uint64_t sequence;
+     unsigned early_layer;
++    q4_read_pressure pressure;
+     __strong id<MTLCommandBuffer> launched;
+     __strong id<MTLCommandBuffer> warm_prefix;
+@@ -898,4 +900,8 @@
+     id<MTLCommandBuffer> front=nil;
+     unsigned moved=0;
++    uint64_t grant_mask=0;
++    unsigned fresh=ready ? q4_first_visits(&s->pressure,keys,8*width) : 0;
++    bool sample_read=s->picks && deferred && q4_sample_read(layer,fresh,issued);
++    bool early_read=q4_advance_resident(&s->pressure,sample_read,pending);
+     start_encode=q4_clock();
+     if (ready) {
+@@ -909,6 +915,7 @@
+             uint64_t hits=0;
+             unsigned limit=0;
+-            if(s->picks && deferred && direct && pending>=4 && getenv("Q4_HITS")){
++            if(s->picks && deferred && direct && (pending>=4 || early_read) && getenv("Q4_HITS")){
+                 if(!q4_stage_hits(stage,keys,8*width,ranges,&hits))encoded=0;
++                grant_mask=hits;
+                 if(encoded && hits){
+                     limit=pending>=9?12:6;
+@@ -941,4 +948,5 @@
+         int joined=native_qwen4_stage_wait(stage,actual,8*width);
+         joined_at=q4_clock();
++        if(sample_read && joined)q4_observe_join(&s->pressure,joined_at-end_encode);
+         int valid=ready && joined && encoded && !memcmp(ranges,actual,8*width*sizeof(*actual));
+         int (^read_next)(void)=nil;
+@@ -1001,5 +1009,6 @@
+             [front waitUntilCompleted];
+             if(front.status!=MTLCommandBufferStatusCompleted)ok=0;
+-            fprintf(stderr,"q4hits %u %u %zu %zu %u %.9f %.9f\n",s->position,layer,issued,pending,moved,
++            fprintf(stderr,"%s %u %u %zu %zu %u %.9f %.9f\n",
++                early_read?"q4cold":"q4hits",s->position,layer,issued,pending,moved,
+                 front.GPUStartTime,front.GPUEndTime);
+         }
+@@ -1025,4 +1034,7 @@
+             cmd.GPUStartTime,cmd.GPUEndTime);
+         if (deferred && (issued!=count || pending>issued)) return 0;
++        if ((sample_read || moved) && getenv("Q4_CHECK_HISTORY"))
++            fprintf(stderr,"q4grant %u %u %zu %u %llu\n",s->position,layer,pending,moved,
++                    (unsigned long long)grant_mask);
+         fprintf(stderr,"q4parts %u %u %u %llu %llu %llu %llu %llu %llu %llu %llu %.9f %.9f\n",
+                 s->position,layer,width,count,after.read_bytes-stats.read_bytes,
+@@ -1495,4 +1507,5 @@
+ int q4_warm_attach(native_qwen4_decode *s,uint16_t *rows) {
+     if (!s || (rows && (s->warm || s->position || s->pending || s->picks || s->invalid))) return 0;
++    if(rows)s->pressure=(q4_read_pressure){0};
+     s->warm=rows;
+     return 1;

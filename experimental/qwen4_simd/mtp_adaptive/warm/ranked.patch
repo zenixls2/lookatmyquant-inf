@@ -1,0 +1,91 @@
+--- a/native_qwen4_cold.c
++++ b/native_qwen4_cold.c
+@@ -16,6 +16,32 @@
+     size_t offset, capacity;
+     int valid, pinned;
+ } cold_slot;
++// Used only for the 64-slot verifier. Store priority and last-use order
++// in the existing age word so the LRU victim scan is unchanged.
++static inline uint64_t ranked_age(uint32_t priority, uint32_t last) {
++    return ((uint64_t)priority<<32) | last;
++}
++
++static inline uint64_t routed_age(uint64_t prior, int hit, uint32_t tick, unsigned rank) {
++    uint32_t previous=(uint32_t)(prior>>32);
++    uint32_t carry=hit && previous+128>tick ? previous+128-tick : 0;
++    if (carry>256) carry=256;
++    return ranked_age(tick+16*(7-rank)+carry,tick);
++}
++
++static void rank_prompt(cold_slot *bank) {
++    // Relative order only. Prompt stamps are global and include repeated visits.
++    uint32_t order[64];
++    for (unsigned i=0;i<64;i++) {
++        unsigned older=0;
++        for (unsigned j=0;j<64;j++)
++            older+=bank[j].valid && bank[j].age<bank[i].age;
++        order[i]=older;
++    }
++    for (unsigned i=0;i<64;i++) if(bank[i].valid)
++        bank[i].age=ranked_age(order[i],order[i]);
++}
++
+ #include "qwen4_profile.h"
+ struct native_qwen4_cold {
+     lamq_residency profile;
+@@ -34,6 +60,8 @@
+     size_t *jobs, *order;
+     size_t jobs_count, next, pending, batch_count, order_capacity;
+     pthread_t *threads;
++    uint32_t ticks[40];
++    int ranked;
+     unsigned started;
+     pthread_mutex_t mutex;
+     pthread_cond_t work, done;
+@@ -202,6 +230,7 @@
+     }
+     memcpy(s->banks,banks,sizeof(banks));
+     s->layered=!!packed;
++    s->ranked=packed==2 && slots==2560 && !s->profile.offset;
+     // This is the only unbanked allocation of this exact size in this lab build.
+     if (!packed && slots==40*24 && count==40*256 && files==80) s->layered=1;
+     if(s->profile.offset){
+@@ -355,6 +384,18 @@
+         cold_slot *c=&s->cache[i];
+         c->pinned=s->demand && c->valid && s->demand[c->key]==2;
+     }
++    uint32_t tick=0;
++    if (s->ranked) {
++        if (end-begin!=64 || count>32 || count%8 || begin/64>=40) { errno=EINVAL; goto fail; }
++        uint32_t *clock=&s->ticks[begin/64];
++        if (!*clock) {
++            rank_prompt(s->cache+begin);
++            *clock=64;
++        }
++        if (*clock>UINT32_MAX-1024) { errno=EOVERFLOW; goto fail; }
++        tick=*clock;
++        *clock+=32;
++    }
+     /* Pin every requested hit before choosing victims for misses. */
+     for (size_t i=0;i<count;++i)
+         for (size_t j=begin;j<end;++j)
+@@ -366,7 +407,8 @@
+             if ((s->cache[j].valid || s->cache[j].pinned) &&
+                 s->cache[j].key==keys[i]) { slot=j; break; }
+         size_t fixed=lock?s->profile.slot[keys[i]]:UINT32_MAX;
+-        if(slot<s->slots){
++        int hit=slot<s->slots;
++        if(hit){
+             ++s->hits;
+             if(s->demand ? s->demand[keys[i]]==2 : slot<begin+lock)++s->fixed_hits;
+         }else {
+@@ -383,7 +425,8 @@
+             s->cache[slot].key=keys[i]; s->cache[slot].valid=0;
+             s->jobs[s->jobs_count++]=slot; ++s->misses;
+         }
+-        s->cache[slot].pinned=1; s->cache[slot].age=++s->age;
++        s->cache[slot].pinned=1;
++        s->cache[slot].age=s->ranked ? routed_age(s->cache[slot].age,hit,tick+(uint32_t)i,i&7) : ++s->age;
+         s->order[i]=slot;
+     }
+     if(s->demand && lock){

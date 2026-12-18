@@ -1,0 +1,100 @@
+#include <metal_stdlib>
+using namespace metal;
+#define Q4_PAIR_COLUMNS 512
+struct Q4Pair { uint format, code, scale, first, second, third, fourth; };
+
+// W[16,K] x X[K,8]. Two SIMD groups split K, four pairs cover 64 rows.
+// The low index of a coefficient pair is later in the reversed bitstream.
+template<uint B>
+inline half2 read_pair(device const uint *w, uint k, threadgroup const half *lut) {
+    constexpr uint K=Q4_PAIR_COLUMNS, words=K*B/32;
+    uint bit=(K-2-k)*B, word=bit>>5, off=bit&31;
+    uint data=w[word]>>off;
+    if(off>20-B && word+1<words)data|=w[word+1]<<(32-off);
+    return half2(lut[(data>>B)&4095],lut[data&4095]);
+}
+template<uint B>
+inline void mma_oct(device const uint *codes,device const half *scales,
+                    threadgroup const half *lut,threadgroup float4 *partial,
+                    uint base,uint tid,thread const device half **x,thread device float **out,Q4Pair p) {
+    constexpr uint K=Q4_PAIR_COLUMNS, words=K*B/32, rows=K==2048?1024:2048;
+    uint lane=tid&31, split=(tid>>5)&1;
+    uint r=((lane>>2)&4)+((lane>>1)&3), c=((lane&8)>>1)+2*(lane&1);
+    uint row=base+(tid>>6)*16+r;
+    uint ids[]={p.first,p.second,p.third,p.fourth};
+    uint pair=ids[c/2], a=pair&65535, b=pair>>16;
+    device const half *u=x[a/8]+(a%8)*K;
+    device const half *v=x[b/8]+(b%8)*K;
+    simdgroup_float8x8 low(0.0f), high(0.0f);
+    for(uint block=split*32;block<K;block+=64){
+        #pragma unroll
+        for(uint j=0;j<32;j+=8){
+            uint k=block+j;
+            half2 w0=read_pair<B>(codes+row*words,k+c,lut);
+            half2 w1=read_pair<B>(codes+(row+8)*words,k+c,lut);
+            simdgroup_half8x8 lhs,rhs,act;
+            lhs.thread_elements()[0]=w0.x;lhs.thread_elements()[1]=w0.y;
+            rhs.thread_elements()[0]=w1.x;rhs.thread_elements()[1]=w1.y;
+            act.thread_elements()[0]=u[k+r];act.thread_elements()[1]=v[k+r];
+            simdgroup_multiply_accumulate(low,lhs,act,low);
+            simdgroup_multiply_accumulate(high,rhs,act,high);
+        }
+    }
+    float4 y=float4(low.thread_elements()[0],low.thread_elements()[1],
+                    high.thread_elements()[0],high.thread_elements()[1]);
+    uint idx=(tid>>6)*32+lane;
+    if(split)partial[idx]=y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(!split){
+        y+=partial[idx];
+        y.xy*=float(scales[row]);y.zw*=float(scales[row+8]);
+        out[a/8][(a%8)*rows+row]=y.x;out[b/8][(b%8)*rows+row]=y.y;
+        out[a/8][(a%8)*rows+row+8]=y.z;out[b/8][(b%8)*rows+row+8]=y.w;
+    }
+}
+kernel void oct_matrix(
+    device const uint *slab [[buffer(0)]],
+    device const half4 *two [[buffer(1)]],
+    device const half4 *three [[buffer(2)]],
+    device const half4 *four [[buffer(3)]],
+    constant const Q4Pair *packets [[buffer(4)]],
+    device const half *x0 [[buffer(5)]],
+    device const half *x1 [[buffer(6)]],
+    device const half *x2 [[buffer(7)]],
+    device const half *x3 [[buffer(8)]],
+    device const half *x4 [[buffer(9)]],
+    device const half *x5 [[buffer(10)]],
+    device const half *x6 [[buffer(11)]],
+    device const half *x7 [[buffer(12)]],
+    device float *y0 [[buffer(13)]],
+    device float *y1 [[buffer(14)]],
+    device float *y2 [[buffer(15)]],
+    device float *y3 [[buffer(16)]],
+    device float *y4 [[buffer(17)]],
+    device float *y5 [[buffer(18)]],
+    device float *y6 [[buffer(19)]],
+    device float *y7 [[buffer(20)]],
+    uint g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint columns=Q4_PAIR_COLUMNS, rows=columns==2048?1024:2048;
+    const Q4Pair p=packets[g/(rows/64)];
+    threadgroup half4 table[1024];
+    for (uint i=tid;i<1024;i+=256) {
+        if (columns==512 && p.format==6) table[i]=four[i];
+        else {
+            device const half4 *src=p.format==4?two:three;
+            table[i]=half4(src[2*i].yw,src[2*i+1].yw);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const half *lut=(threadgroup const half *)table;
+
+
+    device const half *xs[]={x0,x1,x2,x3,x4,x5,x6,x7};
+    device float *ys[]={y0,y1,y2,y3,y4,y5,y6,y7};
+    threadgroup float4 partial[128];
+    uint base=(g%(rows/64))*64;
+#define Q4_MAT(B) mma_oct<B>(slab+p.code,(device const half *)slab+p.scale,lut,partial,base,tid,xs,ys,p)
+    if(p.format==4) Q4_MAT(2);
+    else if(p.format==5) Q4_MAT(3);
+    else if(columns==512) Q4_MAT(4);
+}

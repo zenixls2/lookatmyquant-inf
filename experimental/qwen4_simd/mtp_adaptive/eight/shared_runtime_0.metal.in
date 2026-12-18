@@ -1,0 +1,61 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Two positions share each unpack, retaining the original half-dot order.
+template<uint K, uint B>
+inline void pair_rows(device const half *x,device const half *z,device const uint *codes,
+    device const half *levels,device const half *scales,device float *y,device float *w,
+    uint row,uint lane){
+    float a[2]={},b[2]={};
+    for(uint c=lane;c<K/16;c+=16){
+        half4 u[4],v[4];
+        #pragma unroll
+        for(uint j=0;j<4;j++){
+            u[j]=*(device const half4*)(x+16*c+4*j);
+            v[j]=*(device const half4*)(z+16*c+4*j);
+        }
+        #pragma unroll
+        for(uint r=0;r<2;r++){
+            auto p=codes+(row+r)*(K*B/32)+c*(B/2);
+            uint q[4]={p[0],p[1],p[2],0};
+            if(B==8)q[3]=p[3];
+            else{
+                q[3]=q[2]>>8;
+                q[2]=(q[1]>>16)|(q[2]<<16);
+                q[1]=(q[0]>>24)|(q[1]<<8);
+            }
+            constexpr uint mask=(1u<<B)-1;
+            half h=0,k=0;
+            #pragma unroll
+            for(uint j=0;j<4;j++){
+                uint i=q[j];
+                half4 t(levels[i&mask],levels[(i>>B)&mask],levels[(i>>(2*B))&mask],levels[(i>>(3*B))&mask]);
+                h+=dot(t,u[j]); k+=dot(t,v[j]);
+            }
+            a[r]+=float(h); b[r]+=float(k);
+        }
+    }
+    #pragma unroll
+    for(uint r=0;r<2;r++){
+        #pragma unroll
+        for(uint i=8;i;i>>=1){
+            a[r]+=simd_shuffle_xor(a[r],i);
+            b[r]+=simd_shuffle_xor(b[r],i);
+        }
+        if(!lane){
+            y[row+r]=a[r]*float(scales[row+r]);
+            w[row+r]=b[r]*float(scales[row+r]);
+        }
+    }
+}
+kernel void shared_pair(device const half *x [[buffer(0)]],device const uint *codes [[buffer(1)]],
+    device const half *scales [[buffer(2)]],device const half *levels [[buffer(3)]],
+    device const uint *dims [[buffer(4)]],device const half *z [[buffer(5)]],
+    device float *y [[buffer(6)]],device float *w [[buffer(7)]],
+    uint tid [[thread_position_in_grid]]){
+    uint index=tid/16*2, lane=tid%16;
+    auto d=dims+8*(index/dims[1]);
+    uint off=d[7]*KCOL;
+    if(d[0]==10)pair_rows<KCOL,6>(x+off,z+off,codes+d[3],levels+d[5],scales+d[4],y+d[6],w+d[6],index-d[6],lane);
+    else pair_rows<KCOL,8>(x+off,z+off,codes+d[3],levels+d[5],scales+d[4],y+d[6],w+d[6],index-d[6],lane);
+}

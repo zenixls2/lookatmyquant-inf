@@ -1,0 +1,323 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// 0abf32d8cfdf runtime_cuda/qwen4/codec.py:unpack_signs_np.
+inline float packed_sign(device const uchar *bits, uint i) {
+    return (bits[i >> 3] & (1u << (i & 7))) ? 1.0f : -1.0f;
+}
+
+// Each aligned power-of-two subset of a SIMD group owns one transform.
+// The high lane computes low - high. Keep that order for every component.
+#if defined(__METAL_VERSION__) || defined(LAMQ_HOST_TEST)
+#define LAMQ_MSL(...) __VA_ARGS__
+#else
+#define LAMQ_MSL(...) #__VA_ARGS__ "\n"
+#endif
+LAMQ_MSL(
+template<typename T>
+inline T lamq_hadamard(T value, uint lane, uint width) {
+    for (uint h=1; h<width; h<<=1) {
+        T peer=simd_shuffle_xor(value,h);
+        value=(lane & h) ? peer-value : value+peer;
+    }
+    return value;
+}
+)
+#undef LAMQ_MSL
+
+
+template<typename T>
+inline void expert_hadamard512(threadgroup T *buf, uint tid) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h=32; h<512; h<<=1) {
+        uint lo=2*(tid & ~(h-1)) + (tid & (h-1));
+        T a=buf[lo], b=buf[lo+h];
+        buf[lo]=a+b;
+        buf[lo+h]=a-b;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void qwen4_expert_mid(device const float *src [[buffer(0)]],
+                            device const uchar *slab [[buffer(1)]],
+                            device half *dst [[buffer(2)]],
+                            constant ulong *gu_offsets [[buffer(3)]],
+                            constant ulong *dn_offsets [[buffer(4)]],
+                            uint row [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    threadgroup float2 gu[512];
+    threadgroup float mid[512];
+    const bool rotate=gu_offsets[row]!=UINT_MAX;
+    device const float *input=src+row*1024;
+    device const uchar *dn_signs=slab+dn_offsets[row];
+    if (rotate) {
+        for (uint i=tid; i<512; i+=256)
+            gu[i]=lamq_hadamard(float2(input[i],input[i+512]),tid,32u);
+        expert_hadamard512(gu,tid);
+    }
+    for (uint i=tid; i<512; i+=256) {
+        float gate=input[i], up=input[i+512];
+        if (rotate) {
+            // Last 1024-wide butterfly combines the two transformed halves.
+            device const uchar *signs=slab+gu_offsets[row];
+            float2 pair=gu[i];
+            gate=(pair.x+pair.y)*rsqrt(1024.0f)*packed_sign(signs,i);
+            up=(pair.x-pair.y)*rsqrt(1024.0f)*packed_sign(signs,i+512);
+        }
+        const bfloat x=bfloat(gate);
+        const bfloat e=bfloat(metal::precise::exp(metal::abs(float(x))));
+        const bfloat y=1/(1+e);
+        const bfloat sigmoid=x<0 ? y : 1-y;
+        const bfloat silu=x*sigmoid;
+        const bfloat activated=silu*bfloat(up);
+        mid[i]=lamq_hadamard(float(activated)*packed_sign(dn_signs,i),tid,32u);
+    }
+    expert_hadamard512(mid,tid);
+    for (uint i=tid; i<512; i+=256)
+        dst[row*512+i]=half(mid[i]*rsqrt(512.0f));
+}
+
+// runtime_mlx/lamq.py:_ROT_SRC, specialized to A=n, p=1, Pm=[1].
+// The two narrow casts are the adjacent NativeCold.forward boundaries.
+kernel void qwen4_rotate(device const uchar *src [[buffer(0)]],
+                         device const uchar *slab [[buffer(1)]],
+                         device uchar *dst [[buffer(2)]],
+                         constant ulong *offsets [[buffer(3)]],
+                         constant uint &mode [[buffer(4)]],
+                         uint row [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    threadgroup float buf[2048];
+    const uint n = mode == 0 ? 1024 : mode == 1 ? 512 : 2048;
+    const uint base = row * n;
+    const ulong offset = offsets[row];
+    if (offset == UINT_MAX) {
+        for (uint i = base + lane; i < base + n; i += 256) {
+            if (mode == 0)
+                ((device bfloat *)dst)[i] = bfloat(((device const float *)src)[i]);
+            else
+                ((device uint *)dst)[i] = ((device const uint *)src)[i];
+        }
+        return;
+    }
+    device const uchar *bits = slab + offset;
+    for (uint i = lane; i < n; i += 256) {
+        if (mode == 1)
+            buf[i] = float(((device const bfloat *)src)[base+i]) * packed_sign(bits, i);
+        else
+            buf[i] = ((device const float *)src)[base+i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 1; h < n; h <<= 1) {
+        for (uint j = lane; j < n/2; j += 256) {
+            const uint lo = (j/h)*2*h + j%h;
+            const float a = buf[lo], b = buf[lo+h];
+            buf[lo] = a + b;
+            buf[lo+h] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float norm = rsqrt(float(n));
+    for (uint i = lane; i < n; i += 256) {
+        float acc = 0.0f;
+        acc += buf[i] * 1.0f;
+        acc *= norm;
+        if (mode == 1) {
+            ((device half *)dst)[base+i] = half(acc);
+        } else {
+            acc *= packed_sign(bits, i);
+            if (mode == 0) ((device bfloat *)dst)[base+i] = bfloat(acc);
+            else ((device float *)dst)[base+i] = acc;
+        }
+    }
+}
+
+// Appended to qwen4_rotate.metal. Each group handles one routed expert.
+// Each SIMD group starts on 32 consecutive columns. Transpose ownership
+// to eight lanes per column for strides 32, 64 and 128. The register pair
+// handles stride 256. Keep the final gate/up sum and difference separate.
+inline uint mid_slot(uint i) { return i^((i>>5)*4u); }
+inline float mid_value(float gate,float up) {
+    const bfloat x=bfloat(gate);
+    const bfloat e=bfloat(metal::precise::exp(metal::abs(float(x))));
+    const bfloat y=1/(1+e);
+    const bfloat sigmoid=x<0 ? y : 1-y;
+    const bfloat silu=x*sigmoid;
+    return float(bfloat(silu*bfloat(up)));
+}
+kernel void mid_grid(device const float *src_all [[buffer(0)]],device half *res [[buffer(1)]],
+device const uchar *slab [[buffer(2)]],constant uint4 *meta [[buffer(3)]],
+    uint group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    uint4 info=meta[group];
+    uint sign=info.y;
+    device const float *src=src_all+info.x*1024;
+    device half *dst=res+info.x*512;
+    device const uchar *down=slab+info.z;
+    threadgroup float4 gu[256];
+    threadgroup float2 act[256];
+    const uint t=(tid&7)*32+(tid>>3);
+    float2 gate,up;
+    if(sign!=UINT_MAX) {
+        float4 a=float4(src[tid],src[tid+256],src[tid+512],src[tid+768]);
+        gu[mid_slot(tid)]=lamq_hadamard(a,tid,32u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 b=lamq_hadamard(gu[mid_slot(t)],tid,8u);
+        float2 lo=float2(b.x+b.y,b.x-b.y), hi=float2(b.z+b.w,b.z-b.w);
+        device const uchar *bits=slab+sign;
+        gate=(lo+hi)*rsqrt(1024.0f)*float2(packed_sign(bits,t),packed_sign(bits,t+256));
+        up=(lo-hi)*rsqrt(1024.0f)*float2(packed_sign(bits,t+512),packed_sign(bits,t+768));
+    } else {
+        gate=float2(src[t],src[t+256]);
+        up=float2(src[t+512],src[t+768]);
+    }
+    act[mid_slot(t)]=float2(mid_value(gate.x,up.x),mid_value(gate.y,up.y))*
+                     float2(packed_sign(down,t),packed_sign(down,t+256));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    act[mid_slot(tid)]=lamq_hadamard(act[mid_slot(tid)],tid,32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float2 c=lamq_hadamard(act[mid_slot(t)],tid,8u);
+    dst[t]=half((c.x+c.y)*rsqrt(512.0f));
+    dst[t+256]=half((c.x-c.y)*rsqrt(512.0f));
+}
+
+kernel void q4_direct_rotation(device const float *src [[buffer(0)]],device float *routes [[buffer(1)]],
+device const uchar *slab [[buffer(2)]],constant uint4 *meta [[buffer(3)]],
+    uint group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    uint job=meta[group].x,sign=meta[group].w;
+    threadgroup float buf[2048];
+    device const float *in=src+2048*job;
+    device float *out=routes+2048*job;
+    if (sign==UINT_MAX) {
+        for (uint i=tid;i<2048;i+=256)
+            ((device uint *)out)[i]=((device const uint *)in)[i];
+        return;
+    }
+    // Store each 32-wide row cyclically shifted by whole float4s.
+    // The same permutation on read spreads column accesses across banks.
+    for (uint i=tid;i<2048;i+=256)
+        buf[i^((i>>3)&28u)]=lamq_hadamard(in[i],tid,32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // The SIMD lane now represents row bits 5..9 instead of 0..4.
+    uint col=(tid>>5)*4, base=(tid&31)*32+col;
+    uint index=base^((base>>3)&28u);
+    float4 a=lamq_hadamard(*(threadgroup float4 *)(buf+index),tid,32u);
+    float4 b=lamq_hadamard(*(threadgroup float4 *)(buf+index+1024),tid,32u);
+    device const uchar *bits=slab+sign;
+    float4 low=(0.0f+(a+b))*rsqrt(2048.0f);
+    float4 high=(0.0f+(a-b))*rsqrt(2048.0f);
+    for (uint k=0;k<4;++k) {
+        out[base+k]=low[k]*packed_sign(bits,base+k);
+        out[base+k+1024]=high[k]*packed_sign(bits,base+k+1024);
+    }
+}
+
+#include <metal_stdlib>
+using namespace metal;
+
+// 0abf32d8cfdf runtime_mlx/qwen4/model.py:813,994; lamq.py:_ROT_SRC, p=1.
+// One group per referenced token. Low byte = token, upper bits = job mask.
+#if defined(QWEN4_ATTN_OUT_INPUT)
+#define Q4_WIDTH 4096
+#define qwen4_gu_input qwen4_attn_out_input
+#elif defined(QWEN4_SHARED_DOWN_INPUT)
+#define Q4_WIDTH 512
+#define qwen4_gu_input qwen4_shared_down_input
+#else
+#define Q4_WIDTH 2048
+#endif
+kernel void qwen4_gu_input(device const bfloat *x [[buffer(0)]],
+                           device const char *signs [[buffer(1)]],
+                           device half *out [[buffer(2)]],
+                           constant uint *groups [[buffer(3)]],
+                           uint row [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    threadgroup float buf[Q4_WIDTH];
+    const uint n = Q4_WIDTH, token = groups[row] & 255, mask = groups[row] >> 8;
+    for (uint i = lane; i < n; i += 256)
+        buf[i] = float(x[token*n+i]) * float(signs[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 1; h < n; h <<= 1) {
+        for (uint j = lane; j < n/2; j += 256) {
+            const uint lo = (j/h)*2*h + j%h;
+            const float a = buf[lo], b = buf[lo+h];
+            buf[lo] = a + b;
+            buf[lo+h] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float norm = rsqrt(float(n));
+    for (uint i = lane; i < n; i += 256) {
+        float acc = 0.0f;
+        acc += buf[i] * 1.0f;
+        acc *= norm;
+        const half value = half(acc);
+        for (uint bits = mask; bits; bits &= bits-1)
+            out[ctz(bits)*n+i] = value;
+    }
+}
+
+#include <metal_stdlib>
+using namespace metal;
+// Round every intermediate to the activation type. The caller selects
+// clipped or unclipped gate and up values independently of the sigmoid.
+#if defined(__METAL_VERSION__) || defined(LAMQ_HOST_TEST)
+#define LAMQ_MSL(...) __VA_ARGS__
+#else
+#define LAMQ_MSL(...) #__VA_ARGS__ "\n"
+#endif
+#ifndef LAMQ_HOST_TEST
+LAMQ_MSL(
+template<typename T>
+inline T lamq_sigmoid(T x) {
+    const T magnitude = T(metal::abs(float(x)));
+    const T e = T(metal::precise::exp(float(magnitude)));
+    const T y = 1 / (1 + e);
+    return x < 0 ? y : 1 - y;
+}
+
+template<typename T>
+inline T lamq_swiglu(T x, T gate, T up) {
+    const T silu = gate * lamq_sigmoid(x);
+    return silu * up;
+}
+)
+#endif
+
+// Start at the requested column of the first routed row. Each product
+// rounds before the ordered sum. The model owns the residual and output cast.
+LAMQ_MSL(
+template<uint Hidden>
+inline float lamq_mix_experts(device const float *rows, device const float *weights, uint count) {
+    _Pragma("clang fp contract(off)")
+    float total = rows[0]*weights[0] + 0.0f;
+    for (uint j = 1; j < count; ++j) {
+        float part = rows[j*Hidden]*weights[j] + 0.0f;
+        total = part + total;
+    }
+    return total;
+}
+)
+#undef LAMQ_MSL
+
+
+// 0abf32d8cfdf runtime_mlx/qwen4/model.py:205-207, 1024-33, 1055-63.
+// MLX v0.32.5 compile.cpp:is_fusable excludes Reduce, so products round
+// independently. backend/metal/reduce.cpp:629-638,959-961 selects 32x8
+// for contiguous [N,8,2048] when max threads >=256. In reduction/reduce_col.h
+// col_reduce_small each y adds one value to +0, then y=0 folds y=1..7.
+kernel void qwen4_reduce(device const float *routes [[buffer(0)]],
+                         device const float *top_w [[buffer(1)]],
+                         device const bfloat *gated [[buffer(2)]],
+                         device bfloat *out [[buffer(3)]],
+                         uint i [[thread_position_in_grid]]) {
+#pragma clang fp contract(off)
+    const uint first = (i / 2048) * 8;
+    const uint col = i % 2048;
+    float total = lamq_mix_experts<2048>(routes+first*2048+col,top_w+first,8);
+    const bfloat routed = bfloat(total);
+    out[i] = bfloat(float(routed) + float(gated[i]));
+}

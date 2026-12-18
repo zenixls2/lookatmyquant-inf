@@ -1,0 +1,22 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -904,4 +904,5 @@
+     bool sample_read=s->picks && deferred && q4_sample_read(layer,fresh,issued);
+     bool early_read=q4_advance_resident(&s->pressure,sample_read,pending);
++    bool expand_read=q4_advance_resident(&s->pressure,s->picks && layer>=3 && fresh,pending);
+     start_encode=q4_clock();
+     if (ready) {
+@@ -919,5 +920,5 @@
+                 grant_mask=hits;
+                 if(encoded && hits){
+-                    limit=pending>=9?12:6;
++                    limit=expand_read?32:(pending>=9?12:6);
+                     front=[queue commandBuffer];
+                     if(!front)encoded=0;
+@@ -1010,5 +1011,5 @@
+             if(front.status!=MTLCommandBufferStatusCompleted)ok=0;
+             fprintf(stderr,"%s %u %u %zu %zu %u %.9f %.9f\n",
+-                early_read?"q4cold":"q4hits",s->position,layer,issued,pending,moved,
++                expand_read?"q4expand":(early_read?"q4cold":"q4hits"),s->position,layer,issued,pending,moved,
+                 front.GPUStartTime,front.GPUEndTime);
+         }

@@ -1,0 +1,79 @@
+--- a/decode.cpp
++++ b/decode.cpp
+@@ -5,4 +5,5 @@
+ #include "predict.hpp"
+ #include <chrono>
++#include <dispatch/dispatch.h>
+ #include <memory>
+ using Clock=std::chrono::steady_clock;
+@@ -59,4 +60,25 @@
+     unsigned char digests[64][32];
+     if(batched) assert(warm(model,prompt,history.data(),history.size()));
++    const bool overlap=!getenv("Q4_DISABLE_OVERLAP");
++    auto fetch=symbol<int(*)(Model*,uint32_t,float*)>(lib,"anchor_embed");
++    dispatch_group_t pending=nullptr;
++    if(batched && draft && overlap){
++        // Only the CPU task owns the draft until the join. The target
++        // consumes row 63 using its own state. The archive and the first
++        // 63 target features remain immutable throughout both operations.
++        pending=dispatch_group_create();
++        auto predictor=draft.get();
++        const auto *features=history.data();
++        const auto *tokens=prompt;
++        dispatch_group_async(pending,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
++            F input(2048),prior(8192);
++            for(unsigned pos=1;pos<=63;pos++){
++                assert(fetch(model,tokens[pos],input.data()));
++                const auto *row=features+(pos-1)*8192;
++                for(unsigned j=0;j<8192;j++)prior[j]=mtp::unpack(row[j]);
++                predictor->step(pos,input,prior,false);
++            }
++        });
++    }
+     for(unsigned t=0;t<64;t++){
+         if(batched && t<63){
+@@ -68,5 +90,5 @@
+         CC_SHA256(h.data(),8192*sizeof(float),digests[t]);
+         if(draft){
+-            if(t<63){
++            if(t<63 && !pending){
+                 assert(embed(model,prompt[t+1],emb.data()));
+                 draft->step(t+1,emb,h,false);
+@@ -78,4 +100,10 @@
+         for(auto byte:digests[t]) fprintf(stderr,"%02x",byte);
+         fputc('\n',stderr);
++    }
++    if(pending){
++        dispatch_group_wait(pending,DISPATCH_TIME_FOREVER);
++        dispatch_release(pending);
++        assert(draft->keys.size()==63 && draft->values.size()==63);
++        fprintf(stderr,"async_history 63\n");
+     }
+     assert(send_verified(token));
+@@ -93,9 +121,8 @@
+     const float cutoff=getenv("Q4_STOP_SECOND") ? 0.5f : 0.f;
+     auto hook=symbol<void(*)(RepairFn,void*)>(lib,"set_repair_hook");
+-    const bool overlap=!getenv("Q4_DISABLE_OVERLAP");
+     Repair state(draft.get());
+     using AnchorFn=void(*)(void *,unsigned,unsigned,unsigned,unsigned,const uint16_t *);
+     auto set_anchor=symbol<void(*)(AnchorFn,void*)>(lib,"set_anchor_hook");
+-    Anchor anchor(draft.get(),model,symbol<int(*)(Model*,uint32_t,float*)>(lib,"anchor_embed"));
++    Anchor anchor(draft.get(),model,fetch);
+     const bool anticipate=overlap && !getenv("Q4_REPAIR_ONLY");
+     for(unsigned pos=64;pos<191;){
+--- a/repair_worker.inc
++++ b/repair_worker.inc
+@@ -23,5 +23,5 @@
+ static void check_history(const mtp::Predictor &d){
+     assert(d.keys.size()==d.values.size());
+-    for(unsigned i=63;i<d.keys.size();i++){
++    for(unsigned i=0;i<d.keys.size();i++){
+         unsigned char sum[64];
+         assert(d.keys[i].size()==512 && d.values[i].size()==512);
+@@ -30,5 +30,5 @@
+         char text[129];
+         for(unsigned j=0;j<64;j++)snprintf(text+2*j,3,"%02x",sum[j]);
+-        fprintf(stderr,"repair_kv %u %s\n",i,text);
++        fprintf(stderr,"%s %u %s\n",i<63?"prompt_kv":"repair_kv",i,text);
+     }
+ }

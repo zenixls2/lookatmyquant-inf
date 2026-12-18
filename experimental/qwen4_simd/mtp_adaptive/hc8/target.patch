@@ -1,0 +1,64 @@
+--- a/native_qwen4_attn_block.h
++++ b/native_qwen4_attn_block.h
+@@ -51,3 +51,4 @@
+     void *hyper[8],*inj[8],*moe[8],*result[8];
+-    void *hc_norm[4],*hc_down[4],*hc_act[4],*hc_up[4],*hc_rot[4];
++    void *hc_norm[8],*hc_down[8],*hc_act[4],*hc_up[8],*hc_rot[8];
++    unsigned hc_octets;
+     unsigned prompt_hc,tiles3,tiles4,use3,hc_blocks,warm_loop,pipelined;
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -1157,6 +1157,6 @@
+         }
+-        if ((pooled && i<4) || (work.use3 && i<3) || (work.prompt_hc && i<4)) {
++        if ((pooled && i<4) || (work.use3 && i<3) || (work.prompt_hc && (i<4 || work.warm_loop))) {
+             BULK_GET(work.hc_norm[i],16384);
+             BULK_GET(work.hc_down[i],512);
+-            BULK_GET(work.hc_act[i],512);
++            if(i<4)BULK_GET(work.hc_act[i],512);
+             BULK_GET(work.hc_up[i],16384);
+@@ -1315,2 +1315,6 @@
+     }
++    if(s->warm && work.prompt_hc){
++        if(work.hc_octets!=7u*78u)return 0;
++        fprintf(stderr,"hc_octets %u\n",work.hc_octets);
++    }
+     if (s->warm) fprintf(stderr,"q4prompt_hc %u %u\n",work.tiles4,work.tiles3);
+--- a/native_qwen4_hc_project.m
++++ b/native_qwen4_hc_project.m
+@@ -15,3 +15,3 @@
+ struct native_qwen4_hc_project {
+-    id<MTLComputePipelineState> rotate,dot,three,four,two;
++    id<MTLComputePipelineState> rotate,dot,three,four,two,oct;
+ };
+@@ -41,7 +41,8 @@
+         text=[text stringByAppendingString:@"\ntemplate<uint Bits>\ninline float2 q4_hc_lm2(device const float *x,device const float *y,\n                        device const uint *p,device const float *lut,float scale,uint lane,uint n) {\n    float2 sums=0;\n    for (uint base=0;base<n;base+=256,p+=8*Bits) {\n        uint lo=p[lane],hi=0;\n        if (Bits==5) hi=((device const uchar *)(p+32))[lane];\n        if (Bits==6) hi=((device const ushort *)(p+32))[lane];\n        if (Bits==8) hi=p[32+lane];\n        #pragma unroll\n        for (uint j=0;j<8;++j) {\n            float a=lut[hc_lane_index<Bits>(lo,hi,j)];\n            float weight=Bits>=6 ? float(half(a)) : a*scale;\n            uint i=base+lane+32*j;\n            sums=fma(float2(x[i],y[i]),float2(weight),sums);\n        }\n    }\n    return sums;\n}\n\nkernel void q4_hc_two(device const float *x [[buffer(0)]],\n    device const uint *codes [[buffer(1)]],device const uchar *scales [[buffer(2)]],\n    device const float *lut [[buffer(3)]],device const half *post [[buffer(4)]],\n    device bfloat *a [[buffer(5)]],constant uint2 &config [[buffer(6)]],\n    device const float *y [[buffer(7)]], device const float *z [[buffer(8)]],\n    device bfloat *b [[buffer(9)]], device bfloat *c [[buffer(10)]],\n    uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {\n    uint n=config.x,fmt=config.y;\n    float2 s=0;\n    if (fmt) {\n        device const uint *p=codes+row*(n/32)*(fmt==12 ? 4 : fmt);\n        float scale=float(((device const half *)scales)[row]);\n        if (fmt==4) s=q4_hc_lm2<4>(x,y,p,lut,scale,lane,n);\n        else if (fmt==5) s=q4_hc_lm2<5>(x,y,p,lut,scale,lane,n);\n        else if (fmt==6) s=q4_hc_lm2<6>(x,y,p,lut,scale,lane,n);\n        else if (fmt==8) s=q4_hc_lm2<8>(x,y,p,lut,scale,lane,n);\n        else for (uint i=lane;i<n;i+=32) {\n            float weight=float(half(lut[hc_index(p,n,fmt,i)]));\n            s=fma(float2(x[i],y[i]),float2(weight),s);\n        }\n        s=float2(simd_sum(s.x),simd_sum(s.y));\n        if (fmt>=6) s*=scale;\n    } else {\n        device const uchar *p=(device const uchar *)codes;\n        for (uint i=lane;i<n;i+=32) {\n            uint j=row*n+i;\n            uint idx=(p[j/2]>>((i%2)*4))&15;\n            float weight=hc_e2m1[idx]*hc_e4m3(scales[j/16])*lut[0];\n            s=fma(float2(x[i],y[i]),float2(weight),s);\n        }\n        s=float2(float(bfloat(simd_sum(s.x))),float(bfloat(simd_sum(s.y))))*float(post[row]);\n    }\n    if (!lane) {\n        a[row]=bfloat(s.x);\n        b[row]=bfloat(s.y);\n\n    }\n}\n"];
++        text=[text stringByAppendingString:@HC_OCT_SOURCE];
+         NSError *err=nil;
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&err];
+-        id<MTLComputePipelineState> pipes[5];
+-        for (unsigned i=0;i<5;i++) {
+-            id<MTLFunction> f=[lib newFunctionWithName:i==4 ? @"q4_hc_two" : i==3 ? @"q4_hc_four" : i==2 ? @"q4_hc_three" : i ? @"qwen4_hc_project_lane_dot" :
++        id<MTLComputePipelineState> pipes[6];
++        for (unsigned i=0;i<6;i++) {
++            id<MTLFunction> f=[lib newFunctionWithName:i==5 ? @"q4_hc_oct" : i==4 ? @"q4_hc_two" : i==3 ? @"q4_hc_four" : i==2 ? @"q4_hc_three" : i ? @"qwen4_hc_project_lane_dot" :
+                                                           @"qwen4_hc_project_rotate_1024"];
+@@ -57,3 +58,3 @@
+         native_qwen4_hc_project *p=calloc(1,sizeof(*p));
+-        if (p) { p->rotate=pipes[0]; p->dot=pipes[1]; p->three=pipes[2]; p->four=pipes[3]; p->two=pipes[4]; }
++        if (p) { p->rotate=pipes[0]; p->dot=pipes[1]; p->three=pipes[2]; p->four=pipes[3]; p->two=pipes[4]; p->oct=pipes[5]; }
+         return p;
+@@ -63,3 +64,3 @@
+ void native_qwen4_hc_project_destroy(native_qwen4_hc_project *p) {
+-    if (p) { p->rotate=nil; p->dot=nil; p->three=nil; p->four=nil; p->two=nil; free(p); }
++    if (p) { p->rotate=nil; p->dot=nil; p->three=nil; p->four=nil; p->two=nil; p->oct=nil; free(p); }
+ }
+@@ -467,2 +468,4 @@
+ 
++#include "hc8.inc"
++
+ // The two tiles use distinct carry buffers. Only the transient HC scratch
+@@ -476,2 +479,3 @@
+        b->up_project!=native_qwen4_hc_project_up || !w->pipes.four)return 0;
++    if(width==8 && g->warm_loop)return oct_mix(b,cmd,mlp,g);
+     for(unsigned first=0;first<width;first+=4){

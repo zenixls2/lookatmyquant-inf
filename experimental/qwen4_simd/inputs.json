@@ -79,7 +79,7 @@
   "native_qwen4_layers_init.m": "aa8cc61044a2304ce9c32212fe46283b3bcafb2d6e6d90f3f79005a77b09cb0c",
   "native_qwen4_lm5.h": "a1727a70b0bc0ea80d1ff1bfd681540ee72f98f1bd1549b44bcb10d158ffec2a",
   "native_qwen4_lm5.m": "2d9550c334497a17ed9915517bc843fa21423017cf499424109a7e080d82815d",
-  "native_qwen4_main.m": "0bbfa13967479c1510a1d1c7081617920583f3615ed4b173863398b06f4086b4",
+  "native_qwen4_main.m": "855610bded9413ec55ce4ceb2fec7f6c938e42da60187acfe503f01c7f27b1be",
   "native_qwen4_model.h": "83932ae259e6230c7aebe5bf25c8bf98876c969c86df37ffc2861f889338aa21",
   "native_qwen4_model.m": "ebac00bae6e5c521115a80d13e60b5b99e774d006020b07f8e35e35fde326b07",
   "native_qwen4_moe_init.h": "9285a7bba93cf148ec3b501dc2b5f786665d87b4fe583a45e0e97694ae54ca76",

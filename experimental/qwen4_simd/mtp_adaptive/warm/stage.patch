@@ -1,0 +1,53 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -1215,4 +1215,35 @@
+     int prompt=ok && s->warm && n==63 && !s->position && getenv("Q4_PROMPT_TILES");
+     if(prompt && !q4_ple_plan(s->b.ple,0,tokens,n)){ok=0;prompt=0;}
++    // The first Metal use of the verifier slab can stall the first
++    // routed command. Prefill has its own reader and immutable index.
++    // Defer publication until the warm stage and preparation both drain.
++    dispatch_group_t preparation=nil;
++    __block native_qwen4_stage *prepared=NULL;
++    __block int initialized=0;
++    if (ok && prompt && !s->reuse && getenv("Q4_BANK24") &&
++        !getenv("Q4_RESIDENT_LAYERS") && !getenv("Q4_RESIDENT_LAYER0") &&
++        !getenv("LAMQ_EXPERT_PLAN") && !getenv("LAMQ_EXPERT_TRACE")) {
++        preparation=dispatch_group_create();
++        dispatch_group_async(preparation,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
++            @autoreleasepool {
++                prepared=native_qwen4_stage_create((__bridge void *)dev,a->fds,a->files,
++                    a->records,a->count,Q4_VERIFY_BUDGET,4);
++                if (!prepared) return;
++                id<MTLBuffer> slab=(__bridge id<MTLBuffer>)native_qwen4_stage_buffer(prepared);
++                if (slab.length<4) return;
++                id<MTLCommandQueue> queue=[dev newCommandQueue];
++                id<MTLCommandBuffer> cmd=[queue commandBuffer];
++                id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];
++                if (!blit) return;
++                // No valid records exist yet. The first miss overwrites
++                // every byte of its payload before publishing a view.
++                [blit fillBuffer:slab range:NSMakeRange(0,4) value:0];
++                [blit endEncoding];
++                [cmd commit];
++                [cmd waitUntilCompleted];
++                initialized=cmd.status==MTLCommandBufferStatusCompleted;
++            }
++        });
++    }
+     unsigned resident=0;
+     const char *requested=getenv("Q4_RESIDENT_LAYERS");
+@@ -1303,4 +1334,14 @@
+         (s->picks || native_qwen4_token_prefill_finish(s->b.prefix->cache));
+     if (!s->reuse) native_qwen4_stage_destroy(stage);
++    if (preparation) {
++        uint64_t before=q4_clock();
++        dispatch_group_wait(preparation,DISPATCH_TIME_FOREVER);
++        fprintf(stderr,"stage_prepared %d %llu\n",initialized,q4_clock()-before);
++        if (ok && initialized && !s->reuse) s->reuse=prepared;
++        else {
++            native_qwen4_stage_destroy(prepared);
++            ok=0;
++        }
++    }
+     if (!ok) return 0;
+     fprintf(stderr,"q4grid %u %u %u %u\n",s->position,n,rows[0].grids,rows[0].experts);

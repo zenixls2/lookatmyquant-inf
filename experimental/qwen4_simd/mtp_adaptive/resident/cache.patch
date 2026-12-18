@@ -1,0 +1,265 @@
+--- a/native_qwen4_cold.c
++++ b/native_qwen4_cold.c
+@@ -1,3 +1,3 @@
+-#define _POSIX_C_SOURCE 200809L
++#define _DARWIN_C_SOURCE 1
+ #include "native_qwen4_cold.h"
+ #include <errno.h>
+@@ -17,5 +17,14 @@
+     int valid, pinned;
+ } cold_slot;
++#include "qwen4_profile.h"
+ struct native_qwen4_cold {
++    lamq_residency profile;
++    FILE *trace;
++    int lru_only;
++    // Only profile candidates can be promoted. 0 unseen, 1 one batch,
++    // 2 protected for the rest of the reader lifetime.
++    unsigned char *demand;
++    size_t promotions;
++    uint64_t fixed_hits,fixed_misses;
+     int *fds;
+     size_t files, records, slots, stride, banks[41];
+@@ -123,5 +132,5 @@
+ }
+ int q4_verify_plan(const native_qwen4_cold_record *r,size_t n,size_t f,size_t banks[41]) {
+-    return plan(Q4_VERIFY_BUDGET,Q4_VERIFY_SLOTS,r,n,f,banks);
++    return plan(Q4_PROFILE_LIMIT,Q4_VERIFY_SLOTS,r,n,f,banks);
+ }
+ 
+@@ -166,4 +175,15 @@
+     if (e) { pthread_cond_destroy(&s->work); pthread_mutex_destroy(&s->mutex);
+         free(s); errno=e; return NULL; }
++    if(packed==2){
++        if(!q4_profile(fds,files,records,count,banks,&s->profile,&s->trace) ||
++           budget!=banks[40]){errno=EINVAL;goto fail;}
++        if(s->profile.offset)slots=s->profile.offset[40];
++        s->lru_only=getenv("LAMQ_EXPERT_LRU_ONLY")!=NULL;
++        if(getenv("LAMQ_EXPERT_ON_DEMAND")){
++            if(!s->profile.offset || s->lru_only){errno=EINVAL;goto fail;}
++            s->demand=calloc(count,1);
++            if(!s->demand)goto fail;
++        }
++    }
+     s->fds=malloc(files*sizeof(*s->fds));
+     if (s->fds) for (size_t i=0;i<files;++i) s->fds[i]=-1;
+@@ -185,5 +205,14 @@
+     // This is the only unbanked allocation of this exact size in this lab build.
+     if (!packed && slots==40*24 && count==40*256 && files==80) s->layered=1;
+-    for (size_t i=0;i<slots;++i) {
++    if(s->profile.offset){
++        for(unsigned l=0;l<40;l++){
++            unsigned start=s->profile.offset[l],stop=s->profile.offset[l+1];
++            size_t width=(banks[l+1]-banks[l])/(stop-start);
++            for(unsigned i=start;i<stop;i++){
++                s->cache[i].capacity=width;
++                s->cache[i].offset=banks[l]+(i-start)*width;
++            }
++        }
++    }else for (size_t i=0;i<slots;++i) {
+         size_t layer=i/per;
+         size_t width=packed ? (banks[layer+1]-banks[layer])/per : stride;
+@@ -230,5 +259,5 @@
+     const native_qwen4_cold_record *records,size_t count,void *storage,
+     size_t bytes,unsigned workers) {
+-    if (!storage || (uintptr_t)storage%4096 || bytes>Q4_VERIFY_BUDGET) { errno=EINVAL; return NULL; }
++    if (!storage || (uintptr_t)storage%4096 || bytes>Q4_PROFILE_LIMIT) { errno=EINVAL; return NULL; }
+     return create(fds,files,records,count,bytes,workers,storage,2);
+ }
+@@ -255,4 +284,18 @@
+     if (s->fds) for (size_t i=0;i<s->files;++i)
+         if (s->fds[i]>=0) close(s->fds[i]);
++    if(s->trace){
++        fprintf(s->trace,"END\n");
++        if(fclose(s->trace))fprintf(stderr,"profile trace write failed\n");
++    }
++    if(s->profile.offset){
++        fprintf(stderr,"q4profile %d %u %zu %llu %llu\n",!s->lru_only,
++                s->profile.offset[40]-40*Q4_VERIFY_SLOTS,s->profile.bytes,
++                (unsigned long long)s->fixed_hits,(unsigned long long)s->fixed_misses);
++        if(s->demand){
++            fprintf(stderr,"q4promoted %zu\n",s->promotions);
++            free(s->demand);
++        }
++        lamq_residency_free(&s->profile);
++    }
+     if (s->banks[40])
+         fprintf(stderr,"q4banks slots=%zu slab=%zu\n",s->slots/40,s->banks[40]);
+@@ -273,5 +316,5 @@
+     pthread_mutex_lock(&s->mutex);
+     if (s->active) { errno=EBUSY; goto fail; }
+-    size_t unique=0, begin=0, end=s->slots;
++    size_t unique=0, begin=0, end=s->slots, lock=0;
+     for (size_t i=0;i<count;++i) {
+         if (keys[i]>=s->records) { errno=EINVAL; goto fail; }
+@@ -280,5 +323,11 @@
+                group in layer order. Both share a layer bank. */
+             size_t width=s->slots/layer_count;
+-            size_t base=(s->index[keys[i]].file % layer_count)*width;
++            unsigned layer=s->index[keys[i]].file % layer_count;
++            size_t base=layer*width;
++            if(s->profile.offset){
++                base=s->profile.offset[layer];
++                width=s->profile.offset[layer+1]-base;
++                if(!s->lru_only)lock=s->profile.fixed[layer];
++            }
+             if (i && base!=begin) { errno=EINVAL; goto fail; }
+             begin=base;
+@@ -288,5 +337,10 @@
+         if (j==i) ++unique;
+     }
+-    if (unique>end-begin) { errno=ENOSPC; goto fail; }
++    if(s->trace){
++        fprintf(s->trace,"%zu",count);
++        for(size_t i=0;i<count;i++)fprintf(s->trace," %u",keys[i]);
++        fputc('\n',s->trace);
++    }
++    if (unique>end-begin-lock) { errno=ENOSPC; goto fail; }
+     /* Ordinary routed batches fit the preallocated slot count. Duplicate-heavy
+        callers may request more views than slots; grow only at a new high-water
+@@ -298,5 +352,8 @@
+     }
+     s->jobs_count=s->next=s->pending=0; s->error=0;
+-    for (size_t i=begin;i<end;++i) s->cache[i].pinned=0;
++    for(size_t i=begin;i<end;++i){
++        cold_slot *c=&s->cache[i];
++        c->pinned=s->demand && c->valid && s->demand[c->key]==2;
++    }
+     /* Pin every requested hit before choosing victims for misses. */
+     for (size_t i=0;i<count;++i)
+@@ -309,11 +366,19 @@
+             if ((s->cache[j].valid || s->cache[j].pinned) &&
+                 s->cache[j].key==keys[i]) { slot=j; break; }
+-        if (slot<s->slots) ++s->hits;
+-        else {
+-            for (size_t j=begin;j<end;++j)
++        size_t fixed=lock?s->profile.slot[keys[i]]:UINT32_MAX;
++        if(slot<s->slots){
++            ++s->hits;
++            if(s->demand ? s->demand[keys[i]]==2 : slot<begin+lock)++s->fixed_hits;
++        }else {
++            if(!s->demand && fixed!=UINT32_MAX){
++                if(fixed<begin || fixed>=begin+lock || s->cache[fixed].pinned){errno=EINVAL;goto fail;}
++                slot=fixed;
++                ++s->fixed_misses;
++            }else for(size_t j=begin+(s->demand?0:lock);j<end;++j)
+                 if (!s->cache[j].pinned && (slot==s->slots ||
+                     (!s->cache[j].valid && s->cache[slot].valid) ||
+                     (s->cache[j].valid==s->cache[slot].valid &&
+                      s->cache[j].age<s->cache[slot].age))) slot=j;
++            if(slot==s->slots){errno=ENOSPC;goto fail;}
+             s->cache[slot].key=keys[i]; s->cache[slot].valid=0;
+             s->jobs[s->jobs_count++]=slot; ++s->misses;
+@@ -321,4 +386,19 @@
+         s->cache[slot].pinned=1; s->cache[slot].age=++s->age;
+         s->order[i]=slot;
++    }
++    if(s->demand && lock){
++        // Promote in place, after all requested views have been assigned.
++        // Separate passes prevent duplicate visits from counting as reuse.
++        for(size_t i=0;i<count;i++){
++            uint32_t key=keys[i];
++            if(s->demand[key]==1){
++                s->demand[key]=2;
++                ++s->promotions;
++            }
++        }
++        for(size_t i=0;i<count;i++){
++            uint32_t key=keys[i];
++            if(!s->demand[key] && s->profile.slot[key]!=UINT32_MAX)s->demand[key]=1;
++        }
+     }
+     s->pending=s->jobs_count; s->batch_count=count; s->active=1;
+@@ -387,6 +467,8 @@
+     pthread_mutex_lock(&s->mutex);
+     *stats=(native_qwen4_cold_stats){s->hits,s->misses,s->read_bytes,
+-        s->banks[40]?s->banks[40]:s->slots*s->stride,s->stride,s->slots,{0}};
++        s->banks[40]?s->banks[40]:s->slots*s->stride,s->stride,s->slots,{0},{0}};
+     memcpy(stats->banks,s->banks,sizeof(s->banks));
++    if(s->banks[40])for(unsigned l=0;l<40;l++)
++        stats->bank_slots[l]=s->profile.offset?s->profile.offset[l+1]-s->profile.offset[l]:s->slots/40;
+     pthread_mutex_unlock(&s->mutex); return 1;
+ }
+--- a/native_qwen4_cold.h
++++ b/native_qwen4_cold.h
+@@ -26,4 +26,5 @@
+     /* Exclusive cumulative byte offsets. All zero on ordinary slabs. */
+     size_t banks[41];
++    uint32_t bank_slots[40];
+ } native_qwen4_cold_stats;
+ 
+@@ -52,5 +53,11 @@
+  * The verifier reserves four disjoint top-eight sets. */
+ #define Q4_VERIFY_BUDGET (40u * 32u * 1318912u)
+-#define Q4_VERIFY_SLOTS 32u
++// Immutable for the lifetime of a verifier worker.
++#include <stdlib.h>
++static inline unsigned q4_verify_slots(void){
++    return getenv("LAMQ_EXPERT_WIDE") ? 64u : 32u;
++}
++#define Q4_VERIFY_SLOTS q4_verify_slots()
++#define Q4_PROFILE_LIMIT (40ull*64*1318912u)
+ int q4_verify_plan(const native_qwen4_cold_record *,size_t,size_t,size_t [41]);
+ native_qwen4_cold *q4_verify_create(const int *,size_t,
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -438,5 +438,5 @@
+     if ((width<2 || width>4) || s->early_layer || layer<3 || layer>39 ||
+         !native_qwen4_stage_stats(stage,&s->prior) ||
+-        s->prior.slots!=40*Q4_VERIFY_SLOTS || !s->prior.banks[layer] ||
++        s->prior.slots<40*Q4_VERIFY_SLOTS || !s->prior.banks[layer] ||
+         s->prior.banks[layer]>=s->prior.banks[layer+1]) return 0;
+     for (unsigned i=0;i<width;i++) {
+@@ -919,5 +919,6 @@
+     }
+     native_qwen4_cold_stats stats;
+-    ok=ok && native_qwen4_stage_stats(stage,&stats) && stats.slots==expected_slots &&
++    ok=ok && native_qwen4_stage_stats(stage,&stats) && stats.slots==initial.slots &&
++        (slots==40*24 ? stats.slots>=expected_slots : stats.slots==expected_slots) &&
+         stats.hits+stats.misses-initial.hits-initial.misses==((s->picks || s->warm)?40u:39u)*8*n &&
+         (s->picks || native_qwen4_token_prefill_finish(s->b.prefix->cache));
+--- a/native_qwen4_stage.m
++++ b/native_qwen4_stage.m
+@@ -10,4 +10,5 @@
+ #endif
+ 
++#include "qwen4_profile.h"
+ enum { max_batch = 64 };
+ 
+@@ -46,4 +47,9 @@
+         size_t banks[41];
+         if (!(verify?q4_verify_plan:native_qwen4_bank_plan)(records,count,files,banks)) return NULL;
++        if(verify){
++            lamq_residency plan={0};
++            if(!q4_profile(fds,files,records,count,banks,&plan,NULL))return NULL;
++            lamq_residency_free(&plan);
++        }
+         length=banks[40];
+     }
+--- a/native_qwen4_route_layout.c
++++ b/native_qwen4_route_layout.c
+@@ -16,14 +16,15 @@
+     l.stride=l.slot_bytes;
+     if (stats->banks[40]) {
+-        size_t per=stats->slots/40;
+-        if (layer>=40 || stats->slots%40 || stats->banks[0] ||
+-            (per!=Q4_BANK_SLOTS && per!=Q4_VERIFY_SLOTS) ||
+-            l.slab_bytes>(per==Q4_VERIFY_SLOTS?Q4_VERIFY_BUDGET:NATIVE_QWEN4_LAYER_BUDGET) ||
+-            stats->banks[40]!=l.slab_bytes) return EINVAL;
+-        for (size_t i=0;i<40;++i) {
+-            size_t lo=stats->banks[i], hi=stats->banks[i+1];
+-            if (hi<=lo || (hi-lo)%(4096*per) ||
+-                (hi-lo)/per>l.slot_bytes) return EINVAL;
++        if(layer>=40 || stats->banks[0] || stats->banks[40]!=l.slab_bytes ||
++           l.slab_bytes>Q4_PROFILE_LIMIT)return EINVAL;
++        size_t total=0;
++        for(unsigned i=0;i<40;i++){
++            size_t count=stats->bank_slots[i],lo=stats->banks[i],hi=stats->banks[i+1];
++            if((count!=Q4_BANK_SLOTS && (count<32 || count>64+256)) ||
++               hi<=lo || (hi-lo)%(4096*count) || (hi-lo)/count>l.slot_bytes)return EINVAL;
++            total+=count;
+         }
++        if(total!=stats->slots)return EINVAL;
++        size_t per=stats->bank_slots[layer];
+         l.base=stats->banks[layer];
+         l.limit=stats->banks[layer+1];

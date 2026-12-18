@@ -1,0 +1,106 @@
+--- a/native_qwen4_ple_project.m
++++ b/native_qwen4_ple_project.m
+@@ -16,5 +16,5 @@
+ _Static_assert(PackedBytes+LutBytes+ScratchBytes==NATIVE_QWEN4_PLE_PROJECT_BYTES,"PLE budget");
+ struct native_qwen4_ple_project {
+-    __strong id<MTLComputePipelineState> prepare, project;
++    __strong id<MTLComputePipelineState> prepare, project, tile[3];
+     __strong id<MTLBuffer> packed, luts, scratch;
+     uint32_t evolved;
+@@ -81,4 +81,5 @@
+ void native_qwen4_ple_project_destroy(native_qwen4_ple_project *s) {
+     if (!s) return;
++    for(unsigned i=0;i<3;i++)s->tile[i]=nil;
+     s->prepare=nil;
+     s->project=nil;
+@@ -99,4 +100,5 @@
+         }
+         NSString *text=[NSString stringWithUTF8String:source];
++        text=[text stringByAppendingString:@PLE_TILE_SOURCE];
+         if (!text.length) { errno=EINVAL; return NULL; }
+         MTLCompileOptions *opts=lamq_safe_options(YES);
+@@ -121,4 +123,12 @@
+         s->prepare=prepare;
+         s->project=project;
++        for(unsigned i=0;i<3;i++){
++            fn=[lib newFunctionWithName:[NSString stringWithFormat:@"ple_rows_%u",i+2]];
++            s->tile[i]=fn?[dev newComputePipelineStateWithFunction:fn error:&failure]:nil;
++            if(s->tile[i].threadExecutionWidth!=32 || s->tile[i].maxTotalThreadsPerThreadgroup<Threads){
++                native_qwen4_ple_project_destroy(s);
++                return NULL;
++            }
++        }
+         s->evolved=[dev supportsFamily:(MTLGPUFamily)1010] ? 1 : 0;
+         int rc=weights(s,dev,root);
+@@ -170,2 +180,4 @@
+     return 1;
+ }
++
++#include "ple_tile.inc"
+--- a/native_qwen4_ple_runtime.m
++++ b/native_qwen4_ple_runtime.m
+@@ -15,4 +15,7 @@
+     native_qwen4_ple_ids history,saved[4];
+     unsigned char rings[4][NATIVE_QWEN4_PLE_CONV_BYTES];
++    unsigned ready,consumed,projected_pos;
++    uint32_t plan[8][16];
++    void *projected_key[8],*projected_value[8];
+     uint32_t ids[16];
+     int encoded,bound,invalid;
+@@ -28,4 +31,13 @@
+     if (!s || !s->history.pending || s->encoded || position!=s->history.position) return 0;
+     void *emb=(__bridge void *)s->emb,*key=(__bridge void *)s->key,*value=(__bridge void *)s->value;
++    if(s->ready){
++        unsigned i=s->consumed;
++        if(i>=s->ready || s->projected_pos+i!=position ||
++           memcmp(s->plan[i],s->ids,sizeof(s->ids)))return 0;
++        s->encoded=native_qwen4_ple_conv_encode(s->conv,cmd,position,hidden,
++                    s->projected_key[i],s->projected_value[i],&s->weights);
++        if(s->encoded && ++s->consumed==s->ready)s->ready=0;
++        return s->encoded;
++    }
+     s->encoded=native_qwen4_ple_lookup_encode(s->lookup,cmd,s->ids,emb) &&
+         native_qwen4_ple_project_encode(s->project,cmd,emb,key,value) &&
+@@ -127,5 +139,5 @@
+ int q4_ple_release(void *ctx) {
+     native_qwen4_ple_runtime *s=ctx;
+-    return s && q4_group_release(s->lookup);
++    return s && q4_group_release(s->lookup) && !s->ready;
+ }
+ 
+@@ -162,2 +174,4 @@
+     return !s->invalid;
+ }
++
++#include "ple_stage.inc"
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -394,4 +394,8 @@
+ // stay single-buffered because only the current group consumes them.
+ #include "ple_rows.inc"
++extern int ple_stage(void *,void *,unsigned,const uint32_t *,unsigned,void **,void **,void **,int);
++static int stage_ple_rows(void *ctx,void *cb,unsigned pos,const uint32_t *tokens,unsigned n,q4_group *w,int early){
++    return ple_stage(ctx,cb,pos,tokens,n,w->rotated,w->raw,w->aux,early);
++}
+ 
+ static int bulk_prefix(native_qwen4_decode *s,void *cb,const uint32_t *tokens,
+@@ -614,4 +618,5 @@
+     void *cb=(__bridge void *)cmd;
+     if(!layer && !bulk_prefix(s,cb,tokens,0,n,0,state,in,router))return 0;
++    if(!layer && !stage_ple_rows(d->ple,cb,s->position,tokens,n,in->work,0))return 0;
+     id<MTLComputeCommandEncoder> e=[cmd computeCommandEncoder];
+     if(!e)return 0;
+@@ -710,5 +715,5 @@
+             unsigned pos=s->position+first;
+             if(!prompt_begin(d->ple,raw,pos,width))return 0;
+-            int good=1;
++            int good=stage_ple_rows(d->ple,raw,pos,tokens+first,width,current->work,0);
+             for(unsigned i=0;i<width && good;i++){
+                 current[i].work=current[0].work;
+@@ -758,4 +763,6 @@
+     for (unsigned i=0;!launched && ready && i<width;i++)
+         ready=native_qwen4_shared_runtime_encode(d->shared,cb,layer,current[i].x,r[i].shared);
++    if(ready && batch && layer==0 && getenv("Q4_PLE_GROUP"))
++        ready=!launched && stage_ple_rows(d->ple,cb,s->position,tokens,n,current->work,1);
+     // Positions of this layer depend on earlier KV/GDN updates, but only
+     // the next layer uses this group's MoE outputs. Record the next

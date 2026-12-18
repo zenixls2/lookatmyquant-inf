@@ -1,0 +1,69 @@
+--- a/decode.cpp
++++ b/decode.cpp
+@@ -49,6 +49,15 @@
+ 
+     auto model=start(argv[3],argv[4],Capacity,mode);
+     assert(model);
++    auto init=symbol<void(*)(const char*,const char*)>(lib,"df_init");
++    auto launch=symbol<void(*)(unsigned,unsigned,const float*,const float*)>(lib,"df_launch");
++    auto join=symbol<void(*)(unsigned*)>(lib,"df_join");
++    auto finish=symbol<void(*)()>(lib,"df_finish");
++    const bool active=getenv("DF_WEIGHTS")!=nullptr;
++    if(active)init(argv[3],argv[4]);
++    F df_anchor(2048),mask(2048);
++    unsigned suffix[7]={},available=0;
++
+     fprintf(stderr,"q4router %s\n",mode);
+     F h(8192),emb(2048),scores(4*Vocab);
+     std::vector<uint16_t> raw(4*8192);
+@@ -135,6 +144,7 @@
+         bool again=false;
+         for(unsigned i=0;i+1<n;i++){
+             assert(embed(model,input[i],emb.data()));
++            if(active && !i)df_anchor=emb;
+             if(overlap && i)state.embeddings[i]=emb;
+             auto t=Clock::now();
+             if(i || !anchor.consume(pos,input[i],emb,x))
+@@ -174,6 +184,20 @@
+         }
+         if(parked)draft->experts.direct=std::move(parked);
+         assert(draft->keys.size()==pos+n-2);
++        const bool speculate=active && pos+1<191;
++        if(speculate){
++            if(pos==64)assert(embed(model,248077,mask.data()));
++            // Width remains the MTP policy. Never splice guesses from two
++            // different histories into a single speculative block.
++            if(available>=n-1 && !getenv("DF_SHADOW")){
++                fprintf(stderr,"dfreuse %u %u %u %u %u\n",pos,n,input[1],input[2],input[3]);
++                std::copy_n(suffix,n-1,input+1);
++                if(overlap && n>=3)
++                    for(unsigned j=1;j+1<n;j++)
++                        assert(embed(model,input[j],state.embeddings[j].data()));
++            }
++            launch(pos,input[0],df_anchor.data(),mask.data());
++        }
+         const bool early=overlap && n>=3;
+         if(early){
+             assert(embed(model,input[n-1],state.embeddings[n-1].data()));
+@@ -194,6 +218,14 @@
+             assert(state.ready);
+         }
+         verify+=elapsed(t0);
++        if(speculate){
++            unsigned out[7];
++            auto before=Clock::now();
++            join(out);
++            available=std::equal(out,out+keep,picks)?7-keep:0;
++            std::copy_n(out+keep,available,suffix);
++            fprintf(stderr,"dfjoin %u %u %.9f\n",pos,available,elapsed(before));
++        }
+         for(unsigned i=0;i<keep;i++){
+             token=picks[i];
+             if(i+1<n) assert((token==input[i+1])==(i+1<keep));
+@@ -230,5 +262,6 @@
+     fprintf(stderr,"q4served %u %u %u\n",rounds,accepted,offered);
+     if(draft && getenv("Q4_CHECK_HISTORY"))check_history(*draft);
+     assert(close_model(model));
++    if(active)finish();
+     assert(fwrite(first.data(),sizeof(float),Vocab,logits)==Vocab && !fclose(logits));
+ }

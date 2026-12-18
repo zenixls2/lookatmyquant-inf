@@ -77,9 +77,28 @@ class AdaptiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify(lines, [7, 8] + [7] * 126, False)
 
+    def test_resident_schedule(self):
+        rows = [line for line in trace() if not line.startswith("q4hits ")
+                and not (line.startswith("q4parts ") and line.split()[2] == "0")]
+        rows = [line.replace("hits=40636 misses=4 bytes=400", "hits=39624 misses=0 bytes=0")
+                for line in rows]
+        rows.append("q4resident_init 236978176 211402752 80000000")
+        rows += [f"q4resident {pos} {min(4, 191-pos)} 16 2000000 0.001"
+                 for pos in range(64, 191, 4)]
+        self.assertEqual(verify(rows, [7]*128, False, True), (32, 95, 95))
+        with self.assertRaises(ValueError):
+            verify(rows, [7]*128, False)
+        for bad in (rows[:-1], rows + [rows[-1]], rows[:-1] + ["q4resident 188 3 25 1 1"],
+                    rows[:-1] + ["q4resident 188 3 8 1 nan"],
+                    [line for line in rows if not line.startswith("q4resident_init ")]):
+            with self.assertRaises(ValueError):
+                verify(bad, [7]*128, False, True)
+
     def test_shader_inventory(self):
         recipe = build.inputs()
         patch = (build.ADAPTIVE / "target.patch").read_text()
+        for name in ("routes.metal", "encode.inc", "target.patch"):
+            self.assertIn("mtp_adaptive/resident/" + name, recipe)
         for shader in build.SHADERS:
             self.assertIn("mtp_adaptive/" + shader + ".metal.in", recipe)
             self.assertEqual(patch.count("@" + shader.upper() + "_SOURCE"), 1)

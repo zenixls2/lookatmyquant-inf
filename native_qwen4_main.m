@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <limits.h>
 
 #ifndef NATIVE_QWEN4_T1_REDUCE_TAIL
 #define NATIVE_QWEN4_T1_REDUCE_TAIL 0
@@ -41,6 +43,26 @@ static int run(native_qwen4_model *m,const uint32_t *prompt,uint32_t *ids,
 }
 
 int main(int argc,char **argv) {
+    // The MTP worker has a separate ABI and owns its own model. Dispatch
+    // before allocating a standalone model and retain the guarded launcher.
+    if(argc>1 && !strcmp(argv[1],"--mtp")){
+        char script[PATH_MAX];
+        const char *source=__FILE__,*slash=strrchr(source,'/');
+        if(!slash || source[0]!='/' ||
+           snprintf(script,sizeof(script),"%.*s/experimental/qwen4_simd/run_mtp_adaptive.py",
+                    (int)(slash-source),source)>=(int)sizeof(script) || access(script,R_OK)){
+            fprintf(stderr,"MTP requires the source checkout used by build_qwen4_native.py\n");
+            return 2;
+        }
+        char **args=calloc((size_t)argc+2,sizeof(*args));
+        if(!args)return 1;
+        args[0]="python3";args[1]="-B";args[2]=script;
+        for(int i=2;i<argc;i++)args[i+1]=argv[i];
+        execvp(args[0],args);
+        perror("launching guarded MTP worker");
+        free(args);
+        return 1;
+    }
     unsigned outputs=16;
     const char *program=argv[0];
     const char *mode="stock";

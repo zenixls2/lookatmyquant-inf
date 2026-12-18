@@ -1,0 +1,161 @@
+--- a/accept.inc
++++ b/accept.inc
+@@ -1,3 +1,3 @@
+ extern int q4_tail_mix(const native_qwen4_tail *,native_qwen4_prefix *,void *);
+-extern int q4_joint_head(native_qwen4_head *,void *,void *const [3],void *const [3],void *const [3],unsigned);
++extern int q4_joint_head(native_qwen4_head *,void *,void *const [3],void *const [3],void *const [3],unsigned,id<MTLCommandBuffer>);
+ 
+@@ -37,6 +37,18 @@
+     if (s->head_pool.count!=13 || (reuse && cursor!=13)) return 0;
+-    if (!q4_joint_head(b->tail->context,cb,mixed,rot,packed,s->head_rows)) return 0;
++    id<MTLCommandBuffer> mixer=cmd;
++    if(repair_fn){
++        cmd=[q commandBuffer];
++        if(!cmd)return 0;
++        cb=(__bridge void *)cmd;
++    }
++    id<MTLCommandBuffer> first=cmd;
++    if(anchor_fn){
++        cmd=[q commandBuffer];
++        if(!cmd || s->head_rows!=4)return 0;
++    }
++    if (!q4_joint_head(b->tail->context,cb,mixed,rot,packed,s->head_rows,anchor_fn?cmd:nil)) return 0;
++    cb=(__bridge void *)cmd;
+     for (unsigned i=0;i<3;i++)
+         if (!native_qwen4_vocab_encode(b->tail->vocab,cb,packed[i],logits[i],tokens[i])) return 0;
+-    if (!bulk_fence(cmd)) return 0;
++    if (!anchor_fence(s,mixer,first,cmd,hidden,packed,ids,3)) return 0;
+     unsigned keep=0;
+--- a/joint_encode.inc
++++ b/joint_encode.inc
+@@ -3,3 +3,3 @@
+ int q4_joint_head(native_qwen4_head *s,void *command,void *const inputs[3],
+-                  void *const rotations[3],void *const outputs[3],unsigned rows) {
++                  void *const rotations[3],void *const outputs[3],unsigned rows,id<MTLCommandBuffer> suffix) {
+     if (!s || !command || !inputs || !rotations || !outputs || s->lanes!=16 || !s->four_rows ||
+@@ -40,7 +40,20 @@
+     }
+-    [e setComputePipelineState:s->joint[rows==4?2:rows-1]];
+-    for (unsigned i=0;i<8;i++) [e setBuffer:args[i] offset:0 atIndex:i];
++    unsigned startTile=0;
+     NSUInteger tiles=16384u+(248320u-16417u+rows-1)/rows;
+-    [e dispatchThreadgroups:MTLSizeMake((tiles+15)/16,1,1) threadsPerThreadgroup:MTLSizeMake(Threads,1,1)];
+-    [e endEncoding];
++    // First 33 dense rows are computed by prepare. The split falls on a
++    // full 16-tile boundary at packed row 65,569.
++    const unsigned prefix=16384u+49152u/4;
++    for(unsigned part=0;part<(suffix?2u:1u);part++){
++        if(part){
++            e=[suffix computeCommandEncoder];
++            if(!e)return 0;
++            startTile=prefix;
++        }
++        [e setComputePipelineState:s->joint[rows==4?2:rows-1]];
++        for (unsigned i=0;i<8;i++) [e setBuffer:args[i] offset:0 atIndex:i];
++        [e setBytes:&startTile length:4 atIndex:10];
++        NSUInteger count=suffix && !part?prefix:tiles-startTile;
++        [e dispatchThreadgroups:MTLSizeMake((count+15)/16,1,1) threadsPerThreadgroup:MTLSizeMake(Threads,1,1)];
++        [e endEncoding];
++    }
+     return 1;
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -898,5 +898,9 @@
+ 
++#include "repair_split.inc"
++
++#include "anchor_fence.inc"
++
+ #include "accept.inc"
+ extern int q4_tail_mix(const native_qwen4_tail *,native_qwen4_prefix *,void *);
+-extern int q4_quad_head(native_qwen4_head *,void *,void *const [4],void *const [4],void *const [4],unsigned);
++extern int q4_quad_head(native_qwen4_head *,void *,void *const [4],void *const [4],void *const [4],unsigned,id<MTLCommandBuffer>);
+ 
+@@ -936,6 +940,18 @@
+     if (s->quad_pool.count!=19 || (reuse && cursor!=19)) return 0;
+-    if (!q4_quad_head(b->tail->context,cb,mixed,rot,packed,s->head_rows)) return 0;
++    id<MTLCommandBuffer> mixer=cmd;
++    if(repair_fn){
++        cmd=[q commandBuffer];
++        if(!cmd)return 0;
++        cb=(__bridge void *)cmd;
++    }
++    id<MTLCommandBuffer> first=cmd;
++    if(anchor_fn){
++        cmd=[q commandBuffer];
++        if(!cmd || s->head_rows!=4)return 0;
++    }
++    if (!q4_quad_head(b->tail->context,cb,mixed,rot,packed,s->head_rows,anchor_fn?cmd:nil)) return 0;
++    cb=(__bridge void *)cmd;
+     for (unsigned i=0;i<4;i++)
+         if (!native_qwen4_vocab_encode(b->tail->vocab,cb,packed[i],logits[i],tokens[i])) return 0;
+-    if (!bulk_fence(cmd)) return 0;
++    if (!anchor_fence(s,mixer,first,cmd,hidden,packed,ids,4)) return 0;
+     unsigned keep=0;
+--- a/native_qwen4_embed.m
++++ b/native_qwen4_embed.m
+@@ -195 +195,3 @@
+ }
++
++#include "embed_neon.inc"
+--- a/native_qwen4_head.m
++++ b/native_qwen4_head.m
+@@ -116,2 +116,4 @@
+         NSError *failure=nil;
++        text=[text stringByReplacingOccurrencesOfString:@"uint tid [[thread_position_in_grid]]) {\n    uint tile=tid>>4,lane=tid&15u;" withString:@"constant uint &startTile [[buffer(10)]], uint tid [[thread_position_in_grid]]) {\n    uint tile=startTile+(tid>>4),lane=tid&15u;"];
++        text=[text stringByReplacingOccurrencesOfString:@"device float *,device float *,device float *,uint)" withString:@"device float *,device float *,device float *,constant uint &,uint)"];
+         id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
+@@ -293,3 +295,3 @@
+ int q4_quad_head(native_qwen4_head *s,void *command,void *const inputs[4],
+-                  void *const rotations[4],void *const outputs[4],unsigned rows) {
++                  void *const rotations[4],void *const outputs[4],unsigned rows,id<MTLCommandBuffer> suffix) {
+     if (!s || !command || !inputs || !rotations || !outputs || s->lanes!=16 || !s->four_rows ||
+@@ -330,7 +332,20 @@
+     }
+-    [e setComputePipelineState:s->quad];
+-    for (unsigned i=0;i<10;i++) [e setBuffer:args[i] offset:0 atIndex:i];
++    unsigned startTile=0;
+     NSUInteger tiles=16384u+(248320u-16417u+rows-1)/rows;
+-    [e dispatchThreadgroups:MTLSizeMake((tiles+15)/16,1,1) threadsPerThreadgroup:MTLSizeMake(Threads,1,1)];
+-    [e endEncoding];
++    // First 33 dense rows are computed by prepare. The split falls on a
++    // full 16-tile boundary at packed row 65,569.
++    const unsigned prefix=16384u+49152u/4;
++    for(unsigned part=0;part<(suffix?2u:1u);part++){
++        if(part){
++            e=[suffix computeCommandEncoder];
++            if(!e)return 0;
++            startTile=prefix;
++        }
++        [e setComputePipelineState:s->quad];
++        for (unsigned i=0;i<10;i++) [e setBuffer:args[i] offset:0 atIndex:i];
++        [e setBytes:&startTile length:4 atIndex:10];
++        NSUInteger count=suffix && !part?prefix:tiles-startTile;
++        [e dispatchThreadgroups:MTLSizeMake((count+15)/16,1,1) threadsPerThreadgroup:MTLSizeMake(Threads,1,1)];
++        [e endEncoding];
++    }
+     return 1;
+--- a/native_qwen4_model.m
++++ b/native_qwen4_model.m
+@@ -1366 +1366,6 @@
+ }
++
++extern int q4_embed_neon(native_qwen4_embed *,uint32_t,float *);
++int anchor_embed(native_qwen4_model *m,uint32_t token,float *out){
++    return q4_embed_neon(m->w->prefix.embed,token,out);
++}
+--- a/native_qwen4_vocab.m
++++ b/native_qwen4_vocab.m
+@@ -15,2 +15,3 @@
+ struct native_qwen4_vocab {
++    uint32_t forward[65569];
+     __strong id<MTLComputePipelineState> permute,greedy,adjust,first,last;
+@@ -125,2 +126,4 @@
+             s->inverse=inverse; s->scratch=scratch;
++            const uint32_t *r=inverse.contents;
++            for(unsigned i=0;i<V;i++)if(r[i]<65569)s->forward[r[i]]=i;
+         }
+@@ -1285 +1288,3 @@
+ }
++
++const uint32_t *anchor_ids(native_qwen4_vocab *s){ return s->forward; }

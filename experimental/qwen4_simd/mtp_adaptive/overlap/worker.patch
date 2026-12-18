@@ -1,0 +1,59 @@
+--- a/decode.cpp
++++ b/decode.cpp
+@@ -18,2 +18,6 @@
+ extern "C" int send_verified(uint32_t);
++#include "repair_worker.inc"
++
++#include "anchor.inc"
++
+ int main(int argc,char **argv) {
+@@ -89,2 +93,9 @@
+     const float cutoff=getenv("Q4_STOP_SECOND") ? 0.5f : 0.f;
++    auto hook=symbol<void(*)(RepairFn,void*)>(lib,"set_repair_hook");
++    const bool overlap=!getenv("Q4_DISABLE_OVERLAP");
++    Repair state(draft.get());
++    using AnchorFn=void(*)(void *,unsigned,unsigned,unsigned,unsigned,const uint16_t *);
++    auto set_anchor=symbol<void(*)(AnchorFn,void*)>(lib,"set_anchor_hook");
++    Anchor anchor(draft.get(),model,symbol<int(*)(Model*,uint32_t,float*)>(lib,"anchor_embed"));
++    const bool anticipate=overlap && !getenv("Q4_REPAIR_ONLY");
+     for(unsigned pos=64;pos<191;){
+@@ -99,4 +110,6 @@
+             assert(embed(model,input[i],emb.data()));
++            if(overlap && i)state.embeddings[i]=emb;
+             auto t=Clock::now();
+-            x=draft->step(pos+i,emb,x);
++            if(i || !anchor.consume(pos,input[i],emb,x))
++                x=draft->step(pos+i,emb,x);
+             auto check=draft->final.mix(x);
+@@ -136,2 +149,9 @@
+         assert(draft->keys.size()==pos+n-2);
++        const bool early=overlap && n>=3;
++        if(early){
++            assert(embed(model,input[n-1],state.embeddings[n-1].data()));
++            state.expected=pos;state.width=n;state.ready=false;
++            hook(&Repair::prepare,&state);
++            if(anticipate)set_anchor(&Anchor::predict,&anchor);
++        }
+         auto t0=Clock::now();
+@@ -143,2 +163,7 @@
+         }
++        if(early){
++            if(anticipate)set_anchor(nullptr,nullptr);
++            hook(nullptr,nullptr);
++            assert(state.ready);
++        }
+         verify+=elapsed(t0);
+@@ -150,3 +175,8 @@
+         t0=Clock::now();
+-        if(draft && n>1){
++        if(early){
++            // Retain only KV rows whose draft inputs the verifier accepted.
++            // h for the next proposal must come from the final committed row.
++            draft->truncate(pos+keep-1);
++            for(unsigned j=0;j<8192;j++)h[j]=mtp::unpack(raw[(keep-1)*8192+j]);
++        }else if(draft && n>1){
+             // The first proposed row has the exact target feature. Replace
+@@ -173,2 +203,3 @@
+     fprintf(stderr,"q4served %u %u %u\n",rounds,accepted,offered);
++    if(draft && getenv("Q4_CHECK_HISTORY"))check_history(*draft);
+     assert(close_model(model));

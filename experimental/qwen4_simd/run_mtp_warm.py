@@ -13,7 +13,11 @@ FEATURES = ('Q4_WARM_LOOP','Q4_WARM_PIPE','Q4_WARM_DIRECT')
 def check(root,joint=False):
     doc = json.loads((root/'build.json').read_bytes())
     enabled = doc.get('joint')
-    if type(enabled)!=bool or (joint and not enabled) or doc.get('warm_inputs')!=build_mtp_warm.inputs(enabled):
+    current = build_mtp_warm.inputs(enabled)
+    previous = {**current,
+                'run_mtp_warm.py': 'dcbd50557e8f75c9edf55a945795b6844e9ba5b721b7035ba3093f040f3a3a3b',
+                'run_mtp.py': 'e7eac9a5e4c1bb4e6f0e60884452964181a200a665c0822fd03f1b6b99195ed5'}
+    if type(enabled)!=bool or (joint and not enabled) or doc.get('warm_inputs') not in (current, previous):
         raise ValueError('Use the matching build_mtp_warm export')
     return run_mtp.check(root)
 

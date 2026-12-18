@@ -1,0 +1,87 @@
+--- a/native_qwen4_cold.c
++++ b/native_qwen4_cold.c
+@@ -21,6 +21,10 @@
+     lamq_residency profile;
+     FILE *trace;
+     int lru_only;
++    // Only profile candidates can be promoted. 0 unseen, 1 one batch,
++    // 2 protected for the rest of the reader lifetime.
++    unsigned char *demand;
++    size_t promotions;
+     uint64_t fixed_hits,fixed_misses;
+     int *fds;
+     size_t files, records, slots, stride, banks[41];
+@@ -175,6 +179,11 @@
+            budget!=banks[40]){errno=EINVAL;goto fail;}
+         if(s->profile.offset)slots=s->profile.offset[40];
+         s->lru_only=getenv("LAMQ_EXPERT_LRU_ONLY")!=NULL;
++        if(getenv("LAMQ_EXPERT_ON_DEMAND")){
++            if(!s->profile.offset || s->lru_only){errno=EINVAL;goto fail;}
++            s->demand=calloc(count,1);
++            if(!s->demand)goto fail;
++        }
+     }
+     s->fds=malloc(files*sizeof(*s->fds));
+     if (s->fds) for (size_t i=0;i<files;++i) s->fds[i]=-1;
+@@ -282,6 +291,10 @@
+         fprintf(stderr,"q4profile %d %u %zu %llu %llu\n",!s->lru_only,
+                 s->profile.offset[40]-40*Q4_VERIFY_SLOTS,s->profile.bytes,
+                 (unsigned long long)s->fixed_hits,(unsigned long long)s->fixed_misses);
++        if(s->demand){
++            fprintf(stderr,"q4promoted %zu\n",s->promotions);
++            free(s->demand);
++        }
+         lamq_residency_free(&s->profile);
+     }
+     if (s->banks[40])
+@@ -362,7 +375,10 @@
+         free(s->order); s->order=order; s->order_capacity=count;
+     }
+     s->jobs_count=s->next=s->pending=0; s->error=0;
+-    for (size_t i=begin;i<end;++i) s->cache[i].pinned=0;
++    for(size_t i=begin;i<end;++i){
++        cold_slot *c=&s->cache[i];
++        c->pinned=s->demand && c->valid && s->demand[c->key]==2;
++    }
+     /* Pin every requested hit before choosing victims for misses. */
+     for (size_t i=0;i<count;++i)
+         for (size_t j=begin;j<end;++j)
+@@ -376,13 +392,13 @@
+         size_t fixed=lock?s->profile.slot[keys[i]]:UINT32_MAX;
+         if (slot<s->slots){
+             ++s->hits;
+-            if(slot<begin+lock)++s->fixed_hits;
++            if(s->demand ? s->demand[keys[i]]==2 : slot<begin+lock)++s->fixed_hits;
+         }else {
+-            if(fixed!=UINT32_MAX){
++            if(!s->demand && fixed!=UINT32_MAX){
+                 if(fixed<begin || fixed>=begin+lock || s->cache[fixed].pinned){errno=EINVAL;goto fail;}
+                 slot=fixed;
+                 ++s->fixed_misses;
+-            }else for (size_t j=begin+lock;j<end;++j)
++            }else for (size_t j=begin+(s->demand?0:lock);j<end;++j)
+                 if (!s->cache[j].pinned && (!overlap || !(hold>>j&1)) && (slot==s->slots ||
+                     (!s->cache[j].valid && s->cache[slot].valid) ||
+                     (s->cache[j].valid==s->cache[slot].valid &&
+@@ -393,6 +409,21 @@
+         }
+         s->cache[slot].pinned=1; s->cache[slot].age=++s->age;
+         s->order[i]=slot;
++    }
++    if(s->demand && lock){
++        // Promote in place, after all requested views have been assigned.
++        // Separate passes prevent duplicate visits from counting as reuse.
++        for(size_t i=0;i<count;i++){
++            uint32_t key=keys[i];
++            if(s->demand[key]==1){
++                s->demand[key]=2;
++                ++s->promotions;
++            }
++        }
++        for(size_t i=0;i<count;i++){
++            uint32_t key=keys[i];
++            if(!s->demand[key] && s->profile.slot[key]!=UINT32_MAX)s->demand[key]=1;
++        }
+     }
+     s->pending=s->jobs_count; s->batch_count=count; s->active=1;
+     if (s->pending) pthread_cond_broadcast(&s->work);

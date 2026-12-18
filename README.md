@@ -71,6 +71,7 @@ separate validation.
 | Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB | [Download](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB) | [Experimental Qwen4 decoder](experimental/qwen4_simd/README.md) |
 
 The native Qwen4 decoder supports [stock and fast routing](experimental/qwen4_simd/README.md#router-selection).
+For guarded speculative requests, see [MTP expert caching and verification width](experimental/qwen4_simd/README.md#expert-policies-and-verification-width).
 Stock is the default. Use `--router-mode fast` to opt into different expert
 selection, which can change the output.
 

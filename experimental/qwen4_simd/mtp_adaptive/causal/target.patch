@@ -1,0 +1,92 @@
+--- a/native_qwen4_attn_block.c
++++ b/native_qwen4_attn_block.c
+@@ -95,4 +95,5 @@
+     } else if (!q4_dense_loop(t->dense,cmd,t->pack->inputs,width,w->rotated,w->raw)) return 0;
+     if(out && !q4_parallel_project(s->post,cmd,rot,p,x,w->rotated,w->raw,out,width,1))return 0;
++    if (p->m==512)return 1;
+     if (lm5) { ++w->dispatches; w->positions+=width; }
+     else if(p->format==NATIVE_QWEN4_SHARED_RTR3 || p->format==NATIVE_QWEN4_SHARED_RTR4){++w->rtr;w->rtr_rows+=width;}
+@@ -150,5 +151,17 @@
+     // Each cache reservation and the GDN state update still happen in order.
+     // Complete the recurrent operation before reusing any K, V or bridge input.
+-    if(!s->full && z && qkv && share){
++    if(q && share && v->k_proj.m==512 && v->v_proj.m==512 &&
++       v->k_proj.n==2048 && v->v_proj.n==2048 &&
++       v->k_proj.lora_rank==16 && v->v_proj.lora_rank==16 &&
++       (v->k_proj.format==NATIVE_QWEN4_SHARED_LM6 || v->k_proj.format==NATIVE_QWEN4_SHARED_LM8) &&
++       (v->v_proj.format==NATIVE_QWEN4_SHARED_LM6 || v->v_proj.format==NATIVE_QWEN4_SHARED_LM8)){
++        extern int causal_rows(native_qwen4_prefix *,void *,unsigned,unsigned,unsigned,
++                                const native_qwen4_full_io *,q4_group *,int);
++        // K lives in the future attention output. V reuses its own
++        // rotation buffer only after the dense pass has consumed it.
++        if(!q4_wide_project(s,cmd,1,&v->k_proj,w->x,w->core,width,w) ||
++           !q4_wide_project(s,cmd,2,&v->v_proj,w->x,w->rotated,width,w))return -1;
++        if(!causal_rows(p,cmd,layer,first,width,s->full,w,1))return -1;
++    }else if(!s->full && z && qkv && share){
+         extern int temporal_encode(native_qwen4_prefix *,native_qwen4_attn_block *,void *,unsigned,unsigned,q4_group *);
+         if(!temporal_encode(p,s,cmd,first,width,w))return -1;
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -1261,4 +1261,6 @@
+     extern void q4_shared_counts(unsigned),q4_route_counts(unsigned);
+     extern void temporal_count(unsigned);
++    extern void causal_count(unsigned);
++    causal_count(s->position);
+     temporal_count(s->position);
+     q4_shared_counts(s->position);
+--- a/native_qwen4_full_attention.m
++++ b/native_qwen4_full_attention.m
+@@ -67,2 +67,4 @@
+     return 1;
+ }
++
++#include "causal.inc"
+--- a/native_qwen4_shared_dense.m
++++ b/native_qwen4_shared_dense.m
+@@ -55,4 +55,7 @@
+         }
+         BOOL rtr=(formats==64 || (formats==32 && columns==2048)) && rows>512 && !strncmp(source,"// qwen4_attn_v1 ",17);
++        BOOL kv=columns==2048 && rows==512 && !strncmp(source,"// qwen4_attn_v1 ",17);
++        if(kv && formats==1024)text=[text stringByAppendingString:@CAUSAL_1024];
++        if(kv && formats==2048)text=[text stringByAppendingString:@CAUSAL_2048];
+         if(rtr){
+             text=[text stringByAppendingFormat:@"\n#define RTR_N %uu\n",columns];
+@@ -75,5 +78,5 @@
+         }
+         id<MTLComputePipelineState> loop=nil,prompt=nil;
+-        if (!strncmp(source,"// qwen4_attn_v1 ",17) && rows>512 &&
++        if (!strncmp(source,"// qwen4_attn_v1 ",17) && (rows>512 || kv) &&
+             (formats==1024 || formats==2048 || rtr)) {
+             id<MTLFunction> batch=[lib newFunctionWithName:@"q4_dense_loop"];
+--- a/project.inc
++++ b/project.inc
+@@ -16,5 +16,5 @@
+        p->lora_rank!=(out?16u:0u))return 0;
+     const uint32_t n=p->n,m=p->m;
+-    if(!((n==2048 && (m==4096 || m==8192)) || (n==4096 && m==2048)))return 0;
++    if(!((n==2048 && (m==512 || m==4096 || m==8192)) || (n==4096 && m==2048)))return 0;
+     id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
+     id<MTLDevice> dev=s->a.device;
+@@ -30,5 +30,7 @@
+             ptr[count]=rx[i];len[count++]=2*n;
+             ptr[count]=base[i];len[count++]=4*m;
+-            if(out){ptr[count]=out[i];len[count++]=2*m;}
++            // For V only, reuse rotation scratch after the dense pass.
++            // The rotation binding covers more bytes than the V result.
++            if(out && !(m==512 && out==rx)){ptr[count]=out[i];len[count++]=2*m;}
+         }
+         uint64_t gpu[36]={0},host[36]={0};
+@@ -52,5 +54,5 @@
+ #define BIND(obj,idx) [e setBuffer:(__bridge id<MTLBuffer>)(obj) offset:0 atIndex:idx]
+     if(!finish){
+-        ++pre_groups; pre_rows+=width;
++        if(m!=512){++pre_groups; pre_rows+=width;}
+         const uint32_t group=0x100;
+         [e setComputePipelineState:rotate];
+@@ -72,5 +74,5 @@
+         }
+     }else{
+-        ++post_groups; post_rows+=width;
++        if(m!=512){++post_groups; post_rows+=width;}
+         const uint32_t scaled=0;
+         [e setComputePipelineState:s->b];

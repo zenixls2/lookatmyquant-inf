@@ -1,0 +1,195 @@
+#include <metal_stdlib>
+using namespace metal;
+#define Q4_PAIR_COLUMNS 2048
+struct Q4Pair { uint format, code, scale, first, second, third, fourth; };
+
+template<uint Bits>
+inline uint q4_value(uint lo,uint hi,uint extra,uint i) {
+    uint bit=(15-i)*Bits;
+    uint offset=bit&31u;
+    uint value=(bit<32 ? lo : hi)>>offset;
+    if (offset>20) value|=(bit<32 ? hi : extra)<<(32-offset);
+    return value&4095u;
+}
+
+inline float q4_sum(float s) {
+    s+=simd_shuffle_xor(s,8);
+    s+=simd_shuffle_xor(s,4);
+    s+=simd_shuffle_xor(s,2);
+    s+=simd_shuffle_xor(s,1);
+    return s;
+}
+
+template<uint Bits>
+inline void octet(device const uint *codes,device const half *scales,
+                  threadgroup const half *lut,uint row,uint lane,
+                  device const half4 *input, device float *output, Q4Pair p) {
+    constexpr uint columns=Q4_PAIR_COLUMNS, words=columns*Bits/32;
+    constexpr uint rows=columns==2048?1024:2048;
+    const uint pairs[]={p.first,p.second,p.third,p.fourth};
+    uint job[8];
+    #pragma unroll
+    for(uint t=0;t<8;t++)job[t]=(pairs[t/2]>>(16*(t%2)))&65535;
+    float sums[8][4]={};
+    for(uint c=lane;c<columns/16;c+=16) {
+        half4 decoded[4][4];
+        uint base=(columns-16*(c+1))*Bits;
+        uint word=base>>5;
+        #pragma unroll
+        for(uint r=0;r<4;r++) {
+            device const uint *src=codes+(row+r)*words+word;
+            uint lo=src[0],hi=word+1<words?src[1]:0;
+            uint extra=Bits>2 && word+2<words?src[2]:0;
+            if(Bits==3 && (base&16)){
+                lo=(lo>>16)|(hi<<16);
+                hi=(hi>>16)|(extra<<16);
+            }
+
+            #pragma unroll
+            for(uint j=0;j<4;j++){
+                uint k=j*4;
+                decoded[r][j]=half4(lut[q4_value<Bits>(lo,hi,extra,k)],
+                              lut[q4_value<Bits>(lo,hi,extra,k+1)],
+                              lut[q4_value<Bits>(lo,hi,extra,k+2)],
+                              lut[q4_value<Bits>(lo,hi,extra,k+3)]);
+            }
+        }
+        #pragma unroll
+        for(uint t=0;t<8;t++){
+            half a[4]={};
+            #pragma unroll
+            for(uint j=0;j<4;j++){
+                half4 x=input[(job[t]/8)*(columns/4)+c*4+j];
+                #pragma unroll
+                for(uint r=0;r<4;r++){
+                    half4 d=decoded[r][j];
+                    if(Bits==4)a[r]+=dot(d,x);
+                    else{
+                        a[r]+=dot(d.xy,x.xy);
+                        a[r]+=dot(d.zw,x.zw);
+                    }
+                }
+            }
+            #pragma unroll
+            for(uint r=0;r<4;r++)sums[t][r]+=float(a[r]);
+        }
+    }
+    #pragma unroll
+    for(uint r=0;r<4;r++){
+        float scale=float(scales[row+r]);
+        #pragma unroll
+        for(uint t=0;t<8;t++){
+            float y=q4_sum(sums[t][r]);
+            if(lane==0)output[job[t]*rows+row+r]=y*scale;
+        }
+    }
+}
+kernel void qwen4_prompt_pairs(
+    device const uint *slab [[buffer(0)]],
+    device const half4 *two [[buffer(1)]],
+    device const half4 *three [[buffer(2)]],
+    device const half4 *four [[buffer(3)]],
+    constant const Q4Pair *packets [[buffer(4)]],
+    device const half4 *input [[buffer(5)]],
+    device float *output [[buffer(6)]],
+    uint g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint columns=Q4_PAIR_COLUMNS, rows=columns==2048?1024:2048;
+    const Q4Pair p=packets[g/(rows/64)];
+    threadgroup half4 table[1024];
+    for (uint i=tid;i<1024;i+=256) {
+        if (columns==512 && p.format==6) table[i]=four[i];
+        else {
+            device const half4 *src=p.format==4?two:three;
+            table[i]=half4(src[2*i].yw,src[2*i+1].yw);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const half *lut=(threadgroup const half *)table;
+
+    uint row=(g%(rows/64))*64+(tid/16)*4;
+    device const uint *codes=slab+p.code;
+    device const half *scales=(device const half *)slab+p.scale;
+#define Q4_OCT(B) octet<B>(codes,scales,lut,row,tid%16,input,output,p)
+    if(p.format==4)Q4_OCT(2);
+    else if(p.format==5)Q4_OCT(3);
+    else if(columns==512)Q4_OCT(4);
+}
+// W[16,K] x X[K,8]. Two SIMD groups split K, four pairs cover 64 rows.
+// The low index of a coefficient pair is later in the reversed bitstream.
+template<uint B>
+inline half2 read_pair(device const uint *w, uint k, threadgroup const half *lut) {
+    constexpr uint K=Q4_PAIR_COLUMNS, words=K*B/32;
+    uint bit=(K-2-k)*B, word=bit>>5, off=bit&31;
+    uint data=w[word]>>off;
+    if(off>20-B && word+1<words)data|=w[word+1]<<(32-off);
+    return half2(lut[(data>>B)&4095],lut[data&4095]);
+}
+template<uint B>
+inline void mma_oct(device const uint *codes,device const half *scales,
+                    threadgroup const half *lut,threadgroup float4 *partial,
+                    uint base,uint tid,device const half *x,device float *out,Q4Pair p) {
+    constexpr uint K=Q4_PAIR_COLUMNS, words=K*B/32, rows=K==2048?1024:2048;
+    uint lane=tid&31, split=(tid>>5)&1;
+    uint r=((lane>>2)&4)+((lane>>1)&3), c=((lane&8)>>1)+2*(lane&1);
+    uint row=base+(tid>>6)*16+r;
+    uint ids[]={p.first,p.second,p.third,p.fourth};
+    uint pair=ids[c/2], a=pair&65535, b=pair>>16;
+    device const half *u=x+(K==2048?a/8:a)*K;
+    device const half *v=x+(K==2048?b/8:b)*K;
+    simdgroup_float8x8 low(0.0f), high(0.0f);
+    for(uint block=split*32;block<K;block+=64){
+        #pragma unroll
+        for(uint j=0;j<32;j+=8){
+            uint k=block+j;
+            half2 w0=read_pair<B>(codes+row*words,k+c,lut);
+            half2 w1=read_pair<B>(codes+(row+8)*words,k+c,lut);
+            simdgroup_half8x8 lhs,rhs,act;
+            lhs.thread_elements()[0]=w0.x;lhs.thread_elements()[1]=w0.y;
+            rhs.thread_elements()[0]=w1.x;rhs.thread_elements()[1]=w1.y;
+            act.thread_elements()[0]=u[k+r];act.thread_elements()[1]=v[k+r];
+            simdgroup_multiply_accumulate(low,lhs,act,low);
+            simdgroup_multiply_accumulate(high,rhs,act,high);
+        }
+    }
+    float4 y=float4(low.thread_elements()[0],low.thread_elements()[1],
+                    high.thread_elements()[0],high.thread_elements()[1]);
+    uint idx=(tid>>6)*32+lane;
+    if(split)partial[idx]=y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(!split){
+        y+=partial[idx];
+        y.xy*=float(scales[row]);y.zw*=float(scales[row+8]);
+        out[a*rows+row]=y.x;out[b*rows+row]=y.y;
+        out[a*rows+row+8]=y.z;out[b*rows+row+8]=y.w;
+    }
+}
+kernel void oct_matrix(
+    device const uint *slab [[buffer(0)]],
+    device const half4 *two [[buffer(1)]],
+    device const half4 *three [[buffer(2)]],
+    device const half4 *four [[buffer(3)]],
+    constant const Q4Pair *packets [[buffer(4)]],
+    device const half4 *input [[buffer(5)]],
+    device float *output [[buffer(6)]],
+    uint g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint columns=Q4_PAIR_COLUMNS, rows=columns==2048?1024:2048;
+    const Q4Pair p=packets[g/(rows/64)];
+    threadgroup half4 table[1024];
+    for (uint i=tid;i<1024;i+=256) {
+        if (columns==512 && p.format==6) table[i]=four[i];
+        else {
+            device const half4 *src=p.format==4?two:three;
+            table[i]=half4(src[2*i].yw,src[2*i+1].yw);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const half *lut=(threadgroup const half *)table;
+
+
+    threadgroup float4 partial[128];
+    uint base=(g%(rows/64))*64;
+#define Q4_MAT(B) mma_oct<B>(slab+p.code,(device const half *)slab+p.scale,lut,partial,base,tid,(device const half *)input,output,p)
+    if(p.format==4) Q4_MAT(2);
+    else if(p.format==5) Q4_MAT(3);
+    else if(columns==512) Q4_MAT(4);
+}

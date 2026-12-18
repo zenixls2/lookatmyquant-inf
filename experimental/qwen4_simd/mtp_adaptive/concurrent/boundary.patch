@@ -1,0 +1,115 @@
+--- a/native_qwen4_attn_block.h
++++ b/native_qwen4_attn_block.h
+@@ -53,4 +53,5 @@
+     unsigned prompt_hc,tiles3,tiles4,use3,hc_blocks,warm_loop,pipelined;
+     unsigned dispatches,positions,tiles,tokens,rtr,rtr_rows;
++    unsigned boundary_tiles,boundary_rows;
+ } q4_group;
+ // 0 means the existing scalar prefix should be used. Failure after any
+--- a/native_qwen4_attn_block.c
++++ b/native_qwen4_attn_block.c
+@@ -97,5 +97,9 @@
+     if (lm5) { ++w->dispatches; w->positions+=width; }
+     else if(p->format==NATIVE_QWEN4_SHARED_RTR4){++w->rtr;w->rtr_rows+=width;}
+-    else { ++w->tiles; w->tokens+=width; }
++    // Keep the interior tile count comparable with older adaptive exports.
++    else if (s->layer==1 || s->layer==39) {
++        ++w->boundary_tiles;
++        w->boundary_rows+=width;
++    } else { ++w->tiles; w->tokens+=width; }
+     return 1;
+ }
+@@ -105,5 +109,6 @@
+         unsigned first,unsigned width,q4_group *w) {
+     if (!p || !cmd || !w || !width || width>8 || first>2048-width || layer>=40) return -1;
+-    if (layer<2 || layer==39 || width==1) return 0;
++    if (!layer || width==1) return 0;
++    if ((layer==1 || layer==39) && (width>4 || w->warm_loop)) return 0;
+     const native_qwen4_prefix_layer *l=p->layers+layer;
+     if (l->input!=input || l->output!=output || l->mixer!=mixer) return 0;
+@@ -122,6 +127,7 @@
+     const int share=verify || (w->prompt_hc && (width==7 || width==8));
+     if (!share && !(q || o || z || qkv)) return 0;
+-    if (share && !prompt_mix(&s->attn,cmd,layer,0,w,width)) return -1;
+-    // No embedding lookup or PLE on these layers. Each preceding residual
++    // Layer one already produced each x row while advancing PLE history.
++    if (layer!=1 && share && !prompt_mix(&s->attn,cmd,layer,0,w,width)) return -1;
++    // Each preceding residual
+     // and the attention mixer use private per-position carry buffers.
+     for (unsigned i=0;i<width;i++) {
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -393,4 +393,6 @@
+ // Two sets of router outputs. Shared output and projection metadata
+ // stay single-buffered because only the current group consumes them.
++#include "ple_rows.inc"
++
+ static int bulk_prefix(native_qwen4_decode *s,void *cb,const uint32_t *tokens,
+     unsigned first,unsigned width,unsigned layer,bulk_carry *state,bulk_inputs *r,
+@@ -406,10 +408,13 @@
+         w->result[i]=r[i].x;
+     }
+-    if (w->use3==2 && width==2 && layer>=2 && layer<39) {
++    if (w->use3==2 && width==2 && layer>=1) {
+         w->hyper[2]=state[2].hyper; w->inj[2]=state[2].inj;
+         w->moe[2]=state[2].out; w->result[2]=r[2].x;
+     }
++    if (layer==1 && width>1 && (!s->picks || first ||
++        !ple_rows(d,cb,s->position,tokens,width,w))) return 0;
+     int grouped=q4_group_prefix(d->prefix,cb,layer,s->position+first,width,w);
+-    if (grouped<0) return 0;
++    if (grouped<0 || (!grouped && s->picks && width>1 &&
++        (layer==1 || layer==39))) return 0;
+     if (grouped){
+         extern int q4_route_batch(native_qwen4_router *,void *,unsigned,void *,void **,void **,void **);
+@@ -437,5 +442,11 @@
+ 
+ extern int q4_ple_start(void *,void *,unsigned,unsigned);
+-extern int q4_ple_record(void *,unsigned,unsigned);
++// Both resident and staged experts arrive here with all layer-zero
++// outputs encoded. Start one rollback transaction for the whole group.
++static int begin_ple_group(native_qwen4_decode *s,void *cb,const uint32_t *tokens,
++        unsigned n,bulk_carry *state,bulk_inputs *in,native_qwen4_router *router) {
++    return q4_ple_start(s->b.ple,cb,s->position,n) &&
++        bulk_prefix(s,cb,tokens,0,n,1,state,in,router);
++}
+ // One owner. The event is after all encoders, including the next router.
+ // Only the following layer's distinct bank may be pinned at the signal.
+@@ -651,11 +662,5 @@
+     }
+     if(layer)return layer==39 || bulk_prefix(s,cb,tokens,0,n,layer+1,state,in,router);
+-    if(!q4_ple_start(d->ple,cb,s->position,n))return 0;
+-    for(unsigned i=0;i<n;i++){
+-        in[i].work=in[0].work;
+-        if(!bulk_prefix(s,cb,tokens,i,1,1,state+i,in+i,router) ||
+-           !q4_ple_record(d->ple,s->position+i,i))return 0;
+-    }
+-    return 1;
++    return begin_ple_group(s,cb,tokens,n,state,in,router);
+ }
+ 
+@@ -831,10 +836,6 @@
+         }
+         if (encoded && batch && layer==0) {
+-            encoded=!first && width==n && q4_ple_start(d->ple,cb,s->position,n);
+-            for (unsigned i=0;encoded && i<n;i++) {
+-                inputs[0][i].work=inputs[0][0].work;
+-                encoded=bulk_prefix(s,cb,tokens,i,1,1,state+i,inputs[0]+i,router) &&
+-                        q4_ple_record(d->ple,s->position+i,i);
+-            }
++            encoded=!first && width==n &&
++                begin_ple_group(s,cb,tokens,n,state,inputs[0],router);
+         } else if (encoded && s->picks && layer>=(batch?1:2) && layer<39)
+             encoded=!first && n==width && bulk_prefix(s,cb,tokens,0,n,layer+1,state,inputs[0],router);
+@@ -1178,7 +1179,9 @@
+         fprintf(stderr,"q4six %s %u %u\n",getenv("Q4_PROMPT_TILES")?"F":"A",s->position,work.hc_blocks);
+         fprintf(stderr,"q4hc3 %u %u\n",s->position,work.hc_blocks);
+-        if(n==4 && work.tiles4!=74)return 0;
++        if (work.boundary_tiles!=2 || work.boundary_rows!=2*n) return 0;
++        fprintf(stderr,"q4boundary %u %u %u\n",s->position,work.boundary_tiles,work.boundary_rows);
++        if(n==4 && work.tiles4!=77)return 0;
+         if(n==4)fprintf(stderr,"q4four %u %u\n",s->position,work.tiles4);
+-        if (work.hc_blocks!=(work.use3?74u:0u)) return 0;
++        if (work.hc_blocks!=(work.use3?77u:0u)) return 0;
+         unsigned keep=q4_accept(s,carry,tokens,n);
+         if (!keep || keep>n || !q4_checkpoint(s->b.ple,s->position+keep,keep-1,1) ||

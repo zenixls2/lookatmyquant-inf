@@ -1,0 +1,149 @@
+--- a/native_qwen4_project.m
++++ b/native_qwen4_project.m
+@@ -1,5 +1,6 @@
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
++#include "aot.h"
+ #include "native_qwen4_project.h"
+ #include "lamq_metal.h"
+ #include <stdio.h>
+@@ -9,7 +10,7 @@
+ #endif
+ 
+ struct native_qwen4_project {
+-    __strong id<MTLComputePipelineState> pipeline;
++    __strong id<MTLComputePipelineState> pipeline, variants[8];
+     unsigned columns, formats;
+ };
+ 
+@@ -25,33 +26,34 @@
+             if (error && error_bytes) snprintf(error,error_bytes,"invalid projection descriptor");
+             return NULL;
+         }
+-        NSString *text=[NSString stringWithUTF8String:source];
+-        if (!text) return NULL;
+-        NSError *failure=nil;
+-        MTLCompileOptions *options=lamq_safe_options(NO);
+-        id<MTLLibrary> library=[(__bridge id<MTLDevice>)device
+-            newLibraryWithSource:text options:options error:&failure];
+-        id<MTLFunction> function=[library newFunctionWithName:@"qwen4_project"];
+-        id<MTLComputePipelineState> pipeline=function?
+-            [(__bridge id<MTLDevice>)device newComputePipelineStateWithFunction:function error:&failure]:nil;
+-        if (!pipeline || pipeline.threadExecutionWidth!=32 ||
+-            pipeline.maxTotalThreadsPerThreadgroup<256) {
+-            if (error && error_bytes)
+-                snprintf(error,error_bytes,"%s",failure.localizedDescription.UTF8String?:"unsupported pipeline");
+-            return NULL;
++        id<MTLDevice> dev=(__bridge id<MTLDevice>)device;
++        unsigned expected=columns==512?Q4_DN_MASK:Q4_GU_MASK;
++        if(formats!=expected)return NULL;
++        native_qwen4_project *p=calloc(1,sizeof(*p));
++        if(!p)return NULL;
++        p->columns=columns;
++        p->formats=formats;
++        unsigned reachable=columns==512?Q4_DN_KEYS:Q4_GU_KEYS;
++        for(unsigned key=1;key<8;key++)if(reachable&(1u<<key)){
++            NSError *failure=nil;
++            id<MTLLibrary> lib=q4_precompiled(dev,source,key<<4,&failure);
++            LamqKernel k={@"qwen4_project",256,32};
++            p->variants[key]=lamq_pipeline(dev,lib,k,&failure);
++            if(!p->variants[key]){
++                if(error && error_bytes)snprintf(error,error_bytes,"%s",
++                    failure.localizedDescription.UTF8String?:"projection plan mismatch");
++                native_qwen4_project_destroy(p);
++                return NULL;
++            }
+         }
+-        native_qwen4_project *p=calloc(1,sizeof(*p));
+-        if (p) {
+-            p->pipeline=pipeline;
+-            p->columns=columns;
+-            p->formats=formats;
+-        }
++        p->pipeline=p->variants[formats>>4];
+         return p;
+     }
+ }
+ 
+ void native_qwen4_project_destroy(native_qwen4_project *p) {
+     if (!p) return;
++    for(unsigned i=1;i<8;i++)p->variants[i]=nil;
+     p->pipeline=nil;
+     free(p);
+ }
+@@ -61,7 +63,7 @@
+ }
+ 
+ static int valid_buffers(native_qwen4_project *p, id<MTLBuffer> const b[15],
+-    id<MTLBuffer> out, unsigned groups) {
++    id<MTLBuffer> out, unsigned groups, unsigned *mask) {
+     const uint32_t *meta=shared_words(b[14]), *ids=shared_words(b[13]);
+     const uint32_t *fid=shared_words(b[3]), *codes=shared_words(b[4]), *scales=shared_words(b[5]);
+     if (!meta || !ids || !fid || !codes || !scales) return 0;
+@@ -90,6 +92,7 @@
+         if (e>=b[3].length/4 || e>=b[4].length/4 || e>=b[5].length/4) return 0;
+         unsigned f=fid[e];
+         if (f>=sizeof(rate)/sizeof(*rate) || !(p->formats & (1u<<f))) return 0;
++        *mask|=1u<<f;
+         size_t words=rows*p->columns*rate[f]/128;
+         if (codes[e]+words>b[1].length/4 || scales[e]+rows>b[2].length/2) return 0;
+     }
+@@ -110,10 +113,12 @@
+         b[i]=(__bridge id<MTLBuffer>)inputs[i];
+         if (!b[i] || b[i]==out || b[i].device!=device || b[i].length<minimum[i]) return 0;
+     }
+-    if (!valid_buffers(p,b,out,groups)) return 0;
++    unsigned mask=0;
++    if (!valid_buffers(p,b,out,groups,&mask)) return 0;
++    id<MTLComputePipelineState> selected=p->variants[mask>>4]?:p->pipeline;
+     id<MTLComputeCommandEncoder> encoder=[cb computeCommandEncoder];
+     if (!encoder) return 0;
+-    [encoder setComputePipelineState:p->pipeline];
++    [encoder setComputePipelineState:selected];
+     for (unsigned i=0;i<15;++i)
+         [encoder setBuffer:b[i] offset:0 atIndex:i];
+     [encoder setBuffer:out offset:0 atIndex:15];
+--- a/native_qwen4_shared_dense.m
++++ b/native_qwen4_shared_dense.m
+@@ -1,5 +1,6 @@
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
++#include "aot.h"
+ #include "native_qwen4_shared_dense.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -48,13 +49,8 @@
+             return NULL;
+         }
+         id<MTLDevice> dev=(__bridge id<MTLDevice>)device;
+-        MTLCompileOptions *opts=lamq_safe_options(YES);
+-        if (!opts) {
+-            if (error && error_bytes) snprintf(error,error_bytes,"Metal 3.1 required");
+-            return NULL;
+-        }
+         NSError *failure=nil;
+-        id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opts error:&failure];
++        id<MTLLibrary> lib=q4_precompiled(dev,source,0,&failure);
+         id<MTLFunction> fn=[lib newFunctionWithName:@"qwen4_shared"];
+         id<MTLComputePipelineState> pipeline=fn ?
+             [dev newComputePipelineStateWithFunction:fn error:&failure] : nil;
+--- a/native_qwen4_moe_init.m
++++ b/native_qwen4_moe_init.m
+@@ -1,5 +1,6 @@
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
++#include "aot.h"
+ #include "native_qwen4_moe_init.h"
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -102,8 +103,8 @@
+         if (!data.length || memchr(data.bytes,0,data.length)) return 0;
+         NSString *text=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+         const char *src=text.UTF8String;
+-        if (!src || (!i && ![text hasPrefix:@"// qwen4_project_v1 2048 48\n"]) ||
+-            (i==1 && ![text hasPrefix:@"// qwen4_project_v1 512 112\n"])) return 0;
++        if (!src || (!i && ![text hasPrefix:Q4_GU_HEADER]) ||
++            (i==1 && ![text hasPrefix:Q4_DN_HEADER])) return 0;
+         if (err && n) snprintf(err,n,"failed to compile %s",files[i]);
+         void *p=NULL;
+         switch (i) {

@@ -28,7 +28,10 @@ def check(root):
     data = json.loads((root/'build.json').read_bytes())
     model = Path(data['model'])
     bundle = root/ARM
-    if (inputs() != data['inputs'] or digest(model/'tokenizer.json') != TOKENIZER
+    current = inputs()
+    # The standalone main is excluded from the MTP dynamic library.
+    previous = {**current, 'inputs.json': 'd87cd8a08e8f8291653963b6b0733857ff716966107527ded45e077e79e9a51d'}
+    if (data['inputs'] not in (current, previous) or digest(model/'tokenizer.json') != TOKENIZER
             or digest(root/'stream') != data['stream']
             or inventory(bundle) != data['variants'][ARM]['files']):
         raise ValueError('Changed MTP recipe, tokenizer or executable')

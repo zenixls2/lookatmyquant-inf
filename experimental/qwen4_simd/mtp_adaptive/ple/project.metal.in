@@ -1,0 +1,66 @@
+kernel void ple_rows_@width(device const uchar *packed [[buffer(0)]],
+                              device const float *lut [[buffer(1)]],
+@rows
+    device const half *rot@i [[buffer(@rot)]], device bfloat *key@i [[buffer(@key)]], device bfloat *value@i [[buffer(@value)]],
+@end
+    constant uint &evolved [[buffer(14)]], uint tid [[thread_position_in_grid]]) {
+    uint dst=tid/16, sub=tid%16;
+    bool kv=dst<8192;
+@rows
+    device const half4 *x@i=(device const half4 *)(rot@i+(kv ? 0 : 2048));
+    float4 acc@i=0;
+    float v@i=0;
+@end
+    for (uint c=sub;c<128;c+=16) {
+        uint lo=0, hi=0;
+        if (kv) {
+            // Reverse RTR2 stream: a 12-bit window per column, with
+            // zero extension at the high end of each 128-word row.
+            device const uint *p=(device const uint *)packed+dst*128+127-c;
+            lo=p[0];
+            if (c) hi=p[1];
+        }
+@rows
+        half hs@i=0;
+@end
+        #pragma unroll
+        for (uint j=0;j<4;++j) {
+            half4 w;
+            #pragma unroll
+            for (uint k=0;k<4;++k) {
+                uint i=4*j+k;
+                if (kv) {
+                    uint shift=30-2*i;
+                    uint state=lo>>shift;
+                    if (shift>20) state|=hi<<(32-shift);
+                    w[k]=half(lut[256+(state&4095)]);
+                } else {
+                    w[k]=half(lut[packed[4218880+(dst-8192)*2048+16*c+i]]);
+                }
+            }
+@rows
+            half4 a@i=x@i[c*4+j];
+            if (evolved) acc@i=fma(float4(w),float4(a@i),acc@i);
+            else if (kv) {
+                hs@i+=dot(w.xy,a@i.xy);
+                hs@i+=dot(w.zw,a@i.zw);
+            } else hs@i+=dot(w,a@i);
+@end
+        }
+@rows
+        v@i+=float(hs@i);
+@end
+    }
+@rows
+    if (evolved) v@i=(acc@i.x+acc@i.y)+(acc@i.z+acc@i.w);
+    v@i+=simd_shuffle_xor(v@i,8u);
+    v@i+=simd_shuffle_xor(v@i,4u);
+    v@i+=simd_shuffle_xor(v@i,2u);
+    v@i+=simd_shuffle_xor(v@i,1u);
+    if (!sub) {
+        float scale=float(((device const half *)(packed+4194304))[dst]);
+        if (kv) key@i[dst]=bfloat(v@i*scale);
+        else value@i[dst-8192]=bfloat(v@i*scale);
+    }
+@end
+}

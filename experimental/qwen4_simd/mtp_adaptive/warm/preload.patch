@@ -1,0 +1,51 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -1216,10 +1216,30 @@
+     if(prompt && !q4_ple_plan(s->b.ple,0,tokens,n)){ok=0;prompt=0;}
+     unsigned resident=0;
+     const char *requested=getenv("Q4_RESIDENT_LAYERS");
+-    if(batch && getenv("Q4_PLE_RING") && (requested || getenv("Q4_RESIDENT_LAYER0"))){
++    const int use_resident=batch && getenv("Q4_PLE_RING") &&
++        (requested || getenv("Q4_RESIDENT_LAYER0"));
++    const int preload=prompt && requested && getenv("Q4_PLE_RING");
++    unsigned long count=1;
++    if ((preload || use_resident) && requested) {
+         char *end=NULL;
+-        unsigned long count=requested?strtoul(requested,&end,10):1;
+-        if(!count || count>40 || (end && *end))ok=0;
++        count=strtoul(requested,&end,10);
++        if (!count || count>40 || !end || *end) ok=0;
++    }
++    // The warm path reads its own stage and never touches the resident
++    // bindings. The loader owns those fields until the group joins.
++    dispatch_group_t loader=nil;
++    __block int loaded=0;
++    if (ok && preload) {
++        loader=dispatch_group_create();
++        dispatch_group_async(loader,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
++            @autoreleasepool {
++                for (unsigned i=0;i<count;i++)
++                    if (!resident_init(s,i,index,dev)) return;
++                loaded=1;
++            }
++        });
++    }
++    if (use_resident) {
+         while(ok && resident<count){
+             if(!resident_init(s,resident,index,dev)){ok=0;break;}
+             ++resident;
+@@ -1235,6 +1255,14 @@
+             if (!ok) fprintf(stderr,"q4bulk failure layer=%u position=%u\n",l,j);
+             ++groups;
+         }
++    }
++    // Join on failure too. The loader borrows the index and decoder.
++    if (loader) {
++        uint64_t before=q4_clock();
++        dispatch_group_wait(loader,DISPATCH_TIME_FOREVER);
++        if (!loaded) ok=0;
++        fprintf(stderr,"resident_preload %lu %d %llu\n",count,loaded,
++                (unsigned long long)(q4_clock()-before));
+     }
+     if (s->warm_layer) {
+         s->warm_layer=0;

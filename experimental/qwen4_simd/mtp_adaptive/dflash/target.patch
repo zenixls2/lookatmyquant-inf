@@ -1,0 +1,91 @@
+--- a/native_qwen4_head.m
++++ b/native_qwen4_head.m
+@@ -297,8 +297,8 @@
+ 
+ // Each row keeps its own rotations, 33 special logits and packed output.
+ // Buffers are distinct allocations owned by the caller and tracked to fence.
+-int q4_quad_head(native_qwen4_head *s,void *command,void *const inputs[4],
+-                  void *const rotations[4],void *const outputs[4],unsigned rows,id<MTLCommandBuffer> suffix) {
++static int limited_quad_head(native_qwen4_head *s,void *command,void *const inputs[4],
++                  void *const rotations[4],void *const outputs[4],unsigned rows,id<MTLCommandBuffer> suffix,unsigned limit) {
+     if (!s || !command || !inputs || !rotations || !outputs || s->lanes!=16 || !s->four_rows ||
+         rows!=4) return 0;
+     id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
+@@ -336,7 +336,7 @@
+         [e dispatchThreadgroups:MTLSizeMake(16,1,1) threadsPerThreadgroup:MTLSizeMake(Threads,1,1)];
+     }
+     unsigned startTile=0;
+-    NSUInteger tiles=16384u+(248320u-16417u+rows-1)/rows;
++    NSUInteger tiles=16384u+(limit-16417u+rows-1)/rows;
+     // First 33 dense rows are computed by prepare. The split falls on a
+     // full 16-tile boundary at packed row 65,569.
+     const unsigned prefix=16384u+49152u/4;
+@@ -363,3 +363,12 @@
+         fprintf(stderr,"draft_count %u %u\n",pos,s->scan_count);
+     }
+ }
++
++int q4_quad_head(native_qwen4_head *s,void *cmd,void *const x[4],void *const rot[4],
++                 void *const y[4],unsigned rows,id<MTLCommandBuffer> suffix){
++    return limited_quad_head(s,cmd,x,rot,y,rows,suffix,248320);
++}
++int df_quad_head(native_qwen4_head *s,void *cmd,void *const x[4],void *const rot[4],
++                 void *const y[4],unsigned rows,unsigned limit){
++    return limited_quad_head(s,cmd,x,rot,y,rows,nil,limit);
++}
+--- a/native_qwen4_model.m
++++ b/native_qwen4_model.m
+@@ -1031,11 +1031,13 @@
+     return 1;
+ }
+ 
++#include "taps.inc"
+ int native_qwen4_model_close(native_qwen4_model *m) {
+     if (m && !draft_drain(m)) return 0;
+     if (!m) return 1;
+     if (m->decoder && !native_qwen4_decode_destroy(m->decoder)) return 0;
+     m->decoder=NULL;
++    if(!df_save())return 0;
+     if (m->experts && !native_qwen4_moe_init_destroy(m->experts)) return 0;
+     if (m->layers) native_qwen4_layers_init_destroy(m->layers);
+     if (m->ple) native_qwen4_ple_runtime_destroy(m->ple);
+@@ -1169,7 +1171,7 @@
+         if (!guard || strcmp(guard,parent) || !root || !shaders || !capacity || capacity>2048)
+             return NULL;
+         native_qwen4_model *m=calloc(1,sizeof(*m));
+-        if (m && !setup(m,root,shaders,capacity,mode)) {
++        if (m && (!setup(m,root,shaders,capacity,mode) || !df_start(m->queue.device))) {
+             native_qwen4_model_close(m);
+             return NULL;
+         }
+@@ -1374,3 +1376,5 @@
+ int anchor_embed(native_qwen4_model *m,uint32_t token,float *out){
+     return q4_embed_neon(m->w->prefix.embed,token,out);
+ }
++
++void *df_source(void){return (__bridge void *)df_features;}
+--- a/native_qwen4_attn_block.c
++++ b/native_qwen4_attn_block.c
+@@ -26,12 +26,14 @@
+ }
+ 
+ extern int q4_residual_block(int,void *,void *,unsigned,void *,void *,void *,void *);
++extern int df_tap(void *,unsigned,unsigned,void *const *,unsigned);
+ static int input(void *ctx,void *cmd,unsigned layer,unsigned pos,
+                  void *hidden,void *hyper,void *inj,int add) {
+     native_qwen4_attn_block *s=ctx;
+     if (!s || layer!=s->layer || !cmd || !hidden || add!=(layer>=2) ||
+         (layer==1 && !s->ple(s->ple_context,cmd,pos,hidden)) ||
+         !q4_residual_block(add,&s->attn,cmd,layer,hidden,s->x,hyper,inj)) return 0;
++    if(!df_tap(cmd,layer,pos,&s->x,1))return 0;
+     const native_qwen4_attn_view *v=s->view;
+     if (s->full)
+         return project(s,cmd,0,&v->q_proj,s->x,s->full->q_gate) &&
+@@ -145,6 +147,7 @@
+         } else if (!share && !q4_residual_block(1,&s->attn,cmd,layer,w->moe[i],w->x[i],
+                        w->hyper[i],w->inj[i])) return -1;
+     }
++    if ((share || !s->full || q) && !df_tap(cmd,layer,first,w->x,width))return -1;
+     if (q && !q4_wide_project(s,cmd,0,&v->q_proj,w->x,w->aux,width,w)) return -1;
+     if (z && !q4_wide_project(s,cmd,1,&v->in_proj_z,w->x,w->aux,width,w)) return -1;
+     if (qkv && !q4_wide_project(s,cmd,0,&v->in_proj_qkv,w->x,NULL,width,w)) return -1;

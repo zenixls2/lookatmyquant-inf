@@ -1,0 +1,119 @@
+--- a/native_qwen4_shared_apply.c
++++ b/native_qwen4_shared_apply.c
+@@ -37,9 +37,7 @@
+         return 1;
+     }
+-    if (!native_qwen4_shared_linear_encode(stage,cb,v,down,x)) return 0;
+-    if (!native_qwen4_shared_post_encode(a->post,cb,down?&v->down:&v->gate,
+-                                         x,stage->raw,0,a->dx,out,0)) return 0;
+-    return down || native_qwen4_shared_post_encode(a->post,cb,&v->up,
+-                                                    x,stage->raw,512,a->dx,out,512);
++    extern int q4_shared_block(native_qwen4_shared_post *,void *,const native_qwen4_shared_linear *,
++                                const native_qwen4_shared_view *,int,void *,void *);
++    return q4_shared_block(a->post,cb,stage,v,down,x,out);
+ }
+ 
+--- a/native_qwen4_shared_linear.m
++++ b/native_qwen4_shared_linear.m
+@@ -2,4 +2,7 @@
+ #include "native_qwen4_shared_linear.h"
+ #include <string.h>
++#include "native_qwen4_shared_post.h"
++extern int q4_shared_phase(native_qwen4_shared_post *,void *,const native_qwen4_shared_linear *,
++    const native_qwen4_shared_projection_view *,const native_qwen4_shared_projection_view *,void *,void *);
+ 
+ static unsigned fid(native_qwen4_shared_format format) {
+@@ -15,5 +18,5 @@
+ static int encode(const native_qwen4_shared_linear *s,void *command,
+     const native_qwen4_shared_projection_view *first,
+-    const native_qwen4_shared_projection_view *second,int down,void *x) {
++    const native_qwen4_shared_projection_view *second,int down,void *x,native_qwen4_shared_post *parallel) {
+     if (!s || !first || !command || !x ||
+         !s->pipeline || !s->rotation || !s->raw || !s->rotated ||
+@@ -33,5 +36,7 @@
+             !p[i]->s_in || p[i]->s_in==s->rotated || p[i]->s_in==s->raw) return 0;
+     }
+-    for (unsigned i=0;i<count;++i)
++    if(parallel){
++        if(!q4_shared_phase(parallel,command,s,first,second,x,NULL))return 0;
++    }else for (unsigned i=0;i<count;++i)
+         if (!native_qwen4_shared_input_encode(s->rotation,command,n,i,x,p[i]->s_in,s->rotated))
+             return 0;
+@@ -44,9 +49,15 @@
+     void *command,const native_qwen4_shared_view *view,int down,void *x) {
+     if (!view || (down!=0 && down!=1)) return 0;
+-    return encode(s,command,down?&view->down:&view->gate,down?NULL:&view->up,down,x);
++    return encode(s,command,down?&view->down:&view->gate,down?NULL:&view->up,down,x,NULL);
+ }
+ 
+ int native_qwen4_shared_single_encode(const native_qwen4_shared_linear *s,
+     void *command,const native_qwen4_shared_projection_view *projection,void *x) {
+-    return encode(s,command,projection,NULL,0,x);
++    return encode(s,command,projection,NULL,0,x,NULL);
+ }
++
++int q4_shared_block(native_qwen4_shared_post *post,void *cmd,const native_qwen4_shared_linear *stage,
++        const native_qwen4_shared_view *v,int down,void *x,void *out){
++    const native_qwen4_shared_projection_view *a=down?&v->down:&v->gate,*b=down?NULL:&v->up;
++    return encode(stage,cmd,a,b,down,x,post) && q4_shared_phase(post,cmd,stage,a,b,x,out);
++}
+--- a/native_qwen4_shared_post.m
++++ b/native_qwen4_shared_post.m
+@@ -117,2 +117,4 @@
+ 
+ #include "project.inc"
++
++#include "shared.inc"
+--- a/native_qwen4_router.m
++++ b/native_qwen4_router.m
+@@ -13,4 +13,5 @@
+ struct native_qwen4_router {
+     __strong id<MTLComputePipelineState> dot, softmax;
++    __strong id<MTLBuffer> routeRows;
+ };
+ 
+@@ -39,4 +40,8 @@
+         native_qwen4_router *s=calloc(1,sizeof(*s));
+         if (s) { s->dot=ps[0]; s->softmax=ps[1]; }
++        if(s){
++            s->routeRows=[dev newBufferWithLength:8*2048 options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
++            if(!s->routeRows){native_qwen4_router_destroy(s);return NULL;}
++        }
+         return s;
+     }
+@@ -45,4 +50,5 @@
+ void native_qwen4_router_destroy(native_qwen4_router *s) {
+     if (!s) return;
++    s->routeRows=nil;
+     s->dot=nil;
+     s->softmax=nil;
+@@ -220,2 +226,4 @@
+ }
+ #endif
++
++#include "router.inc"
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -412,9 +412,9 @@
+     int grouped=q4_group_prefix(d->prefix,cb,layer,s->position+first,width,w);
+     if (grouped<0) return 0;
+-    if (grouped) {
+-        for (unsigned i=0;i<width;i++)
+-            if (!native_qwen4_router_encode(router,cb,r[i].x,s->gates[layer],
+-                    d->logits,d->probs,r[i].ids,r[i].top,1)) return 0;
+-        return 1;
++    if (grouped){
++        extern int q4_route_batch(native_qwen4_router *,void *,unsigned,void *,void **,void **,void **);
++        void *x[8],*ids[8],*weights[8];
++        for(unsigned i=0;i<width;i++){x[i]=r[i].x;ids[i]=r[i].ids;weights[i]=r[i].top;}
++        return q4_route_batch(router,cb,width,s->gates[layer],x,ids,weights);
+     }
+     // The PLE history at layer one commits a token only after its GPU fence.
+@@ -1184,4 +1184,7 @@
+     extern void q4_projection_counts(unsigned,unsigned);
+     q4_projection_counts(s->position,n);
++    extern void q4_shared_counts(unsigned),q4_route_counts(unsigned);
++    q4_shared_counts(s->position);
++    q4_route_counts(s->position);
+     if (s->picks) {
+         fprintf(stderr,"q4share %u %u %u\n",s->position,rows[0].jobs,rows[0].packets);

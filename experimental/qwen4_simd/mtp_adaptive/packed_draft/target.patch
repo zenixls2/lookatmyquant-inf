@@ -1,0 +1,110 @@
+--- a/native_qwen4_head.m
++++ b/native_qwen4_head.m
+@@ -19,4 +19,5 @@
+ _Static_assert(PackedBytes+LutBytes+ScratchBytes==NATIVE_QWEN4_HEAD_BYTES,"head budget");
+ struct native_qwen4_head {
++    unsigned scan_count;
+     __strong id<MTLComputePipelineState> pipeline, prepare;
+     __strong id<MTLBuffer> packed, luts, scratch;
+@@ -216,5 +217,5 @@
+         [e setBuffer:s->scale4 offset:0 atIndex:8];
+         [e setComputePipelineState:s->scan4];
+-        [e dispatchThreadgroups:MTLSizeMake(98304*32/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
++        [e dispatchThreadgroups:MTLSizeMake(s->scan_count*32/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+         if(s->refine4){
+             [e setComputePipelineState:s->refine4];
+@@ -260,4 +261,8 @@
+     s->scale4=allocate(dev,count*128);
+     if (!s->rows || !s->code4 || !s->scale4 || !screen_rows(v,s->rows.contents))return 0;
++    extern int draft_prefix(native_qwen4_vocab *,const uint32_t *,unsigned);
++    s->scan_count=65536;
++    if(s->refine4 || !draft_prefix(v,s->rows.contents,s->scan_count))return 0;
++    fprintf(stderr,"draft_count 0 %u\n",s->scan_count);
+     id<MTLCommandQueue> queue=[dev newCommandQueue];
+     id<MTLCommandBuffer> cmd=[queue commandBuffer];
+@@ -351,2 +356,10 @@
+     return 1;
+ }
++
++void draft_seen(native_qwen4_head *s,native_qwen4_vocab *v,unsigned pos,const uint32_t *ids,unsigned n){
++    extern int draft_restore(native_qwen4_vocab *,const uint32_t *,unsigned);
++    if(s->scan_count==65536 && draft_restore(v,ids,n)){
++        s->scan_count=98304;
++        fprintf(stderr,"draft_count %u %u\n",pos,s->scan_count);
++    }
++}
+--- a/native_qwen4_model.m
++++ b/native_qwen4_model.m
+@@ -998,4 +998,5 @@
+ }
+ 
++extern void draft_seen(native_qwen4_head *,native_qwen4_vocab *,unsigned,const uint32_t *,unsigned);
+ extern int q4_init_rows(native_qwen4_head *,native_qwen4_vocab *);
+ extern int q4_equal(native_qwen4_vocab *,const float *,const float *);
+@@ -1188,5 +1189,8 @@
+     if (m->mode.active && position<64) {
+         m->prompt[position]=token;
+-        if(position==63) q4_observe(&m->mode,m->prompt,64,1);
++        if(position==63){
++            draft_seen(m->head,m->w->tail.vocab,64,m->prompt,64);
++            q4_observe(&m->mode,m->prompt,64,1);
++        }
+     }
+     if (logits) {
+@@ -1339,4 +1343,5 @@
+         if (!keep) m->retired=1;
+         else {
++            draft_seen(m->head,m->w->tail.vocab,pos+keep,ids,(unsigned)keep);
+             q4_observe(&m->mode,ids,(unsigned)keep,0);
+             m->step_ready=1;
+--- a/native_qwen4_vocab.m
++++ b/native_qwen4_vocab.m
+@@ -16,5 +16,5 @@
+     uint32_t forward[65569];
+     __strong id<MTLComputePipelineState> permute,greedy,adjust,first,last;
+-    __strong id<MTLBuffer> inverse,scratch,subset;
++    __strong id<MTLBuffer> inverse,scratch,subset,ranked;
+ };
+ 
+@@ -135,5 +135,5 @@
+     if (!s) return;
+     s->permute=nil; s->greedy=nil; s->adjust=nil; s->first=nil; s->last=nil;
+-    s->inverse=nil; s->subset=nil; s->scratch=nil;
++    s->inverse=nil; s->subset=nil; s->ranked=nil; s->scratch=nil;
+     free(s);
+ }
+@@ -1289,2 +1289,34 @@
+ 
+ const uint32_t *anchor_ids(native_qwen4_vocab *s){ return s->forward; }
++
++// The original ranked map stays available for a one-way return.
++// Rows are sorted by packed index. Masking the suffix is mandatory
++// because the logits allocation is reused across draft and target.
++int draft_prefix(native_qwen4_vocab *s,const uint32_t *rows,unsigned n){
++    if(!s || !rows || !s->subset || s->ranked || n!=65536)return 0;
++    for(unsigned i=1;i<98304;i++)if(rows[i]<=rows[i-1])return 0;
++    id<MTLBuffer> mask=[s->subset.device newBufferWithLength:V*4 options:
++        MTLResourceStorageModeShared|MTLResourceHazardTrackingModeTracked];
++    if(!mask.contents)return 0;
++    const uint32_t *orig=s->subset.contents;
++    uint32_t *shorter=mask.contents;
++    unsigned count=0;
++    for(unsigned t=0;t<V;t++){
++        shorter[t]=orig[t]<=rows[n-1]?orig[t]:UINT32_MAX;
++        count+=shorter[t]<V;
++    }
++    if(count!=n || rows[32]!=32)return 0;
++    s->ranked=s->subset;
++    s->subset=mask;
++    return 1;
++}
++int draft_restore(native_qwen4_vocab *s,const uint32_t *ids,unsigned n){
++    if(!s->ranked)return 0;
++    const uint32_t *small=s->subset.contents,*all=s->ranked.contents;
++    for(unsigned i=0;i<n;i++)if(ids[i]<V && small[ids[i]]>=V && all[ids[i]]<V){
++        s->subset=s->ranked;
++        s->ranked=nil;
++        return 1;
++    }
++    return 0;
++}

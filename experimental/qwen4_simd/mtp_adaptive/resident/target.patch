@@ -1,0 +1,76 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -15,4 +15,6 @@
+ static uint64_t q4_clock(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+ struct native_qwen4_decode {
++    __strong id<MTLBuffer> resident_slab[40],resident_map[40],resident_routes[40];
++    __strong id<MTLComputePipelineState> resident_pipe;
+     int early,chain;
+     __strong id<MTLSharedEvent> route_event;
+@@ -95,4 +97,8 @@
+     native_qwen4_stage_destroy(s->reuse);
+     s->reuse=NULL;
++    for(unsigned i=0;i<40;i++){
++        s->resident_slab[i]=nil;s->resident_map[i]=nil;s->resident_routes[i]=nil;
++    }
++    s->resident_pipe=nil;
+     s->route_event=nil;
+     [s->launched waitUntilCompleted];
+@@ -455,4 +461,6 @@
+ }
+ 
++RESIDENT_ENCODE_SOURCE
++
+ static int bulk_group(native_qwen4_decode *s,const uint32_t *tokens,unsigned first,
+     unsigned width,unsigned layer,bulk_carry *state,bulk_row *r,
+@@ -886,6 +894,18 @@
+     int prompt=ok && s->warm && n==63 && !s->position && getenv("Q4_PROMPT_TILES");
+     if(prompt && !q4_ple_plan(s->b.ple,0,tokens,n)){ok=0;prompt=0;}
+-    unsigned groups=0,advanced=0;
+-    for (unsigned l=0;ok && l<40;l++) {
++    unsigned resident=0;
++    const char *requested=getenv("Q4_RESIDENT_LAYERS");
++    if(batch && getenv("Q4_PLE_RING") && (requested || getenv("Q4_RESIDENT_LAYER0"))){
++        char *end=NULL;
++        unsigned long count=requested?strtoul(requested,&end,10):1;
++        if(!count || count>40 || (end && *end))ok=0;
++        while(ok && resident<count){
++            if(!resident_init(s,resident,index,dev)){ok=0;break;}
++            ++resident;
++        }
++        if(ok)ok=resident_group(s,tokens,n,carry,rows,inputs[0],store,router,resident);
++    }
++    unsigned groups=resident,advanced=0;
++    for (unsigned l=resident;ok && l<40;l++) {
+         unsigned width=l==1 && !prompt && !(s->picks && (n>=2 && n<=4) && getenv("Q4_PLE_RING")) ? 1 : BulkWidth;
+         for (unsigned j=0;ok && j<n;j+=width) @autoreleasepool {
+@@ -941,5 +941,5 @@
+     ok=ok && native_qwen4_stage_stats(stage,&stats) && stats.slots==initial.slots &&
+         (slots==40*24 ? stats.slots>=expected_slots : stats.slots==expected_slots) &&
+-        stats.hits+stats.misses-initial.hits-initial.misses==((s->picks || s->warm)?40u:39u)*8*n &&
++        stats.hits+stats.misses-initial.hits-initial.misses==((s->picks || s->warm)?40u-resident:39u)*8*n &&
+         (s->picks || native_qwen4_token_prefill_finish(s->b.prefix->cache));
+     if (!s->reuse) native_qwen4_stage_destroy(stage);
+--- a/native_qwen4_rotate.m
++++ b/native_qwen4_rotate.m
+@@ -17,4 +17,8 @@
+ #endif
+ };
++
++id<MTLComputePipelineState> q4_resident_rotation(native_qwen4_rotate *s,int direct) {
++    return s ? (direct ? s->direct : s->grid) : nil;
++}
+ 
+ native_qwen4_rotate *native_qwen4_rotate_create(void *device, const char *source,
+--- a/native_qwen4_project.m
++++ b/native_qwen4_project.m
+@@ -13,4 +13,9 @@
+     unsigned columns, formats;
+ };
++
++id<MTLComputePipelineState> q4_resident_pairs(native_qwen4_project *p) {
++    if(!p || p->formats!=(p->columns==512?112u:48u))return nil;
++    return p->pairs;
++}
+ 
+ native_qwen4_project *native_qwen4_project_create(void *device,

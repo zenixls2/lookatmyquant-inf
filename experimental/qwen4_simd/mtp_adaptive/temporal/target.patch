@@ -1,0 +1,54 @@
+--- a/native_qwen4_attn_bridge.m
++++ b/native_qwen4_attn_bridge.m
+@@ -2,7 +2,11 @@
+ #include "native_qwen4_attn_bridge.h"
+ #include <stdlib.h>
+ 
+-struct native_qwen4_attn_bridge { __strong id<MTLComputePipelineState> pipe; };
++struct native_qwen4_attn_bridge { __strong id<MTLComputePipelineState> pipe;
++    __strong id<MTLComputePipelineState> pass[4];
++    __strong id<MTLBuffer> rows;
++};
++#include "temporal.inc"
+ native_qwen4_attn_bridge *native_qwen4_attn_bridge_create(void *device,const char *source) {
+     if (!device || !source || !*source) return NULL;
+     id<MTLDevice> d=(__bridge id<MTLDevice>)device;
+@@ -17,11 +21,12 @@
+     id<MTLComputePipelineState> pipe=[d newComputePipelineStateWithFunction:fn error:NULL];
+     if (pipe.threadExecutionWidth!=32 || pipe.maxTotalThreadsPerThreadgroup<128) return NULL;
+     native_qwen4_attn_bridge *s=calloc(1,sizeof(*s));
++    if(s && !prepare_temporal(s,d,opts)){native_qwen4_attn_bridge_destroy(s);return NULL;}
+     if (s) s->pipe=pipe;
+     return s;
+ }
+ void native_qwen4_attn_bridge_destroy(native_qwen4_attn_bridge *s) {
+-    if (s) { s->pipe=nil; free(s); }
++    if (s) { s->pipe=nil;s->rows=nil;for(unsigned i=0;i<4;i++)s->pass[i]=nil;free(s); }
+ }
+ int native_qwen4_attn_bridge_encode(native_qwen4_attn_bridge *s,void *cmd,void *x,
+     void *wa,void *wb,void *raw,void *z,const native_qwen4_gdn_inputs *p) {
+--- a/native_qwen4_attn_block.c
++++ b/native_qwen4_attn_block.c
+@@ -149,7 +149,10 @@
+     if (qkv && !q4_wide_project(s,cmd,0,&v->in_proj_qkv,w->x,NULL,width,w)) return -1;
+     // Each cache reservation and the GDN state update still happen in order.
+     // Complete the recurrent operation before reusing any K, V or bridge input.
+-    if (!s->full || q) for (unsigned i=0;i<width;i++) {
++    if(!s->full && z && qkv && share){
++        extern int temporal_encode(native_qwen4_prefix *,native_qwen4_attn_block *,void *,unsigned,unsigned,q4_group *);
++        if(!temporal_encode(p,s,cmd,first,width,w))return -1;
++    }else if (!s->full || q) for (unsigned i=0;i<width;i++) {
+         native_qwen4_full_io full;
+         if (q) {
+             full=*s->full;
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -1259,6 +1259,8 @@
+     extern void q4_projection_counts(unsigned,unsigned);
+     q4_projection_counts(s->position,n);
+     extern void q4_shared_counts(unsigned),q4_route_counts(unsigned);
++    extern void temporal_count(unsigned);
++    temporal_count(s->position);
+     q4_shared_counts(s->position);
+     q4_route_counts(s->position);
+     if (s->picks) {

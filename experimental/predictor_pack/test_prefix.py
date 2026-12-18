@@ -24,6 +24,29 @@ class PrefixTests(unittest.TestCase):
         picks = np.array([[0, 2, 3], [4, 7, 6], [1, 2, 3]])
         self.assertEqual(prefix_counts(truth, picks).tolist(), [2, 1, 1])
 
+    def test_two_token_alignment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {}
+            for start, split in enumerate(("train", "valid")):
+                path = root / (split + "-0.npz")
+                np.savez(
+                    path,
+                    ids=[start, 1, 2, 3, 4, 5, 6, 7],
+                    start=2,
+                    first=[[3, 4], [4, 9], [5, 6], [6, 7], [7, 8]],
+                    hidden=np.arange(5)[:, None] * np.ones((5, 2048)),
+                    context=np.zeros((5, 8192)),
+                )
+                files[path.name] = digest(path)
+            train, valid = windows(root, dict(files=files, near=2), 2)
+            self.assertEqual(train[1][:, :, 0].tolist(), [[2, 3]])
+            self.assertEqual(train[2].tolist(), [[3, 4, 5, 6]])
+            self.assertEqual(valid[2].tolist(), [[3, 4, 5, 6], [4, 5, 6, 7]])
+            self.assertEqual(valid[3].tolist(), [[3, 4], [4, 9]])
+            with self.assertRaisesRegex(ValueError, "malformed"):
+                windows(root, dict(files=files), 2)
+
     def test_alignment(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

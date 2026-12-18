@@ -11,7 +11,7 @@ mkdir "$WORK"
 common=(--runtime "$RUNTIME" --target "$QWEN" --mtp "$MTP")
 "$PYTHON" -B "$P/prefix_data.py" "${common[@]}" \
   --train "${TRAIN:-$P/examples/train.jsonl}" --valid "${VALID:-$P/examples/valid.jsonl}" \
-  --tokens "${TOKENS:-14}" --out "$WORK/traces"
+  --near "${NEAR:-1}" --tokens "${TOKENS:-14}" --out "$WORK/traces"
 train=(--traces "$WORK/traces" --width "${WIDTH:-128}" --depth "${DEPTH:-2}" \
   --batch "${BATCH:-2}" --slots "${SLOTS:-3}" --denoise "${DENOISE:-2}" \
   --steps "${STEPS:-24}" --every "${EVERY:-6}" --bits "${BITS:-6}" \

@@ -25,7 +25,8 @@ def measure(teacher, draft, weights, cfg, prompt, length, seed):
     import mlx.core as mx
 
     rng = np.random.default_rng(seed)
-    width = 1 + cfg["slots"]
+    near = cfg.get("near", 1)
+    width = near + cfg["slots"]
     tc = teacher.make_cache(len(prompt) + length)
     dc = draft.make_cache(len(prompt) + length + width)
 
@@ -51,21 +52,15 @@ def measure(teacher, draft, weights, cfg, prompt, length, seed):
         if pos <= length - width - 2:
             # Neither proposal sees the current anchor's target output.
             prev = h[:, -1:]
-            x = emb([anchor])
-            mixed, res = draft.step(x, prev, dc, logits=None)
-            first = int(mx.argmax(teacher.lm_head(mixed)[0, 0]).item())
-            context = mx.concatenate(
-                [teacher.final_mixer(prev), x, mixed, emb([first])], axis=-1
-            )[:, 0].astype(mx.float32)
+            mark = dc.seen + 1
+            chain, context, res = data.propose(teacher, draft, dc, prev, anchor, near)
             noise = mx.array(
-                rng.standard_normal((1, width - 1, 2048), dtype=np.float32)
+                rng.standard_normal((1, width - near, 2048), dtype=np.float32)
             )
             y = net.sample(weights, context, noise, cfg["denoise"])
             ext = mx.argmax(teacher.lm_head(y.astype(mx.bfloat16)), axis=-1)
-            arms["hybrid"].append([first, *np.asarray(ext[0]).tolist()])
-            chain = [first]
-            mark = dc.seen
-            for _ in range(width - 1):
+            arms["hybrid"].append([*chain, *np.asarray(ext[0]).tolist()])
+            for _ in range(width - near):
                 logits, res = draft.step(emb([chain[-1]]), res, dc)
                 chain.append(int(mx.argmax(logits[0, 0]).item()))
             dc.truncate(mark)
@@ -102,10 +97,10 @@ def run(a):
 
     identity = data.identity(a.target, a.mtp)
     weights, cfg = pack.load(a.packed, a.target / "luts.safetensors", identity)
-    if not cfg["slots"] + 3 <= a.tokens <= 128:
+    if not cfg["slots"] + cfg.get("near", 1) + 2 <= a.tokens <= 128:
         raise ValueError("Invalid evaluation length")
     doc = json.loads((a.traces / "traces.json").read_text())
-    if doc["identity"] != identity:
+    if doc.get("near", 1) != cfg.get("near", 1) or doc["identity"] != identity:
         raise ValueError("Different teacher")
     seen = set()
     for name, sha in doc["files"].items():

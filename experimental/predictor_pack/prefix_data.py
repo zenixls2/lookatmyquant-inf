@@ -100,7 +100,26 @@ def prompts(train, valid, tokenizer, limit):
             raise ValueError("Empty " + split)
 
 
-def rollout(teacher, draft, prompt, length):
+def propose(teacher, draft, cache, prev, anchor, count):
+    """Consume the real anchor, then chain only through MTP residuals."""
+    import mlx.core as mx
+
+    def embed(token):
+        return teacher.embed.lookup_np(np.asarray([[token]], dtype=np.int64))
+
+    x = embed(anchor)
+    tokens = []
+    state = prev
+    inp = x
+    for _ in range(count):
+        mixed, state = draft.step(inp, state, cache, logits=None)
+        tokens.append(int(mx.argmax(teacher.lm_head(mixed)[0, 0]).item()))
+        inp = embed(tokens[-1])
+    ctx = mx.concatenate([teacher.final_mixer(prev), x, mixed, inp], axis=-1)
+    return tokens, ctx[:, 0].astype(mx.float32), state
+
+
+def rollout(teacher, draft, prompt, length, near=1):
     import mlx.core as mx
 
     cache = teacher.make_cache(len(prompt) + length)
@@ -121,19 +140,39 @@ def rollout(teacher, draft, prompt, length):
     # Position i sees the actual token i and only the target residual at i-1.
     wide = mx.concatenate(states, axis=1)
     emb = teacher.embed.lookup_np(np.array([ids[1:-1]], np.int64))
-    mixed, _ = draft.step(emb, wide[:, :-1], draft.make_cache(len(ids)), logits=None)
     start = len(prompt) - 1
-    mixed = mixed[:, start:]
-    first = mx.argmax(teacher.lm_head(mixed), axis=-1)
-    draft_embed = teacher.embed.lookup_np(np.asarray(first, dtype=np.int64))
     h = teacher.final_mixer(wide[:, start:])
-    features = mx.concatenate([h[:, :-1], emb[:, start:], mixed, draft_embed], axis=-1)
-    mx.eval(features, h, first)
+    dc = draft.make_cache(len(ids) + near)
+    if near == 1:
+        mixed, _ = draft.step(emb, wide[:, :-1], dc, logits=None)
+        mixed = mixed[:, start:]
+        first = mx.argmax(teacher.lm_head(mixed), axis=-1)
+        draft_embed = teacher.embed.lookup_np(np.asarray(first, dtype=np.int64))
+        features = mx.concatenate(
+            [h[:, :-1], emb[:, start:], mixed, draft_embed], axis=-1
+        )
+        mx.eval(features, h, first)
+        picks = np.asarray(first[0], np.int32)
+        context = np.asarray(features[0].astype(mx.float32))
+    else:
+        draft.step(emb[:, :start], wide[:, :start], dc, logits=False)
+        picks = []
+        context = []
+        for j in range(start, len(ids) - 2):
+            mark = dc.seen
+            chain, ctx, _ = propose(
+                teacher, draft, dc, wide[:, j : j + 1], ids[j + 1], near
+            )
+            picks.append(chain)
+            context.append(np.asarray(ctx[0]))
+            dc.truncate(mark + 1)
+        picks = np.asarray(picks, np.int32)
+        context = np.stack(context)
     return dict(
         ids=np.asarray(ids, np.int32),
         start=np.int32(len(prompt)),
-        first=np.asarray(first[0], np.int32),
-        context=np.asarray(features[0].astype(mx.float32)),
+        first=picks,
+        context=context,
         hidden=np.asarray(h[0, 1:].astype(mx.float32)),
     )
 
@@ -152,6 +191,7 @@ def capture(a):
     doc = dict(
         identity=identity(a.target, a.mtp),
         tokens=a.tokens,
+        near=a.near,
         limit=a.limit,
         train=digest(a.train),
         valid=digest(a.valid),
@@ -164,7 +204,7 @@ def capture(a):
     try:
         draft = Qwen4NativeMTPMLX(a.mtp, teacher)
         for split, index, prompt in batches:
-            data = rollout(teacher, draft, prompt, a.tokens)
+            data = rollout(teacher, draft, prompt, a.tokens, a.near)
             if not all(np.isfinite(x).all() for x in data.values()):
                 raise ValueError("Nonfinite trace")
             file = a.out / f"{split}-{index:06d}.npz"
@@ -173,7 +213,10 @@ def capture(a):
             print(
                 file.name,
                 "MTP hits",
-                sum(data["first"] == data["ids"][len(prompt) + 1 :]),
+                sum(
+                    data["first"].reshape(a.tokens - 1, a.near)[:, 0]
+                    == data["ids"][len(prompt) + 1 :]
+                ),
                 "of",
                 a.tokens - 1,
                 flush=True,
@@ -188,6 +231,7 @@ if __name__ == "__main__":
     for n in ("runtime", "target", "mtp", "train", "valid", "out"):
         p.add_argument("--" + n, type=Path, required=True)
     p.add_argument("--tokens", type=int, default=32)
+    p.add_argument("--near", type=int, choices=[1, 2], default=1)
     p.add_argument("--limit", type=int, default=128)
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()

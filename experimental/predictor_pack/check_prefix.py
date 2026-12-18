@@ -59,7 +59,15 @@ def check(root):
             if digest(root / name / src) != files[dest]:
                 raise ValueError("Run mismatch " + name + "/" + src)
     summary = {}
-    width = 1 + meta["config"]["slots"]
+    near = meta["config"].get("near", 1)
+    if (
+        near not in (1, 2)
+        or near != bundle["first_tokens"]
+        or near != read(traces).get("near", 1)
+        or bundle["suffix_tokens"] != meta["config"]["slots"]
+    ):
+        raise ValueError("MTP and diffusion widths disagree")
+    width = near + meta["config"]["slots"]
     for arm in ("mtp", "hybrid"):
         total = 0
         hits = [0] * width
@@ -75,8 +83,8 @@ def check(root):
                 )
             ):
                 raise ValueError("Invalid prefix counts")
-            if item["mtp"]["prefix"][0] != item["hybrid"]["prefix"][0]:
-                raise ValueError("Unmatched first step")
+            if item["mtp"]["prefix"][:near] != item["hybrid"]["prefix"][:near]:
+                raise ValueError("Unmatched MTP prefix")
             total += n
             hits = [x + y for x, y in zip(hits, values)]
         if not total:

@@ -41,6 +41,18 @@ environment, input JSONL, traces.json, training.json, guard reports and
 test.json alongside the checkpoint. Hardware and software changes can
 affect reductions, token ties and bitwise reproducibility.
 
+To compare two MTP tokens followed by two diffusion tokens against
+the default one plus three, run the following after the default recipe.
+Both runs use four proposal positions. The comparison checks target
+trajectories, first MTP decisions, test prompt hashes and per-prompt
+MTP controls. Each recipe trains on its own eligible windows.
+
+```bash
+TWO="$WORK-two"
+NEAR=2 SLOTS=2 WORK="$TWO" bash "$P/train_prefix.sh"
+"$PYTHON" -B "$P/compare_prefix.py" "$WORK" "$TWO"
+```
+
 ## What the model sees
 
 For an anchor token at position i the conditioning vector contains
@@ -51,6 +63,14 @@ target states are labels only. A three-slot extension predicts states
 at i+1 through i+3. The shared frozen vocabulary head turns these into
 proposals at i+2 through i+4. A rejected MTP token invalidates all
 three. Training skips such windows. Evaluation counts them as zero.
+
+With NEAR=2 the second MTP step consumes the first guess and the
+draft's own residual. It supplies the last two features in place of the
+first step's mixed prediction and token embedding. The draft cache rolls
+back to the real anchor before advancing. Both guesses must be correct
+for the window to enter training. The two labels are states at i+2 and
+i+3 for proposals at i+3 and i+4. Evaluation still includes failed
+prefixes and credits only consecutive matches before the first error.
 
 The forward diffusion process mixes a clean vector with Gaussian
 noise using square-root signal and noise weights. Half the default
@@ -144,17 +164,29 @@ those counts. The extension SafeTensors SHA-256 was
 
 The three separate test prompts each yielded nine comparable starts.
 The table counts windows matching at least the indicated prefix length.
-Both arms have the same initial MTP token and four draft slots.
+All arms have the same initial MTP token and four draft slots.
 
 | Arm | ≥1 | ≥2 | ≥3 | ≥4 | Mean accepted prefix |
 |---|---:|---:|---:|---:|---:|
 | Repeated MTP | 25 | 23 | 22 | 19 | 3.296 |
-| MTP plus diffusion | 25 | 1 | 0 | 0 | 0.963 |
+| One MTP + three diffusion | 25 | 1 | 0 | 0 | 0.963 |
+| Two MTP + two diffusion | 25 | 23 | 3 | 0 | 1.889 |
 
-This tiny corpus tests training and export mechanics. The extension
-currently gives up most of the useful MTP suffix. For a larger experiment,
-track the second-position conditional acceptance first. If it stays low,
-compare a two-token MTP prefix with the one-token prefix before increasing
-the diffusion width. Keep the same total proposal length and fresh test
-prompts. Measure wall time, memory and the target's corpus perplexity
-separately before changing inference defaults.
+The two-token run used 25 eligible training windows and 1,966,592
+trainable parameters. Step 12 of 24 added three validation matches
+across 16 correct two-token prefixes, unchanged after packing. Two
+runs produced the same LM6 extension SHA-256
+`a326919438bd03ce2d5fc60fa6f25aa9727cd6269a971cd570f5cc0c0bbbfdf9`.
+
+On the test prompts, keeping the second MTP prediction accounts for
+most of the improvement. Of 23 correct pairs, diffusion added a third
+token three times and never added a fourth. Continuing MTP added 22
+third tokens and 19 fourth tokens. These overlapping windows on three
+prompts are a pilot. The same test prompts were reused for the comparison.
+
+The next experiment should test whether a learned correction to an MTP
+state predicts the first suffix token more reliably than generating a
+clean state from noise. Train on more distinct prompts and reserve new
+test prompts. Compare against continuing MTP at equal width. Measure
+wall time, memory and target perplexity separately before changing
+inference defaults.

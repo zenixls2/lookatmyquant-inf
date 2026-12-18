@@ -13,6 +13,10 @@ import prefix_pack as pack
 
 
 def windows(root, doc, slots):
+    near = doc.get("near", 1)
+    if near not in (1, 2) or slots < 1 or slots + near > 8:
+        raise ValueError("Invalid prefix or total width")
+    width = near + slots
     splits = {"train": [], "valid": []}
     seen = set()
     for name, sha in sorted(doc["files"].items()):
@@ -30,19 +34,19 @@ def windows(root, doc, slots):
         if (
             prompt in seen
             or start < 2
-            or n <= slots
+            or n < width
             or context.shape != (n, 8192)
             or h.shape != (n, 2048)
-            or first.shape != (n,)
+            or first.shape != ((n,) if near == 1 else (n, near))
         ):
             raise ValueError("Duplicate or malformed trajectory")
         seen.add(prompt)
-        for i in range(n - slots):
-            tokens = ids[start + i + 1 : start + i + 2 + slots]
-            if split == "train" and first[i] != tokens[0]:
+        for i in range(n - width + 1):
+            tokens = ids[start + i + 1 : start + i + 1 + width]
+            if split == "train" and not np.all(first[i] == tokens[:near]):
                 continue
             splits[split].append(
-                (context[i], h[i + 1 : i + 1 + slots], tokens, first[i])
+                (context[i], h[i + near : i + width], tokens, first[i])
             )
     if not all(splits.values()):
         raise ValueError("Need both validation and MTP-correct training windows")
@@ -60,16 +64,17 @@ def score(p, head, valid, steps, seed, batch):
 
     context, _, truth, first = valid
     rng = np.random.default_rng(seed)
+    near = 1 if first.ndim == 1 else first.shape[1]
     guesses = []
     loss = 0.0
     for j in range(0, len(first), batch):
         c = mx.array(context[j : j + batch])
         eps = mx.array(
-            rng.standard_normal((len(c), truth.shape[1] - 1, 2048), dtype=np.float32)
+            rng.standard_normal((len(c), truth.shape[1] - near, 2048), dtype=np.float32)
         )
         y = net.sample(p, c, eps, steps)
         logits = head(y.astype(mx.bfloat16)).astype(mx.float32)
-        target = mx.array(truth[j : j + batch, 1:])
+        target = mx.array(truth[j : j + batch, near:])
         nll = (
             mx.logsumexp(logits, axis=-1)
             - mx.take_along_axis(logits, target[..., None], axis=-1)[..., 0]
@@ -82,8 +87,8 @@ def score(p, head, valid, steps, seed, batch):
         windows=len(first),
         prefix=hits.tolist(),
         mean_prefix=float(hits.sum() / len(first)),
-        extra=int(hits[1:].sum()),
-        suffix_ce=loss / (len(first) * (truth.shape[1] - 1)),
+        extra=int(hits[near:].sum()),
+        suffix_ce=loss / (len(first) * (truth.shape[1] - near)),
     )
 
 
@@ -115,6 +120,9 @@ def run(a):
     config = dict(
         width=a.width, depth=a.depth, slots=a.slots, seed=a.seed, denoise=a.denoise
     )
+    near = doc.get("near", 1)
+    if near != 1:
+        config["near"] = near
     p = net.initialize(a.width, a.depth, a.slots, a.seed)
     a.out.mkdir()
     meta = dict(
@@ -145,7 +153,7 @@ def run(a):
             alpha[::2] = 0
             if a.batch == 1 and step % 2 == 0:
                 alpha[:] = rng.uniform(0.05, 0.95)
-            loss, grads = grad(p, ctx, h, labels[:, 1:], eps, mx.array(alpha))
+            loss, grads = grad(p, ctx, h, labels[:, near:], eps, mx.array(alpha))
             if not math.isfinite(loss.item()):
                 raise ValueError("Nonfinite training loss")
             p = opt.apply_gradients(grads, p)

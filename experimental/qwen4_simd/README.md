@@ -1472,11 +1472,33 @@ request. MTP alone remains faster on this prompt.
 
 ### Experimental scheduling during expert reads
 
-The optional patches in `mtp_adaptive/warm` apply after the ranked wide
-output grid. Copy `read_pressure.h` beside the generated decoder, apply
-`read_pressure.patch` and then optionally `expand_pressure.patch` before
-compiling it. These are experimental source patches outside the standard
-builder. The pinned export and default inference flags remain unchanged.
+Build the combined path on Apple Silicon from the unmodified
+`--prompt-tiles` target described above. Run from the inference checkout.
+Use a matching packed MTP directory, a 64-token prompt binary and fresh
+output paths. The standard build remains unchanged.
+
+```bash
+P=experimental/qwen4_simd
+rtk proxy python3 -B "$P/build_mtp_adaptive.py" --pressure-overlap \
+  --base "$TILED_TARGET" --out "$PRESSURE_BUILD"
+rtk proxy python3 -B "$P/run_pressure.py" --gpu --build "$PRESSURE_BUILD" \
+  --weights "$MTP" --prompt "$PROMPT" --out "$RESULT"
+```
+
+Add `--prefill-down` to the run command to extend prompt overlap through
+down projection. The builder enables the ranked output grid, packed MTP
+and asynchronous history. Use this launcher for stock routing and wide
+banks. It checks the normal adaptive trace and all 190 KV digest records,
+then uses the route keys to replay prompt LRU, layer handoff, ranked
+eviction, pressure history and packet grants. Only a successful replay
+writes `pressure.json`. Compare KV digests with a reference separately.
+The trace contains routed expert IDs. Keep it with local test artifacts.
+
+The builder installs `read_pressure.h` and applies `read_pressure.patch`,
+`expand_pressure.patch`, `down_pressure.patch`, `prefill_pressure.patch`
+and `grant_trace.patch` after the output grid. The following measurements
+describe the individual development builds.
+
 The scheduler uses only current and past request keys and join times.
 With at least three slow reads in the last eight sampled groups the
 expanded version starts all granted cached gate/up packets for a new-key
@@ -1516,8 +1538,8 @@ For the 63-row prompt pipeline, apply `prefill_pressure.patch` after
 `down_pressure.patch`. After the first tile of each layer, at least four
 pending reads enable early gate/up projections for pinned cache hits.
 The seven- and eight-row tiles may require two packets per expert.
-Grant all visits together. Setting `LAB_PREFILL_DOWN=1` also advances
-the masked middle and down projections. Leave that variable unset for
+Grant all visits together. The launcher option `--prefill-down` also advances
+the masked middle and down projections. Omit that option for
 gate/up only. With `Q4_CHECK_HISTORY=1`, replay the 320 `q4prefill`
 masks in route order, checking `q4warmfront` packet counts against the
 sum of visits per cached expert rounded up in groups of four. For the
@@ -1535,3 +1557,10 @@ previous decode overlap and matched first logits and all 128 IDs.
 
 The two early schedules were close in this sample. These experiments
 do not establish a low-pressure gain or full-corpus quality.
+
+The combined repository build with grant tracing and KV digests ran
+the stock 64+128 request in 5.193 s at 31.20 tok/s with gate/up only
+and 5.067 s at 31.71 tok/s with `--prefill-down`. These are single
+post-warmup checks. Both matched the reference first logits, 128 IDs,
+190 KV digests and 2,080 route groups. Neither reached the 4.9371 s
+request target. Independent corpus qualification remains open.

@@ -1,0 +1,26 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -1013,5 +1013,17 @@
+         int ok=q4_submit_pair(queue,shared,cmd,submitted,valid,warm_pipe || s->chain,&go,&ahead,s,read_next,prepare,advance);
+-        if(warm_pipe && getenv("Q4_CHECK_HISTORY"))
++        if(warm_pipe || s->picks){
++            static const char hex[]="0123456789abcdef";
++            char route[4*8*BulkWidth+1];
++            for(unsigned j=0;j<8*width;j++){
++                unsigned k=keys[j];
++                if(k>=40*256)ok=0;
++                for(unsigned i=0;i<4;i++)
++                    route[4*j+i]=hex[(k>>(12-4*i))&15];
++            }
++            route[4*8*width]=0;
++            fprintf(stderr,"q4visit %u %u %u %zu %s\n",warm_pipe?first:s->position,layer,width,pending,route);
++        }
++        if(warm_pipe)
+             fprintf(stderr,"q4prefill %u %u %u %zu %zu %u %llu %llu\n",layer,first,width,issued,pending,moved,
+                 (unsigned long long)grant_mask,(unsigned long long)(joined_at-end_encode));
+         if(warm_pipe && ok && launched)
+@@ -1051,3 +1063,3 @@
+-        if ((sample_read || moved) && getenv("Q4_CHECK_HISTORY"))
++        if (sample_read || moved)
+             fprintf(stderr,"q4grant %u %u %zu %u %llu\n",s->position,layer,pending,moved,
+                     (unsigned long long)grant_mask);

@@ -114,3 +114,16 @@ The two grouped-output runs took 4994.429 and 4995.774 ms.
   target step at position 190 appends no draft KV. Require 189 digests
   in that case and 190 for a grouped finish. Verify the full position
   sequence before choosing the expected count.
+* **Read packed expert weights in one span.** Build 224 concatenated
+  seven source spans for each of 1,345 experts, keeping the original
+  signed bits, codes and scales. A 1.16 GiB temporary file replaced
+  those reads without changing layer bank assignment. All nine M3
+  requests matched first logits, greedy IDs, MTP history and routed
+  traffic. Stock decode saved 43 and 27 ms, code 83 ms and docs 356 ms.
+  Stock requests changed by +17 and −284 ms with variable prefill.
+  Matching on layer, verification width and miss count gave 307 of
+  425 affected stock groups with controls. Their reader waits fell
+  54 and 39 ms after adjustment. Prefer a regenerable opt-in layout
+  with checkpoint identity and byte verification. Include packing and
+  startup costs separately. The timed stock runs reached 28.006 and
+  27.814 tok/s in 6.076 and 6.081 s. Full quality remains unproven.

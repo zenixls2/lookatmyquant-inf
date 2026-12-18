@@ -1,0 +1,58 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -336,6 +336,6 @@
+         if((hits>>(8*i+view))&1)job_hits|=UINT64_C(1)<<(8*i+j);
+     }
+-    // At most four visits per expert. Both projections use one packet per key.
+-    const int split=front && limit==32 && width<=4 && direct && getenv("Q4_GRID");
++    // Cover every packet of a granted key, including repeated four-visit packets.
++    const int split=front && ((limit==32 && width<=4) || (limit==64 && width>=7 && getenv("LAB_PREFILL_DOWN"))) && direct && getenv("Q4_GRID");
+     if(!q4_partition(c->gu,cmd,slab,c->gu_luts,jobs,width,a,u,&ng,front,job_hits,limit,moved))return 0;
+     if (direct && getenv("Q4_GRID")) {
+@@ -359,7 +359,7 @@
+     if(split){
+         unsigned early=0;
+-        if(!q4_partition(c->dn,cmd,slab,c->dn_luts,jobs,width,z,v,&nd,front,job_hits,32,&early) ||
++        if(!q4_partition(c->dn,cmd,slab,c->dn_luts,jobs,width,z,v,&nd,front,job_hits,limit,&early) ||
+            early!=*moved || ng!=nd || !early || early>=ng)return 0;
+-        fprintf(stderr,"q4resdown %u %u %u %u\n",width,early,ng,__builtin_popcountll(job_hits));
++        fprintf(stderr,width>=7?"q4warmdown %u %u %u %u\n":"q4resdown %u %u %u %u\n",width,early,ng,__builtin_popcountll(job_hits));
+     }else if (!q4_pairs(c->dn,cmd,slab,c->dn_luts,jobs,width,z,v,&nd) || ng!=nd) return 0;
+     if(direct){
+@@ -925,9 +925,10 @@
+             uint64_t hits=0;
+             unsigned limit=0;
+-            if(s->picks && deferred && direct && (pending>=4 || early_read) && getenv("Q4_HITS")){
++            bool prefill=warm_pipe && n==63 && first && width>=7 && pending>=4;
++            if((prefill || (s->picks && (pending>=4 || early_read))) && deferred && direct && getenv("Q4_HITS")){
+                 if(!q4_stage_hits(stage,keys,8*width,ranges,&hits))encoded=0;
+                 grant_mask=hits;
+                 if(encoded && hits){
+-                    limit=expand_read?32:(pending>=9?12:6);
++                    limit=prefill?64:expand_read?32:(pending>=9?12:6);
+                     front=[queue commandBuffer];
+                     if(!front)encoded=0;
+@@ -1012,4 +1013,7 @@
+         }
+         int ok=q4_submit_pair(queue,shared,cmd,submitted,valid,warm_pipe || s->chain,&go,&ahead,s,read_next,prepare,advance);
++        if(warm_pipe && getenv("Q4_CHECK_HISTORY"))
++            fprintf(stderr,"q4prefill %u %u %u %zu %zu %u %llu %llu\n",layer,first,width,issued,pending,moved,
++                (unsigned long long)grant_mask,(unsigned long long)(joined_at-end_encode));
+         if(warm_pipe && ok && launched)
+             fprintf(stderr,"warm_chain %u %u %d %.9f %.9f %.9f %.9f\n",layer,first,prefetched,
+@@ -1020,5 +1024,5 @@
+             if(front.status!=MTLCommandBufferStatusCompleted)ok=0;
+             fprintf(stderr,"%s %u %u %zu %zu %u %.9f %.9f\n",
+-                expand_read?"q4expand":(early_read?"q4cold":"q4hits"),s->position,layer,issued,pending,moved,
++                warm_pipe?"q4warmfront":expand_read?"q4expand":(early_read?"q4cold":"q4hits"),warm_pipe?first:s->position,layer,issued,pending,moved,
+                 front.GPUStartTime,front.GPUEndTime);
+         }
+--- a/native_qwen4_project.m
++++ b/native_qwen4_project.m
+@@ -201,5 +201,5 @@
+         id<MTLCommandBuffer> pre=(__bridge id<MTLCommandBuffer>)front;
+         q4_schedule early;
+-        if((dn && (limit!=32 || width>4)) || !moved || pre==cb || pre.commandQueue!=cb.commandQueue ||
++        if((dn && !((limit==32 && width<=4) || (limit==64 && width>=7))) || !moved || pre==cb || pre.commandQueue!=cb.commandQueue ||
+            pre.status!=MTLCommandBufferStatusNotEnqueued ||
+            !q4_hit_plan(&s,&early,hits,width,limit))return 0;

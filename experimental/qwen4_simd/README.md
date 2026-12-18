@@ -1511,3 +1511,27 @@ first-token times within 2 ms, whole-request time fell from 5.758 to
 5.618 s. Output IDs and first logits matched on stock, code and
 documentation probes. Full corpus quality and low-pressure performance
 remain unverified for this variant.
+
+For the 63-row prompt pipeline, apply `prefill_pressure.patch` after
+`down_pressure.patch`. After the first tile of each layer, at least four
+pending reads enable early gate/up projections for pinned cache hits.
+The seven- and eight-row tiles may require two packets per expert.
+Grant all visits together. Setting `LAB_PREFILL_DOWN=1` also advances
+the masked middle and down projections. Leave that variable unset for
+gate/up only. With `Q4_CHECK_HISTORY=1`, replay the 320 `q4prefill`
+masks in route order, checking `q4warmfront` packet counts against the
+sum of visits per cached expert rounded up in groups of four. For the
+extended path check `q4warmdown` against the same packets and visits.
+
+Two reversed stock M3 trials using the preceding 64+128 recipe gave
+these means after one excluded warmup. All variants retained the
+previous decode overlap and matched first logits and all 128 IDs.
+
+| Prompt schedule | First token (ms) | Request (ms) |
+|---|---:|---:|
+| Wait for reads | 1357.0 | 5522.0 |
+| Early gate/up | 1269.7 | 5445.0 |
+| Early through down | 1269.5 | 5443.1 |
+
+The two early schedules were close in this sample. These experiments
+do not establish a low-pressure gain or full-corpus quality.

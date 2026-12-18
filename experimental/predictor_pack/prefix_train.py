@@ -59,7 +59,7 @@ def prefix_counts(truth, pred):
     return np.cumprod(pred == truth, axis=1).sum(0)
 
 
-def score(p, head, valid, steps, seed, batch):
+def score(p, head, valid, steps, seed, batch, residual=None):
     import mlx.core as mx
 
     context, _, truth, first = valid
@@ -72,7 +72,7 @@ def score(p, head, valid, steps, seed, batch):
         eps = mx.array(
             rng.standard_normal((len(c), truth.shape[1] - near, 2048), dtype=np.float32)
         )
-        y = net.sample(p, c, eps, steps)
+        y = net.sample(p, c, eps, steps, residual)
         logits = head(y.astype(mx.bfloat16)).astype(mx.float32)
         target = mx.array(truth[j : j + batch, near:])
         nll = (
@@ -123,6 +123,9 @@ def run(a):
     near = doc.get("near", 1)
     if near != 1:
         config["near"] = near
+    residual = net.fit_prior(*train[:2]) if a.residual else None
+    if residual is not None:
+        config["residual"] = residual
     p = net.initialize(a.width, a.depth, a.slots, a.seed)
     a.out.mkdir()
     meta = dict(
@@ -142,7 +145,9 @@ def run(a):
     )
     rng = np.random.default_rng(a.seed)
     opt = AdamW(learning_rate=a.lr, weight_decay=0.01)
-    grad = mx.value_and_grad(lambda params, *args: net.objective(params, head, *args))
+    grad = mx.value_and_grad(
+        lambda params, *args: net.objective(params, head, *args, residual=residual)
+    )
     best = None
     for step in range(a.steps + 1):
         if step:
@@ -159,7 +164,7 @@ def run(a):
             p = opt.apply_gradients(grads, p)
             mx.eval(p, opt.state)
         if step % a.every == 0 or step == a.steps:
-            metrics = score(p, head, valid, a.denoise, a.seed + 1, a.batch)
+            metrics = score(p, head, valid, a.denoise, a.seed + 1, a.batch, residual)
             if not math.isfinite(metrics["suffix_ce"]):
                 raise ValueError("Nonfinite validation loss")
             print(step, metrics, flush=True)
@@ -184,7 +189,7 @@ def run(a):
         errors[k] = rel
     meta.update(
         relative_squared_errors=errors,
-        packed=score(decoded, head, valid, a.denoise, a.seed + 1, a.batch),
+        packed=score(decoded, head, valid, a.denoise, a.seed + 1, a.batch, residual),
     )
     print("packed", meta["packed"], flush=True)
     (a.out / "training.json").write_text(
@@ -202,6 +207,7 @@ if __name__ == "__main__":
         p.add_argument("--" + name, type=int, default=v)
     p.add_argument("--bits", type=int, default=6, choices=[4, 5, 6, 8])
     p.add_argument("--lr", type=float, default=0.001)
+    p.add_argument("--residual", action="store_true")
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
     if not data.guarded(args):

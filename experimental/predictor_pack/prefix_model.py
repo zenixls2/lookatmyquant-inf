@@ -55,7 +55,31 @@ def predict(p, context, noisy, alpha):
     return norm(state) @ p["output"].T
 
 
-def sample(p, context, noise, steps):
+def fit_prior(context, clean):
+    """Shared scalar least-squares weights per slot, fitted on training windows only."""
+    x = context.reshape(-1, 4, 2048)[:, [0, 2]].transpose(0, 2, 1).reshape(-1, 2)
+    y = clean.transpose(0, 2, 1).reshape(-1, clean.shape[1])
+    w = np.linalg.lstsq(x, y, rcond=None)[0]
+    if not np.isfinite(w).all():
+        raise ValueError("Invalid residual prior")
+    return w.T.tolist()
+
+
+def prior(context, weights, slots):
+    import mlx.core as mx
+
+    if weights is None:
+        return 0
+    if np.shape(weights) != (slots, 2) or not np.isfinite(weights).all():
+        raise ValueError("Invalid residual coefficients")
+    w = mx.array(weights, mx.float32)
+    return (
+        w[None, :, :1] * context[:, None, :2048]
+        + w[None, :, 1:] * context[:, None, 4096:6144]
+    )
+
+
+def sample(p, context, noise, steps, residual=None):
     """Deterministic DDIM given the starting noise, from alpha=0 to clean."""
     import mlx.core as mx
 
@@ -66,17 +90,24 @@ def sample(p, context, noise, steps):
         a = i / steps
         clean = predict(p, context, x, mx.full((len(x), 1), a, mx.float32))
         if i + 1 == steps:
-            return clean
+            return (
+                clean
+                if residual is None
+                else clean + prior(context, residual, noise.shape[1])
+            )
         eps = (x - a**0.5 * clean) / (1 - a) ** 0.5
         t = (i + 1) / steps
         x = t**0.5 * clean + (1 - t) ** 0.5 * eps
 
 
-def objective(p, head, context, clean, ids, eps, alpha):
+def objective(p, head, context, clean, ids, eps, alpha, residual=None):
     import mlx.core as mx
 
-    noisy = mx.sqrt(alpha[..., None]) * clean + mx.sqrt(1 - alpha[..., None]) * eps
-    y = predict(p, context, noisy, alpha)
+    base = prior(context, residual, clean.shape[1])
+    noisy = (
+        mx.sqrt(alpha[..., None]) * (clean - base) + mx.sqrt(1 - alpha[..., None]) * eps
+    )
+    y = predict(p, context, noisy, alpha) + base
     logits = head(y.astype(mx.bfloat16)).astype(mx.float32)
     logp = mx.take_along_axis(logits, ids[..., None], axis=-1)[..., 0] - mx.logsumexp(
         logits, axis=-1

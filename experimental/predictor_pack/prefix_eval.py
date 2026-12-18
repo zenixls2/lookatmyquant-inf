@@ -57,7 +57,7 @@ def measure(teacher, draft, weights, cfg, prompt, length, seed):
             noise = mx.array(
                 rng.standard_normal((1, width - near, 2048), dtype=np.float32)
             )
-            y = net.sample(weights, context, noise, cfg["denoise"])
+            y = net.sample(weights, context, noise, cfg["denoise"], cfg.get("residual"))
             ext = mx.argmax(teacher.lm_head(y.astype(mx.bfloat16)), axis=-1)
             arms["hybrid"].append([*chain, *np.asarray(ext[0]).tolist()])
             for _ in range(width - near):

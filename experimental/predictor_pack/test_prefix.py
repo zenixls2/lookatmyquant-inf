@@ -7,10 +7,21 @@ import numpy as np
 
 from prefix_data import digest
 from prefix_eval import commit
+from prefix_model import fit_prior
 from prefix_train import prefix_counts, windows
 
 
 class PrefixTests(unittest.TestCase):
+    def test_residual_prior_uses_causal_states(self):
+        context = np.random.default_rng(7).standard_normal((4, 8192), dtype=np.float32)
+        x, _, y, _ = np.split(context, 4, axis=1)
+        clean = np.stack([0.5 * x + 0.25 * y, 0.75 * y - x], axis=1)
+        expected = [[0.5, 0.25], [-1, 0.75]]
+        np.testing.assert_allclose(fit_prior(context, clean), expected, atol=1e-6)
+        context[:, 2048:4096] = 0
+        context[:, 6144:] = 0
+        np.testing.assert_allclose(fit_prior(context, clean), expected, atol=1e-6)
+
     def test_verified_prefix(self):
         ref = [2, 4, 6, 8]
         for i in range(4):

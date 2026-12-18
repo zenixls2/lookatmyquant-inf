@@ -9,13 +9,28 @@ P=$(cd "$(dirname "$0")" && pwd)
 PYTHON=${PYTHON:-python3}
 mkdir "$WORK"
 common=(--runtime "$RUNTIME" --target "$QWEN" --mtp "$MTP")
-"$PYTHON" -B "$P/prefix_data.py" "${common[@]}" \
-  --train "${TRAIN:-$P/examples/train.jsonl}" --valid "${VALID:-$P/examples/valid.jsonl}" \
-  --near "${NEAR:-1}" --tokens "${TOKENS:-14}" --out "$WORK/traces"
+if [[ -n "${CAPTURE_FROM:-}" ]]; then
+  "$PYTHON" -B - "$CAPTURE_FROM" "${NEAR:-1}" "${TOKENS:-14}" <<'PYVERIFY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+doc = json.loads((root / "traces/traces.json").read_bytes())
+if not json.loads((root / "traces.guard.json").read_bytes())["completed"]:
+    raise SystemExit("Incomplete capture")
+if (doc.get("near", 1), doc["tokens"]) != tuple(map(int, sys.argv[2:])):
+    raise SystemExit("Capture width or length mismatch")
+PYVERIFY
+  cp -R "$CAPTURE_FROM/traces" "$CAPTURE_FROM/traces.guard.json" "$WORK/"
+else
+  "$PYTHON" -B "$P/prefix_data.py" "${common[@]}" \
+    --train "${TRAIN:-$P/examples/train.jsonl}" --valid "${VALID:-$P/examples/valid.jsonl}" \
+    --near "${NEAR:-1}" --tokens "${TOKENS:-14}" --out "$WORK/traces"
+fi
 train=(--traces "$WORK/traces" --width "${WIDTH:-128}" --depth "${DEPTH:-2}" \
   --batch "${BATCH:-2}" --slots "${SLOTS:-3}" --denoise "${DENOISE:-2}" \
   --steps "${STEPS:-24}" --every "${EVERY:-6}" --bits "${BITS:-6}" \
   --seed "${SEED:-1234}" --lr "${LR:-0.001}")
+if [[ "${RESIDUAL:-0}" == 1 ]]; then train+=(--residual); fi
 "$PYTHON" -B "$P/prefix_train.py" "${common[@]}" "${train[@]}" --out "$WORK/run"
 repeat=()
 if [[ "${REPEAT:-1}" == 1 ]]; then

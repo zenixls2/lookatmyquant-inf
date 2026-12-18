@@ -184,9 +184,36 @@ token three times and never added a fourth. Continuing MTP added 22
 third tokens and 19 fourth tokens. These overlapping windows on three
 prompts are a pilot. The same test prompts were reused for the comparison.
 
-The next experiment should test whether a learned correction to an MTP
-state predicts the first suffix token more reliably than generating a
-clean state from noise. Train on more distinct prompts and reserve new
-test prompts. Compare against continuing MTP at equal width. Measure
-wall time, memory and target perplexity separately before changing
-inference defaults.
+## Residual diffusion experiment
+
+Set RESIDUAL=1 to fit two scalar coefficients per suffix position by
+least squares on eligible training windows. Each pair combines the prior
+target state and the last MTP mixed prediction. The denoiser operates
+on the difference between the future target state and this estimate.
+Add the estimate once at the end of DDIM, before projecting through the
+shared vocabulary head. Loaders must honor the manifest's config.residual
+field. Earlier evaluators ignore it and cannot evaluate this variant.
+
+Reuse the two-token capture above to keep trajectories identical.
+CAPTURE_FROM copies traces and the original guard report. TRAIN and
+VALID have no effect in this mode. The trainer checks the trace hashes
+and model identity. Keep the original TEST file for a paired comparison.
+
+```bash
+RES="$TWO-residual"
+NEAR=2 SLOTS=2 RESIDUAL=1 CAPTURE_FROM="$TWO" WORK="$RES" bash "$P/train_prefix.sh"
+"$PYTHON" -B "$P/compare_prefix.py" "$TWO" "$RES"
+```
+
+The fitted estimate reduced hidden-state RMSE from 1.964 for the zero
+vector to 1.669 across 16 eligible validation windows. This did not
+translate to better prefix acceptance. At LR=0.001 every validation
+checkpoint added zero suffix tokens. Cross-entropy broke the tie in
+favor of step zero. Both runs exported identical bytes, but the selected
+denoiser was still randomly initialized. On the reused test prompts it
+added one third token in 23 eligible windows and zero fourth tokens.
+
+A validation-only LR=0.0001 run reduced suffix cross-entropy from 6.826
+to 6.080 at step 24 (6.087 after packing). It also added zero validation
+tokens. Keep the production MTP path. Before further tuning, increase
+the number of distinct training prompts and reserve fresh test prompts.

@@ -1583,3 +1583,46 @@ and target verification remain unchanged. This is a heuristic. It can
 alter draft IDs, margins and speculative widths on unseen input.
 The three tuning prompts are regression fixtures. See the
 [optimization board](../../docs/qwen4-optimization-board.md) for timing.
+
+### Optional contiguous expert records
+
+For a compatible split Qwen4 target, precompute one on-disk record per
+expert whose native projection data spans seven regions. Use a fresh
+local build directory. This option enables the pressure overlap recipe
+and leaves the model directory untouched.
+
+```bash
+P=experimental/qwen4_simd
+rtk proxy python3 -B "$P/build_mtp_adaptive.py" --contiguous-experts \
+  --base "$TILED_TARGET" --out "$CONTIGUOUS_BUILD"
+rtk proxy python3 -B "$P/run_pressure.py" --gpu --prefill-down \
+  --build "$CONTIGUOUS_BUILD" --weights "$MTP" --prompt "$PROMPT" --out "$RESULT"
+```
+
+The native index supplies all seven offsets and sizes. The offline packer
+copies codes, scales and sign bits directly, checks the bytes as it goes
+and records a SHA-256 digest. The builder separately hashes the completed
+file before publishing the export. The tested checkpoint produced 1,345
+records and a 1,245,530,560-byte `experts.bin` (1.16 GiB). The number of
+records and total size come from the model. Existing contiguous experts
+still read directly from the original files.
+
+Build and run on the same machine. Keep the model and build read-only
+during inference. The loader checks the ordered mapping and local file
+identities, including inodes, sizes and change timestamps. It keeps the
+original layer banks and reader pool. The fast check assumes immutable
+files and avoids hashing the entire payload on every request. Rebuild
+after copying, editing or replacing weights or the pack. To recheck
+the full digest and exercise native rejection of a same-size replacement,
+run the integration tests from the inference checkout.
+
+```bash
+(cd "$P" && Q4_PACK_TEST_BUILD="$CONTIGUOUS_BUILD" \
+  rtk proxy python3 -B -m unittest test_contiguous_experts)
+```
+
+Use absolute paths and a fresh result directory. For paired comparisons,
+build the control with `--pressure-overlap` alone. Keep prefill settings
+identical. Record offline build cost and worker startup separately from
+the request timer. The [optimization board](../../docs/qwen4-optimization-board.md)
+reports the experimental timing and variability.

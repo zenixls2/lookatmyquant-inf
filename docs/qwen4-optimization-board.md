@@ -127,3 +127,11 @@ The two grouped-output runs took 4994.429 and 4995.774 ms.
   with checkpoint identity and byte verification. Include packing and
   startup costs separately. The timed stock runs reached 28.006 and
   27.814 tok/s in 6.076 and 6.081 s. Full quality remains unproven.
+* **Regenerate the packed records with `--contiguous-experts`.** Build
+  225 puts the optional file in the local adaptive export. It derives
+  offsets from the source index and verifies the bytes before publishing.
+  The native loader rejected an equal-length replacement. Stock, code
+  and documentation matched Build 214 first logits, 128 IDs, all draft
+  KV hashes, route keys and miss bytes. The unpaired repository stock
+  check reached 24.049 tok/s in 7.234 s. Keep the standard layout as
+  default. Earlier scheduler perplexity results do not qualify this build.

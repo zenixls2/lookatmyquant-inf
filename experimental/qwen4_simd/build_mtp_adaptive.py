@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
+import contiguous_experts as contiguous
 import build_mtp as mtp
 import build_mtp_compact as compact
 import build_mtp_packed as packed
@@ -459,6 +460,16 @@ def check(root):
     else:
         recipes.append({**recipes[0], 'build_mtp_adaptive.py':
                         '379f23b8d2b7078c9cacb0c0518214cb6b84ea1f5bf4577fbcc27861d031dc6e'})
+    coalesced = doc.get('contiguous_experts', False)
+    contiguous.validate(coalesced, pressure)
+    if coalesced:
+        recipes = [contiguous.inputs(recipes[0])]
+        contiguous.check(root, doc.get('expert_pack'), doc['variants'][mtp.ARM]['sources'])
+    else:
+        if 'expert_pack' in doc:
+            raise ValueError('Unexpected expert pack')
+        recipes.append({**recipes[0], 'build_mtp_adaptive.py':
+                        '9c1fa1152f85b8b54a4bc324c71c6853827e7e3a7ffdb7ba4055a8f32a974fce'})
     if not output_grid:
         recipes.append({**recipes[0], 'build_mtp_adaptive.py': 'f25e0b81d5e5a0587f05773567138edb96f21922478339fa7226f255855bb96b'})
     if not ranked and not output_grid:
@@ -496,7 +507,8 @@ def validate_grid(enabled, eight, reuse, scatter):
         raise ValueError('Output grid requires adaptive prompt expert reuse without scatter rows')
 
 
-def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, boundaries=False, ple_tiles=False, warm_chain=False, temporal=False, causal=False, packed_draft=False, prompt_hc8=False, cross_prompt=False, async_history=False, prepare_stage=False, reuse_prompt_experts=False, *, dflash=False, scatter=False, ranked=False, output_grid=False, pressure=False, cascade=False):
+def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, boundaries=False, ple_tiles=False, warm_chain=False, temporal=False, causal=False, packed_draft=False, prompt_hc8=False, cross_prompt=False, async_history=False, prepare_stage=False, reuse_prompt_experts=False, *, dflash=False, scatter=False, ranked=False, output_grid=False, pressure=False, cascade=False, coalesced=False):
+    contiguous.validate(coalesced, pressure)
     validate_cascade(cascade, pressure)
     validate_pressure(pressure, ranked, output_grid, packed_draft, async_history, dflash)
     validate_grid(output_grid, eight, reuse_prompt_experts, scatter)
@@ -519,6 +531,8 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
         recipe = pressure_inputs(recipe)
     if cascade:
         recipe = cascade_inputs(recipe)
+    if coalesced:
+        recipe = contiguous.inputs(recipe)
     variant = doc['variants'][mtp.ARM]
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
@@ -595,6 +609,9 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
         if cascade:
             install_cascade(src)
             doc['draft_cascade'] = True
+        if coalesced:
+            doc['expert_pack'] = contiguous.install(src, result, model)
+            doc['contiguous_experts'] = True
         extra = []
         if dflash:
             extra = draft_object(src, work)
@@ -619,6 +636,8 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
             current = pressure_inputs(current)
         if cascade:
             current = cascade_inputs(current)
+        if coalesced:
+            current = contiguous.inputs(current)
         if current!=recipe or digest(base/'build.json')!=original or inventory(src)!=sources:
             raise ValueError('Adaptive source changed during compilation')
         variant.update(files=files, sources=sources)
@@ -626,6 +645,8 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
                    stream=digest(result/'stream'), eight=eight, verify_slots_per_layer=64 if eight else 32)
         (result/'build.json').write_text(json.dumps(doc, indent=2, sort_keys=True))
         check(result)
+        if coalesced:
+            contiguous.check(result, doc['expert_pack'], sources, full=True)
         result.rename(out)
 
 
@@ -672,8 +693,10 @@ if __name__=='__main__':
                         help='Build wide ranked MTP with overlapped prompt and decode expert reads')
     parser.add_argument('--draft-cascade', action='store_true',
                         help='Screen packed MTP rows on GPU and enable pressure overlap')
+    parser.add_argument('--contiguous-experts', action='store_true',
+                        help='Pack seven-span experts into a local file and enable pressure overlap')
     args = parser.parse_args()
-    if args.draft_cascade:
+    if args.draft_cascade or args.contiguous_experts:
         args.pressure_overlap = True
     if args.pressure_overlap:
         args.ranked_experts = args.output_grid = args.async_history = args.packed_draft = True
@@ -704,4 +727,4 @@ if __name__=='__main__':
     if args.eight and args.concurrent_projections:
         parser.error('--concurrent-projections requires the adaptive verifier')
     build(args.base.resolve(strict=True), args.out.resolve(), args.eight, args.overlap, args.concurrent_projections, args.concurrent_moe,
-          args.group_boundaries, args.tile_ple, args.warm_chain, args.temporal_gdn, args.causal_rows, args.packed_draft, args.prompt_hc8, args.cross_prompt, args.async_history, args.prepare_stage, args.reuse_prompt_experts, scatter=args.scatter_rows, ranked=args.ranked_experts, output_grid=args.output_grid, pressure=args.pressure_overlap, cascade=args.draft_cascade)
+          args.group_boundaries, args.tile_ple, args.warm_chain, args.temporal_gdn, args.causal_rows, args.packed_draft, args.prompt_hc8, args.cross_prompt, args.async_history, args.prepare_stage, args.reuse_prompt_experts, scatter=args.scatter_rows, ranked=args.ranked_experts, output_grid=args.output_grid, pressure=args.pressure_overlap, cascade=args.draft_cascade, coalesced=args.contiguous_experts)

@@ -135,3 +135,43 @@ The two grouped-output runs took 4994.429 and 4995.774 ms.
   KV hashes, route keys and miss bytes. The unpaired repository stock
   check reached 24.049 tok/s in 7.234 s. Keep the standard layout as
   default. Earlier scheduler perplexity results do not qualify this build.
+* **Keep a separate Metal submission for shared rows.** Builds 226–228
+  used the Build 214 scheduler with prefill down and the M3 contract
+  above. Bounded ARM polling saved 16 and 25 ms of event return latency
+  at a cost of about 428 ms extra CPU per request. Moving one shared row
+  after the router signal changed decode by −79 and +87 ms. Moving all
+  shared rows eliminated 1,628 submissions but delayed the next router
+  handoff. No host receipt preceded producer completion. The paired
+  stock results below exclude the opener. All accepted 83 of 110 drafts.
+
+  | Build 228 | First token ms | Decode tok/s | Request ms |
+  |---|---:|---:|---:|
+  | Separate A1 | 1768.09 | 26.102 | 6633.82 |
+  | Fused B1 | 1654.01 | 25.341 | 6665.73 |
+  | Fused B2 | 1662.26 | 25.655 | 6612.54 |
+  | Separate A2 | 1700.96 | 27.232 | 6364.75 |
+
+  The shorter join waits hid a regression. Compare consecutive signal
+  intervals on the critical path. Their sums rose 197 and 275 ms.
+* **Use verified history to study near ties in the last MTP slot.**
+  Build 229 stores the 2048-float head input for each verified proposal
+  through the first mismatch, labeled by Qwen4. Drop the rejected suffix.
+  When the last draft gap is below one, search previous rows labeled
+  with either of the top two IDs. A NEON cosine above 0.5 lets the
+  nearest row break the tie before normal target verification. Editing
+  only the last slot preserves preceding draft inputs. State costs
+  about 1 MiB per request. Reset it on every prompt.
+  On the development documentation prompt, the seven edits matched
+  independent replay. Four corrected a miss, one lost a hit and two
+  still missed. Verification fell from 55 to 53 passes and 166 to 160
+  rows. Acceptance rose from 72/111 to 74/107. Excluding the opener,
+  request time fell from 7086 to 6982 ms and from 6984 to 6823 ms
+  in reverse order. Stock had zero edits and still needed 44 passes.
+  Stock A reached 28.508 tok/s in 6056 ms and B reached 28.707 tok/s
+  in 5953 ms. Timing drift cannot be credited to better proposals.
+  The additional documentation window had four edits and fell from
+  56 to 55 passes at 153 rows each. Decode saved 90 ms of the 291 ms
+  request difference. Code had no edits, stayed at 40 passes and took
+  60 ms longer. All eleven runs matched target IDs, first logits and
+  common KV hashes. Keep in the lab pending broader transfer evidence.
+  The ongoing Build 214 quality grid cannot qualify this worker.

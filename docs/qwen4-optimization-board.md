@@ -61,3 +61,12 @@ The two grouped-output runs took 4994.429 and 4995.774 ms.
   The tiled requests took 6042 and 5977 ms. Decode timing varied much
   more than the 3 ms mean CPU saving. Keep this in the lab and prioritize
   verification costs over further prompt KV microbenchmarks.
+* **Prove a draft rejection before finishing the vocabulary.** In Build
+  220, once the proposed token has a finite target score, any strictly
+  higher finite score rules it out. Keep the correction row and finish
+  every earlier row. A Metal reduction over 65,569 packed scores let us
+  skip suffix arithmetic for 62 of 426 rows across three prompts. All
+  90,388,480 remaining FP32 scores matched by hash. On stock, joint and
+  quad head time averaged 346.87 ms before and 346.79 ms after. Shared
+  trellis decoding still runs. Keep this in the lab. Future work should
+  reduce the weight reads or number of verification passes themselves.

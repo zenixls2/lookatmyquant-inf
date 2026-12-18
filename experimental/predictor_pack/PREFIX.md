@@ -1,0 +1,160 @@
+# Train a Qwen4 MTP and diffusion checkpoint on Apple Silicon
+
+This experiment freezes the Qwen4-35B-A3B split LookAtMyQuant target and
+its existing one-layer MTP. A new, small bidirectional Transformer learns
+to denoise the next few final-mixer vectors together. Only the extension
+gets optimizer updates. The pilot is a training fixture. Keep the existing
+MTP for inference until a separate evaluation demonstrates a gain.
+
+## Reproduce the pilot
+
+Use macOS arm64, AC power, Xcode command line tools, Git and Python
+3.12.11. Start at the inference checkout. Keep weights, prompts, traces
+and generated artifacts outside Git. The run is local after setup.
+
+```bash
+P="$PWD/experimental/predictor_pack"
+python3.12 -m venv "$HOME/.venvs/qwen-prefix"
+export PYTHON="$HOME/.venvs/qwen-prefix/bin/python"
+"$PYTHON" -m pip install -r "$P/requirements-prefix.txt"
+export RUNTIME="$HOME/src/lamq-prefix-runtime"
+git clone https://github.com/ShinMegamiBoson/lookatmyquant.git "$RUNTIME"
+git -C "$RUNTIME" checkout --detach 064fb7f3f8c4b692e6174ed8834ba1cc666852b9
+export QWEN="$PWD/models/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB"
+export MTP="$HOME/models/qwen4-mtp"
+export WORK="$HOME/qwen-prefix-pilot"
+bash "$P/train_prefix.sh"
+```
+
+Set QWEN and MTP to local copies of the [split target](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB/tree/ce78139216fcda3969520ac059ec0f1364ce27b1)
+and [packed MTP](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-mtp/tree/7cf7f0d15112f5cad4490372b5d62bc2093420af).
+The target includes the cold experts and PLE files. The training
+scripts check the runtime revision and hash local weights. The GPU
+guard serializes jobs and records memory use. Use a fresh WORK directory
+with an existing parent. Keep other Qwen4 jobs off the GPU.
+
+The default run captures five greedy trajectories, trains twice on the
+same traces and checks exact equality of the packed payload, manifest
+and training report. It then tests the assembled checkpoint on three
+new prompts. Use REPEAT=0 for one training pass. Save the runtime commit,
+environment, input JSONL, traces.json, training.json, guard reports and
+test.json alongside the checkpoint. Hardware and software changes can
+affect reductions, token ties and bitwise reproducibility.
+
+## What the model sees
+
+For an anchor token at position i the conditioning vector contains
+four 2,048-channel features. They are the target final-mixer state at
+i−1, the anchor embedding, MTP's mixed prediction and the embedding
+of MTP's greedy token at i+1. MTP uses its causal history. The future
+target states are labels only. A three-slot extension predicts states
+at i+1 through i+3. The shared frozen vocabulary head turns these into
+proposals at i+2 through i+4. A rejected MTP token invalidates all
+three. Training skips such windows. Evaluation counts them as zero.
+
+The forward diffusion process mixes a clean vector with Gaussian
+noise using square-root signal and noise weights. Half the default
+batch starts at pure noise. The rest uses random signal levels.
+The denoiser predicts clean states. MLX differentiates through the frozen
+quantized 248,320-token output head. The objective combines position-
+weighted token cross entropy, hidden-state MSE and a reward for the
+product of correct-token probabilities up through each position. That
+product is a surrogate. Actual acceptance requires consecutive greedy
+matches. DDIM sampling starts from seeded noise without target labels.
+
+The evaluation script generates the reference with stock routing and
+BF16 KV, one greedy target step at a time. It compares equally long
+chains at every eligible anchor and discards each speculative MTP cache
+suffix. Replay consumes the matching prefix plus the target's correction
+or bonus. Overlapping windows are correlated. This measures acceptance
+potential, not production throughput. The script does not schedule GPU
+overlap or implement a production verifier.
+
+## Train on a corpus
+
+Use three separate UTF-8 JSONL files with one nonempty prompt per line,
+for example `{"prompt":"Write a function that merges two sorted lists."}`.
+Split by document before extracting prompts. Exact duplicates after
+truncation are rejected. Remove near duplicates separately. Include
+different domains and languages, long identifiers and unfamiliar text.
+Default truncation is 128 prompt tokens. Generation uses a fixed token
+budget, including any special tokens. Start with bounded shards because
+the trainer currently materializes all windows in host memory.
+
+```bash
+export TRAIN="$HOME/data/train.jsonl" VALID="$HOME/data/valid.jsonl" TEST="$HOME/data/test.jsonl"
+export WORK="$HOME/qwen-prefix-run-02"
+TOKENS=32 STEPS=1000 EVERY=100 WIDTH=256 DEPTH=3 BATCH=2 \
+  SLOTS=3 DENOISE=2 BITS=6 SEED=1234 LR=0.0003 REPEAT=0 bash "$P/train_prefix.sh"
+```
+
+This is an example configuration. Adjust batch size for memory. Choose
+1–7 suffix slots, widths 64/128/256/512 and LM4/5/6/8 weights. Keep
+the final test split untouched during tuning. Validation selects the
+most extra consecutive matches, breaking ties by lower suffix cross
+entropy. Step zero is eligible. Inspect best_step before treating the
+result as trained. The FP32 best.safetensors stores the extension only.
+Runs restart from the seed without optimizer resume.
+
+For a newly trained **base MTP**, use [the native MTP training recipe](README.md#train-from-random-initialization)
+first and set MTP to its mtp-lamq directory. Regenerate all traces for
+the new base. A random or weak base can leave no correct windows.
+The pilot uses the published base because it already predicts useful
+first tokens.
+
+## Checkpoint contract
+
+The local bundle is versioned `lamq2-experimental-qwen4-prefix-v1`.
+This is a project-specific experimental layout. Compatibility with
+external LAMQ2 readers is unverified. The original qwen4-mtp-1 directory
+is copied intact for native use. The target stays external.
+
+- checkpoint/bundle.json inventories all component hashes.
+- checkpoint/mtp/ contains the frozen packed near-term model.
+- checkpoint/diffusion/ contains the extension SafeTensors, quantization
+  metadata, architecture and exact target and MTP fingerprints.
+- checkpoint/training.json contains the seed, parameter count, loss
+  and exact prefix metrics before and after quantization.
+
+The C++ encoder rotates and packs each large matrix with the target's
+Lloyd–Max table. Position and time matrices stay BF16. The independent
+NumPy reader unpacks symbols, reverses the rotation and checks the
+decoded weights against the selected checkpoint. MLX evaluation expands
+the extension into floating point. The native decoder cannot yet consume
+the diffusion extension directly.
+
+## Pilot evidence and audits
+
+Run these checks after the recipe completes. The first one hashes the
+bundle and all captured traces, validates the guard reports and checks
+that repeated runs used the same selected weights and training metrics.
+
+```bash
+"$PYTHON" -B "$P/check_prefix.py" "$WORK"
+"$PYTHON" -B -m unittest discover -s "$P" -p test_prefix.py
+```
+
+The local M3 pilot used 1,966,720 trainable parameters, width 128,
+two layers, two DDIM passes, three suffix slots and LM6. Three training
+prompts provided 29 usable windows. Two validation prompts provided
+20 overlapping windows. Step 18 of 24 was selected with 19 correct MTP
+first tokens and two additional correct suffix tokens. Packing preserved
+those counts. The extension SafeTensors SHA-256 was
+`3e3b0571d85835cffc1d5eaf70afff297eb54afbad921c36798d068ab0e7be9e`.
+
+The three separate test prompts each yielded nine comparable starts.
+The table counts windows matching at least the indicated prefix length.
+Both arms have the same initial MTP token and four draft slots.
+
+| Arm | ≥1 | ≥2 | ≥3 | ≥4 | Mean accepted prefix |
+|---|---:|---:|---:|---:|---:|
+| Repeated MTP | 25 | 23 | 22 | 19 | 3.296 |
+| MTP plus diffusion | 25 | 1 | 0 | 0 | 0.963 |
+
+This tiny corpus tests training and export mechanics. The extension
+currently gives up most of the useful MTP suffix. For a larger experiment,
+track the second-position conditional acceptance first. If it stays low,
+compare a two-token MTP prefix with the one-token prefix before increasing
+the diffusion width. Keep the same total proposal length and fresh test
+prompts. Measure wall time, memory and the target's corpus perplexity
+separately before changing inference defaults.

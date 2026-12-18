@@ -1,5 +1,7 @@
 # Train and pack speculative predictors
 
+See [Qwen4 prefix-aware diffusion training](PREFIX.md) for the Apple Silicon hybrid checkpoint workflow.
+
 ## Train from random initialization
 
 Use Apple Silicon, Xcode command line tools, Python 3.12, NumPy,

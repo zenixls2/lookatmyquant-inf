@@ -1,0 +1,3 @@
+{"prompt":"Complete the following Python function which returns the last element of a list or None if it is empty.\n\ndef last_or_none(items):\n    "}
+{"prompt":"List the first twelve positive multiples of five in increasing order.\nAnswer: 5, 10,"}
+{"prompt":"Describe why an index can speed up database queries in two sentences.\n\nAn index"}

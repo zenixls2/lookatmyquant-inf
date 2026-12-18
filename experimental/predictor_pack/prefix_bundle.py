@@ -4,10 +4,23 @@ import argparse
 import json
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 
 from prefix_data import MTP_FILES, digest
 from prefix_pack import FORMAT
+
+
+def copy_weight(source, dest):
+    """Copy into the fresh bundle, sharing disk blocks on APFS when possible."""
+    if sys.platform == "darwin" and source.stat().st_size >= 1024 * 1024:
+        # macOS cp falls back to an ordinary copy across volumes.
+        subprocess.run(
+            ["/bin/cp", "-c", source.resolve(strict=True), dest.absolute()], check=True
+        )
+    else:
+        shutil.copyfile(source, dest)
 
 
 def bundle(mtp, run, out, repeat=None):
@@ -36,7 +49,7 @@ def bundle(mtp, run, out, repeat=None):
         (root / "diffusion").mkdir()
         for name in MTP_FILES:
             dest = root / "mtp" / name
-            shutil.copyfile(mtp / name, dest)
+            copy_weight(mtp / name, dest)
             if digest(dest) != ext["identity"]["mtp"][name]:
                 raise ValueError("Wrong MTP " + name)
         for name in ("extension.safetensors", "manifest.json"):

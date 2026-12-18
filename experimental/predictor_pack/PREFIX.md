@@ -33,6 +33,11 @@ scripts check the runtime revision and hash local weights. The GPU
 guard serializes jobs and records memory use. Use a fresh WORK directory
 with an existing parent. Keep other Qwen4 jobs off the GPU.
 
+On macOS, the bundler uses `cp -c` for large frozen MTP weights. On
+APFS, repeated checkpoints can share those disk blocks until a write.
+Each bundle remains self-contained even if the original is removed.
+Allow space for a full copy when saving across volumes.
+
 The default run captures five greedy trajectories, trains twice on the
 same traces and checks exact equality of the packed payload, manifest
 and training report. It then tests the assembled checkpoint on three

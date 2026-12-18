@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 import numpy as np
 
+from prefix_bundle import copy_weight
 from prefix_data import digest
 from prefix_eval import commit
 from prefix_model import fit_prior
@@ -21,6 +22,19 @@ class PrefixTests(unittest.TestCase):
         context[:, 2048:4096] = 0
         context[:, 6144:] = 0
         np.testing.assert_allclose(fit_prior(context, clean), expected, atol=1e-6)
+
+    def test_independent_weight_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for n in (16, 1024 * 1024):
+                src, out = root / f"weight {n}", root / f"bundle {n}"
+                src.write_bytes(b"x" * n)
+                copy_weight(src, out)
+                self.assertEqual(digest(src), digest(out))
+                self.assertFalse(src.samefile(out))
+                with out.open("r+b") as f:
+                    f.write(b"y")
+                self.assertEqual(src.read_bytes(), b"x" * n)
 
     def test_verified_prefix(self):
         ref = [2, 4, 6, 8]

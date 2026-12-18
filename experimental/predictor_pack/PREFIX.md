@@ -97,7 +97,27 @@ overlap or implement a production verifier.
 
 ## Train on a corpus
 
-Use three separate UTF-8 JSONL files with one nonempty prompt per line,
+To prepare balanced splits on CPU, put one UTF-8 document per .txt file
+under each domain directory, for example corpus/code and corpus/prose.
+Use a fresh output directory outside the corpus. The following example
+selects 24 training, six validation and six test documents per domain.
+
+```bash
+DATA="$HOME/qwen-prefix-data"
+"$PYTHON" -B "$P/prepare_prompts.py" --target "$QWEN" --corpus "$HOME/corpus" \
+  --out "$DATA" --counts 24 6 6 --seed 1234
+export TRAIN="$DATA/train.jsonl" VALID="$DATA/valid.jsonl" TEST="$DATA/test.jsonl"
+```
+
+The seed and document contents determine the ordering within each domain.
+Each selected document contributes one opening of up to 2048 characters.
+The script checks for duplicate 128-token openings and normalized text
+collisions across all splits. Remove boilerplate and near duplicates
+before splitting. Keep the input snapshot fixed when comparing models.
+Adding documents can move old test examples into training. Save splits.json
+and the three files privately. They contain source text and hashes.
+
+Alternatively, use three separate UTF-8 JSONL files with one nonempty prompt per line,
 for example `{"prompt":"Write a function that merges two sorted lists."}`.
 Split by document before extracting prompts. Exact duplicates after
 truncation are rejected. Remove near duplicates separately. Include
@@ -107,7 +127,7 @@ budget, including any special tokens. Start with bounded shards because
 the trainer currently materializes all windows in host memory.
 
 ```bash
-export TRAIN="$HOME/data/train.jsonl" VALID="$HOME/data/valid.jsonl" TEST="$HOME/data/test.jsonl"
+# Set TRAIN, VALID and TEST to the three files before running.
 export WORK="$HOME/qwen-prefix-run-02"
 TOKENS=32 STEPS=1000 EVERY=100 WIDTH=256 DEPTH=3 BATCH=2 \
   SLOTS=3 DENOISE=2 BITS=6 SEED=1234 LR=0.0003 REPEAT=0 bash "$P/train_prefix.sh"

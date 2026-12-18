@@ -1,5 +1,7 @@
 # Research results
 
+See the [Qwen4 optimization bulletin board](qwen4-optimization-board.md) for the current Apple Silicon experiments.
+
 Historical results on an Apple M3 with 24 GB unified memory, using the
 Inkling-2-Mini-LookAtMyQuant-3.9GB checkpoint. The throughput records below
 are from the preceding research lab; the quality results were also reproduced

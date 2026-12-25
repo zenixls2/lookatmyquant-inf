@@ -23,18 +23,35 @@ static int vector(const tensor *t,size_t n) {
     return t && t->rank==1 && t->shape[0]==n && t->bytes>0;
 }
 
+/* Periodic scalar trellises encode an average number of bits per weight.
+ * Check the exact rate against the named format; never round k to an int. */
+static int bucket_rate(json_object *b,const char *format) {
+    static const struct { const char *name; double rate; } periodic[]={
+        {"rtr1p5",1.5},{"rtr2p25",2.25},{"rtr2p5",2.5},
+        {"rtr2p75",2.75},{"rtr3p5",3.5}
+    };
+    for (size_t i=0;i<sizeof(periodic)/sizeof(periodic[0]);++i) {
+        if (strcmp(format,periodic[i].name)) continue;
+        json_object *k=json_object_object_get(b,"k");
+        return json_object_is_type(k,json_type_double) &&
+               json_object_get_double(k)==periodic[i].rate;
+    }
+    size_t k;
+    return number(b,"k",&k) && k;
+}
+
 int component_buckets_check(const checkpoint_part *p,size_t hidden) {
     if (!p || !hidden || !json_object_is_type(p->metadata,json_type_array)) return 0;
     size_t count=json_object_array_length(p->metadata), total=0;
     if (!count) return 0;
     for (size_t i=0;i<count;++i) {
         json_object *b=json_object_array_get_idx(p->metadata,i), *opt;
-        size_t id,rows,k;
+        size_t id,rows;
         if (!json_object_is_type(b,json_type_object) ||
             !number(b,"kb",&id) || !number(b,"rows",&rows) || !rows ||
-            !number(b,"k",&k) || !k ||
             !json_object_object_get_ex(b,"opt",&opt) ||
-            !json_object_is_type(opt,json_type_string) || rows>SIZE_MAX-total) return 0;
+            !json_object_is_type(opt,json_type_string) ||
+            !bucket_rate(b,json_object_get_string(opt)) || rows>SIZE_MAX-total) return 0;
         for (size_t j=0;j<i;++j) {
             size_t previous;
             if (!number(json_object_array_get_idx(p->metadata,j),"kb",&previous) ||
@@ -68,7 +85,11 @@ int component_decoder_check(const checkpoint_part *p,size_t layer) {
     json_object *v;
     int has_groups=json_object_object_get_ex(p->metadata,"n_rg",&v);
     int has_rows=json_object_object_get_ex(p->metadata,"rg_rows",&v);
-    if (!number(p->metadata,"layer",&id) || id!=layer ||
+    int legacy=json_object_object_get_ex(p->metadata,"layer",&v);
+    int indexed=json_object_object_get_ex(p->metadata,"layer_idx",&v);
+    if ((!legacy && !indexed) ||
+        (legacy && (!number(p->metadata,"layer",&id) || id!=layer)) ||
+        (indexed && (!number(p->metadata,"layer_idx",&id) || id!=layer)) ||
         has_groups!=has_rows ||
         (has_groups && (!number(p->metadata,"n_rg",&declared_groups) ||
                         !declared_groups ||

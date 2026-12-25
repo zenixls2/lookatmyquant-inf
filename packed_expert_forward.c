@@ -132,6 +132,11 @@ static int projection(const expert_side *side, const expert_fallback_side *view,
         (!side->has_row_groups && side->groups != 1) ||
         !signs->data || signs->rank != 1 || signs->shape[0] != n || signs->count != n)
         return 0;
+    /* A mixed checkpoint must never silently run a subset of its experts
+     * through the legacy CPU decoder depending on the current routes. */
+    if (!side->has_row_groups && side->signs_out) return 0;
+    for (unsigned f=8; f<INKLING_EXPERT_COUNT; ++f)
+        if (side->slabs[f].codes) return 0;
     size_t slots = tokens*top_k, rows = m/side->groups;
     if (!x_div || slots > SIZE_MAX/sizeof(*ids) || slots/x_div > SIZE_MAX/sizeof(float)/n ||
         slots > SIZE_MAX/sizeof(float)/m) return 0;

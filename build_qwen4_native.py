@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from tools.exporters.export_qwen4_project import project_source
+from tools.exporters.export_qwen4_project import DEFAULT_UPSTREAM, pinned_revision, project_source
 from tools.exporters.export_qwen4_shared import attn_source, shared_source
 
 
@@ -74,6 +74,8 @@ def build(out, model, upstream, shaders_only, compare_tail=False, diagnostic_dum
     out.mkdir(parents=True, exist_ok=True)
     shaders = out / "shaders"
     with tempfile.TemporaryDirectory(dir=out) as tmp:
+        revision = pinned_revision(upstream)
+        print(f"Qwen4 upstream: {revision}")
         stage = Path(tmp)
         # Keep exported .metal files independently recompilable by downstream builds.
         for header in sorted(ROOT.glob("lamq_*.metalh")):
@@ -86,6 +88,8 @@ def build(out, model, upstream, shaders_only, compare_tail=False, diagnostic_dum
                             "-c", src, "-o", air], check=True)
             subprocess.run(["xcrun", "metallib", air, "-o", src.with_suffix(".metallib")],
                            check=True)
+        if pinned_revision(upstream) != revision:
+            raise ValueError("Upstream changed during shader export")
         shaders.mkdir(exist_ok=True)
         for path in stage.glob("*.metal*"):
             path.replace(shaders / path.name)
@@ -119,8 +123,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "build/qwen4")
     parser.add_argument("--model", type=Path, default=os.getenv("QWEN4_SPLIT_MODEL", MODEL))
-    parser.add_argument("--upstream", type=Path,
-                        default=os.getenv("QWEN4_UPSTREAM", Path.home() / "qwen4-upstream-review"))
+    parser.add_argument("--upstream", type=Path, default=DEFAULT_UPSTREAM)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--shaders-only", action="store_true")
     mode.add_argument("--compare-tail", action="store_true",

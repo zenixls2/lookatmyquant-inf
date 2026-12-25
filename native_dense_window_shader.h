@@ -76,7 +76,7 @@
     "}}}}\n"
 
 #define NDP_WINDOW_RTR4_INTERLEAVED \
-    "{constexpr uint K=4u,G=1u;\n" \
+    "{constexpr uint K=4u;\n" \
     NDP_WINDOW_CHUNK \
     "uint wpr=n*K/32u,word=(n-c-16u)*K/32u;\n" \
     "const device uint4* words=(const device uint4*)codes+(ulong)(r0/4u)*wpr+word;\n" \
@@ -89,6 +89,17 @@
     "float w=float(((threadgroup half*)staged4)[v&4095u]);" NDP_WINDOW_ACCUM \
     "}}}}\n"
 
+#define NDP_WINDOW_RTR \
+    "{uint bits=ndp_prefix(n,k);\n" \
+    NDP_WINDOW_CHUNK \
+    "for(uint r=0;r<4u;++r){if(r0+r>=m)continue;\n" \
+    "auto row=(const device uint*)codes+(ulong)(r0+r)*(bits/32u);\n" \
+    "for(uint i=0;i<16u;++i){constexpr uint j=0;\n" \
+    "float w=float(((threadgroup half*)staged4)[ndp_state(row,bits,c+i,k)]);\n" \
+    NDP_WINDOW_ACCUM "}}}}\n"
+
+/* LM5 starts alternating 16-column windows at word phases 0 and 16.
+ * Both phases span exactly three words; the last window ends on a boundary. */
 #define NDP_WINDOW_LM(K) \
     "{constexpr uint K=" QKV_STRING(K) ";\n" \
     NDP_WINDOW_CHUNK \
@@ -96,11 +107,11 @@
     "#pragma unroll\n" \
     "for(uint r=0;r<4u;++r){if(r0+r>=m)continue;\n" \
     "const device uint* src=(const device uint*)codes+(ulong)(r0+r)*wpr+c*K/32u;\n" \
-    "uint words[K/2];\n" \
+    "uint words[(K+1)/2];\n" \
     "#pragma unroll\n" \
-    "for(uint q=0;q<K/2u;++q)words[q]=src[q];\n" \
+    "for(uint q=0;q<(K+1u)/2u;++q)words[q]=src[q];\n" \
     "#pragma unroll\n" \
-    "for(uint i=0;i<16u;++i){constexpr uint j=0;uint bit=i*K,bw=bit/32u,off=bit%32u;\n" \
+    "for(uint i=0;i<16u;++i){constexpr uint j=0;uint bit=c*K%32u+i*K,bw=bit/32u,off=bit%32u;\n" \
     "uint v=words[bw]>>off;if(off+K>32u)v|=words[bw+1u]<<(32u-off);\n" \
     "float w=((const device float*)table)[v&((1u<<K)-1u)];\n" \
     NDP_WINDOW_ACCUM "}}}}\n"

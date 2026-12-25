@@ -15,7 +15,7 @@ enum native_target_embedding_buffer {
     NTE_LEVELS, NTE_LUTS, NTE_SIGNS, NTE_NORM, NTE_OUTPUT, NTE_BUFFER_COUNT
 };
 
-typedef struct { uint32_t rows, k; } native_target_head_bucket;
+typedef struct { uint32_t rows; double k; } native_target_head_bucket;
 /* tiled: 0 = direct, 1 = persistent four-row, 2 = persistent eight-row register cache,
  * 3 = persistent four-row word-interleaved, 4 = persistent four-row paired tokens. */
 typedef struct { uint32_t tokens, hidden, vocabulary, buckets; float cap; uint32_t tiled; } native_target_head_config;
@@ -59,10 +59,12 @@ static inline int native_target_head_sizes(native_target_head_config c,
         !isfinite(c.cap) || !b.rows || b.rows>c.vocabulary ||
         c.tokens>UINT32_MAX/c.hidden || c.tokens>UINT32_MAX/b.rows) return 0;
     int lm=b.k==6 || b.k==8;
-    if ((!lm && (b.k<1 || b.k>4)) || c.hidden*b.k%(lm?8:32)) return 0;
-    bytes[NTH_CODES]=(size_t)b.rows*c.hidden*b.k/8;
+    if (!lm && !(b.k>=1 && b.k<=4)) return 0;
+    uint32_t rate2=(uint32_t)(2*b.k);
+    if (rate2!=2*b.k || c.hidden*rate2%(lm?16:64)) return 0;
+    bytes[NTH_CODES]=(size_t)b.rows*c.hidden*rate2/16;
     bytes[NTH_SCALES]=(size_t)b.rows*4;
-    bytes[NTH_TABLE]=(lm?(1u<<b.k):4096u)*4;
+    bytes[NTH_TABLE]=(lm?(1u<<(rate2/2)):4096u)*4;
     bytes[NTH_SIGNS]=(size_t)c.hidden*4;
     return 1;
 }

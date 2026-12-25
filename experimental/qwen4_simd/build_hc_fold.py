@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from build_port import DEFAULT_MODEL, HERE, ROOT, digest, inventory
+from build_port import DEFAULT_MODEL, HERE, ROOT, digest, inventory, apply_local
 import build_lm5_scaled as scaled
 
 ARM = 'hc_fold'
@@ -45,23 +45,52 @@ def sources(src):
     return updated
 
 
+def specialize_attention(path):
+    # 0.8.14 already stages both RTR4 and LM levels. Preserve its barrier
+    # and matrix loop, with the same row tiling as the older HC experiment.
+    text = path.read_text()
+    _, columns, rows, mask = path.stem.split('_')
+    rps = 1 if rows == '512' else 2
+    if columns == '4096':
+        rps = {'1024': 1, '2048': 4, '64': 2}[mask]
+    for old, new in [('#define RPS 2u', f'#define RPS {rps}u'),
+                     ('rows_per_tg = SG * 2u * 2u;', 'rows_per_tg = SG * 2u * RPS;'),
+                     ('(simd * 2u + hw) * 2u;', '(simd * 2u + hw) * RPS;')]:
+        if text.count(old) != 1:
+            raise ValueError(f'Unexpected dense kernel: {path.name}: {old}')
+        text = text.replace(old, new)
+    # With RPS=2 the constants already match; a spelling-only edit can
+    # produce a byte-identical metallib. Keep the original pair intact.
+    if rps != 2:
+        path.write_text(text)
+    return rps != 2
+
+
 def export(src, work, model, upstream, bundle, log):
     scaled.streamed.export(src, work, model, upstream, bundle, log)
     shaders = bundle/'shaders'
     before = inventory(shaders)
-    scaled.streamed.prefill.apply(shaders, GENERATED)
+    changed = EXPORTED.copy()
+    if 'threadgroup half4 lv4[' in (shaders/'attn_2048_4096_1024.metal').read_text():
+        apply_local(shaders, HERE/GENERATED, strict=True, exclude=('attn_*.metal',))
+        for name in sorted(EXPORTED):
+            if name.startswith('attn_'):
+                if not specialize_attention(shaders/(name+'.metal')):
+                    changed.remove(name)
+    else:
+        scaled.streamed.prefill.apply(shaders, GENERATED)
     patched = inventory(shaders)
     if (patched.keys() != before.keys() or
-            {k for k in patched if patched[k] != before[k]} != {k+'.metal' for k in EXPORTED}):
+            {k for k in patched if patched[k] != before[k]} != {k+'.metal' for k in changed}):
         raise ValueError('Unexpected generated Metal changes')
-    for name in sorted(EXPORTED):
+    for name in sorted(changed):
         path = shaders/(name+'.metal')
         obj = work/(name+'.air')
         for cmd in (['metal', '-std=metal3.1', '-fno-fast-math', '-c', path, '-o', obj],
                     ['metallib', obj, '-o', path.with_suffix('.metallib')]):
             subprocess.run(['xcrun', *cmd], stdout=log, stderr=subprocess.STDOUT, check=True)
     after = inventory(shaders)
-    if {k for k in after if after[k] != patched[k]} != {k+'.metallib' for k in EXPORTED}:
+    if {k for k in after if after[k] != patched[k]} != {k+'.metallib' for k in changed}:
         raise ValueError('Missing rebuilt libraries')
 
 
@@ -95,6 +124,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--model', type=Path, default=DEFAULT_MODEL)
-    parser.add_argument('--upstream', type=Path, default=Path.home()/'qwen4-upstream-review')
+    from build_port import DEFAULT_UPSTREAM
+    parser.add_argument('--upstream', type=Path, default=DEFAULT_UPSTREAM)
     args = parser.parse_args()
     build(args.out.resolve(), args.model.resolve(strict=True), args.upstream.resolve(strict=True))

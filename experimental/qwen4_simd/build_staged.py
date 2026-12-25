@@ -21,7 +21,8 @@ def stage(folder, work, log):
     # Apply these after export. Both projection sources are generated from
     # the pinned upstream project, whereas the head comes from this repo.
     for name, patch in PATCHES.items():
-        subprocess.run(['git', 'apply', '--no-index', HERE/patch], cwd=folder, check=True)
+        from build_port import apply_local
+        apply_local(folder, HERE/patch)
         src = folder/(name+'.metal')
         obj = work/(name+'.air')
         subprocess.run(['xcrun','metal','-std=metal3.1','-fno-fast-math','-c',src,'-o',obj],
@@ -67,7 +68,8 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--model',type=Path,default=DEFAULT_MODEL)
-    parser.add_argument('--upstream',type=Path,default=Path.home()/'qwen4-upstream-review')
+    from build_port import DEFAULT_UPSTREAM
+    parser.add_argument('--upstream',type=Path,default=DEFAULT_UPSTREAM)
     parser.add_argument('--pair',action='store_true',help='Retain the original attention decoder')
     args=parser.parse_args()
     build(args.out.resolve(),args.model.resolve(strict=True),args.upstream.resolve(strict=True),args.pair)

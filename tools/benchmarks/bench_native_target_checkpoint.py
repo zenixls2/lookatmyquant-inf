@@ -12,9 +12,15 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from build_native_target_checkpoint import build, DEFAULT_CHECKPOINT, ROOT
+from tools.benchmarks.bench_inkling_inference import checkpoint_info
 
 
 DEFAULT_KERNEL_CONFIG = ROOT / 'native_kernel_config.json'
+
+
+def default_checkpoint():
+    local = ROOT / 'models' / 'Inkling-2-Mini-LookAtMyQuant-3.9GB'
+    return local if (local / 'head_packed.safetensors').is_file() else DEFAULT_CHECKPOINT
 
 
 def benchmark_environment(profile, config=None):
@@ -44,11 +50,23 @@ def benchmark_environment(profile, config=None):
 
 
 def load_reference(path, checkpoint):
-    """Import a native_forward_comparison NPZ or bench_native_inference JSON."""
-    if path.suffix != '.npz':
+    """Import tensor step fixtures or native/MLX benchmark JSON."""
+    if path.suffix not in ('.npz', '.safetensors'):
         report = json.loads(path.read_text())
         if isinstance(report, list):
             report = report[0]
+        if 'prompt_token_ids' in report:
+            info = checkpoint_info(checkpoint)
+            for key in ('config_sha256', 'packed_shards'):
+                if report.get(key) and report[key] != info[key]:
+                    raise ValueError(f'reference checkpoint mismatch: {key}')
+            runs = report['runs']
+            baseline = next((runs[k] for k in ('fresh', 'serial', 'fp16') if runs.get(k)), None)
+            if not baseline:
+                raise ValueError('reference has no fresh, serial or fp16 run')
+            return {'prompt_ids': report['prompt_token_ids'], 'output_ids': baseline[0]['tokens'],
+                    'loop_passes': report.get('loop_passes', 0),
+                    'shared_loop_kv': report.get('shared_loop_kv', False)}
         if 'runs' in report:
             runs = report['runs']
             runs = runs[0]
@@ -57,8 +75,19 @@ def load_reference(path, checkpoint):
             return {'prompt_ids': report['prompt_ids'], 'output_ids': runs['output_ids']}
         return report
     import numpy as np  # export only; never imported by the native executable
-    with np.load(path, allow_pickle=False) as ref:
-        meta = json.loads(ref['metadata_json'].tobytes())
+    if path.suffix == '.safetensors':
+        from safetensors import safe_open
+        reader = safe_open(str(path), framework='numpy')
+    else:
+        reader = np.load(path, allow_pickle=False)
+    with reader as ref:
+        if path.suffix == '.safetensors':
+            tensor = ref.get_tensor
+            metadata = (ref.metadata() or {}).get('metadata_json')
+        else:
+            tensor = ref.__getitem__
+            metadata = None
+        meta = json.loads(metadata or tensor('metadata_json').tobytes())
         if meta['schema_version'] != 1 or meta['loop_passes'] < 1:
             raise ValueError('unsupported reference schema or loop passes')
         if meta['config_sha256'] != hashlib.sha256((checkpoint / 'config.json').read_bytes()).hexdigest():
@@ -67,8 +96,8 @@ def load_reference(path, checkpoint):
         position = 0
         for index, step in enumerate(meta['steps']):
             name = step['name']
-            ids = ref[name + '/token_ids']
-            picks = ref[name + '/argmax']
+            ids = tensor(name + '/token_ids')
+            picks = tensor(name + '/argmax')
             if (ids.ndim != 1 or not ids.size or ids.dtype != np.int32 or
                     picks.shape != ids.shape or step['start_position'] != position or
                     step['end_position'] != position + ids.size):
@@ -106,13 +135,14 @@ def specification(reference, mode, tokens, context, width, prefill_width, profil
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--checkpoint', type=Path, default=DEFAULT_CHECKPOINT)
+    parser.add_argument('--checkpoint', type=Path, default=default_checkpoint(),
+                        help='Packed Safetensors or NPZ directory (default: %(default)s)')
     parser.add_argument('--upstream', type=Path, default=Path.home() / 'src/lookatmyquant')
     parser.add_argument('--build-dir', type=Path, required=True)
     parser.add_argument('--runtime-config', type=Path,
                         help='Native SSD/drafter policy JSON (separate from kernel arithmetic)')
     source = parser.add_mutually_exclusive_group()
-    source.add_argument('--reference', type=Path)
+    source.add_argument('--reference', type=Path, help='MLX/native JSON, Safetensors or NPZ reference')
     source.add_argument('--reference-cache', type=Path,
                         help='Use cached quality reference tokens as teacher inputs')
     source.add_argument('--prompt-ids', type=int, nargs='+')
@@ -268,6 +298,8 @@ def main():
     flags.update({name: value for name, value in env.items() if name.startswith('NATIVE_SSD_')})
     spec['kernel_profile'] = args.kernel_profile
     spec['kernel_environment'] = flags
+    spec['checkpoint'] = str(checkpoint)
+    spec.update(checkpoint_info(checkpoint))
     config_path = (args.kernel_config or DEFAULT_KERNEL_CONFIG).resolve() if args.kernel_profile == 'optimized' else None
     spec['kernel_config'] = str(config_path) if config_path else None
     if args.visit_trace:
@@ -292,6 +324,7 @@ def main():
                     subprocess.run([str(directory / 'bench-native-target-checkpoint'), str(checkpoint),
                                     str(directory), str(fixture)], stdout=output, check=True, env=env)
                 report = json.loads(args.output.read_text())
+                report.update({k: spec[k] for k in ('checkpoint', 'config_sha256', 'packed_format', 'packed_shards')})
                 shape = tuple(report['full_logits_shape'])
                 if raw.stat().st_size != shape[0] * shape[1] * 4:
                     raise ValueError('unexpected full logits byte count')
@@ -317,6 +350,7 @@ def main():
             subprocess.run([str(directory / 'bench-native-target-checkpoint'), str(checkpoint),
                             str(directory), str(fixture)], stdout=output, check=True, env=env)
         report = json.loads(args.output.read_text())
+        report.update({k: spec[k] for k in ('checkpoint', 'config_sha256', 'packed_format', 'packed_shards')})
         report['kernel_profile'] = args.kernel_profile
         report['kernel_environment'] = flags
         report['kernel_config'] = spec['kernel_config']

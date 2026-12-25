@@ -14,7 +14,7 @@ typedef struct {
  * size 2304 only when fast LUTs are present; this function does not create or
  * bind LUTs. Input checkpoint tensors/metadata are borrowed during this call
  * only; the result owns all arrays. Zero initialize dst; failure preserves it.
- * Strictly accepts C-order i32 permutation and lm6/lm8/rtr1..4 bucket
+ * Strictly accepts C-order i32 permutation and lm6/lm8/rtr1..4 (including half-bit) bucket
  * layouts matching the model's 2304-wide packed representation. */
 int fast_head_init(initialized_fast_head *dst, const checkpoint_part *part,
                    double cap, size_t hidden_size);

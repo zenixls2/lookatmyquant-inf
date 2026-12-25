@@ -4,7 +4,7 @@ from array import array
 import ast
 import ctypes as C
 import hashlib
-from importlib.metadata import version
+from qwen4_parity_environment import MLX, require_pair
 import json
 import os
 from pathlib import Path
@@ -19,7 +19,6 @@ from qwen4_lm5_guard import supervise
 
 ROOT = Path(__file__).resolve().parent
 REVISION = "0abf32d8cfdf5a4c414297c353867d416ef0cd96"
-MLX = "0.32.5"
 MODEL = "runtime_mlx/qwen4/model.py"
 H = 2048
 
@@ -28,8 +27,7 @@ def pinned_oracle(upstream):
     git = ["git", "--no-replace-objects", "-C", upstream]
     if subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip() != REVISION:
         raise ValueError(f"Requires LookAtMyQuant {REVISION}")
-    if version("mlx") != MLX:
-        raise ValueError(f"Requires MLX {MLX}")
+    require_pair()
     source = subprocess.check_output([*git, "show", f"{REVISION}:{MODEL}"])
     # Preserve @mx.compile and execute only this definition, never module imports.
     fn, = [f for f in ast.parse(source).body

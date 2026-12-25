@@ -70,12 +70,12 @@ static const tensor *bucket(const checkpoint_part *p, size_t id, const char *suf
            tensor_store_find(&p->weights, name);
 }
 
-static int convert(initialized_tensor *dst, const tensor *t, size_t n, int byte_levels) {
+static int convert(initialized_tensor *dst, const tensor *t, size_t n) {
     tensor_init_dtype dtype;
     if (descriptor(t, "f2", 2, 1, n, 0)) dtype = TENSOR_INIT_F16;
     else if (descriptor(t, "f4", 4, 1, n, 0)) dtype = TENSOR_INIT_F32;
-    else if (byte_levels && descriptor(t, "i1", 1, 1, n, 0)) dtype = TENSOR_INIT_I8;
-    else if (byte_levels && descriptor(t, "u1", 1, 1, n, 0)) dtype = TENSOR_INIT_U8;
+    else if (descriptor(t, "i1", 1, 1, n, 0)) dtype = TENSOR_INIT_I8;
+    else if (descriptor(t, "u1", 1, 1, n, 0)) dtype = TENSOR_INIT_U8;
     else return 0;
     return tensor_init_f32_shaped(dst, t->data, t->bytes, dtype, little(t),
                                   1, t->shape) == 0;
@@ -97,30 +97,35 @@ int head_init(initialized_head *dst, const checkpoint_part *head,
         json_object *meta = json_object_array_get_idx(head->metadata, i), *opt;
         if (!json_object_is_type(meta, json_type_object) ||
             !number(meta, "kb", &b->id) || !number(meta, "rows", &b->rows) ||
-            !b->rows || !number(meta, "k", &b->k) ||
+            !b->rows ||
             !json_object_object_get_ex(meta, "opt", &opt) ||
             !json_object_is_type(opt, json_type_string)) goto fail;
         for (size_t j = 0; j < i; ++j)
             if (h.buckets[j].id == b->id) goto fail;
         const char *fmt = json_object_get_string(opt);
         if ((size_t)json_object_get_string_len(opt) != strlen(fmt)) goto fail;
-        int lm = !strcmp(fmt, "lm6") || !strcmp(fmt, "lm8");
-        int rtr = !strcmp(fmt, "rtr1") || !strcmp(fmt, "rtr2") ||
-                  !strcmp(fmt, "rtr3") || !strcmp(fmt, "rtr4");
-        if ((!lm && !rtr) || b->k != (size_t)(fmt[strlen(fmt)-1] - '0') ||
-            b->rows > SIZE_MAX - h.vocabulary || hidden > SIZE_MAX / b->k)
+        int fid = head_format_id(fmt);
+        const inkling_format *f = inkling_format_get(fid);
+        json_object *rate = json_object_object_get(meta, "k");
+        if (!f || (!json_object_is_type(rate,json_type_int) &&
+                   !json_object_is_type(rate,json_type_double)) ||
+            !inkling_rate_matches(fid,json_object_get_double(rate)) ||
+            b->rows > SIZE_MAX - h.vocabulary || hidden % f->period ||
+            hidden / f->period > SIZE_MAX / f->bits)
             goto fail;
+        b->k = json_object_get_double(rate);
         memcpy(b->format, fmt, strlen(fmt) + 1);
         b->offset = h.vocabulary;
         h.vocabulary += b->rows;
-        size_t bits = hidden * b->k;
+        size_t bits = hidden / f->period * f->bits;
         const tensor *codes = bucket(head, b->id, "codes");
         const tensor *scales = bucket(head, b->id, "scales");
-        if (lm) {
+        if (inkling_is_lm(fid)) {
             if (bits % 8 || b->rows > SIZE_MAX / (bits / 8) ||
-                !descriptor(codes, "u1", 1, 1, b->rows * (bits / 8), 0) ||
+                (!descriptor(codes, "u1", 1, 1, b->rows * (bits / 8), 0) &&
+                 !descriptor(codes, "u1", 1, 2, b->rows, bits / 8)) ||
                  !convert(&b->levels, bucket(head, b->id, "levels"),
-                          (size_t)1 << b->k, 1))
+                          (size_t)1 << f->bits))
                 goto fail;
         } else {
             if (bits % 32 || !number(meta, "g", &b->g) || b->g != 1 ||
@@ -134,7 +139,7 @@ int head_init(initialized_head *dst, const checkpoint_part *head,
         if ((!descriptor(scales, "f2", 2, 1, b->rows, 0) &&
              !descriptor(scales, "f4", 4, 1, b->rows, 0)) ||
             !raw_copy(&b->codes, codes) || !raw_copy(&b->scales, scales) ||
-            !convert(&b->signs, bucket(head, b->id, "signs_in"), hidden, 0)) goto fail;
+            !convert(&b->signs, bucket(head, b->id, "signs_in"), hidden)) goto fail;
     }
     if (h.vocabulary > INT32_MAX || h.vocabulary > SIZE_MAX / sizeof(int32_t))
         goto fail;

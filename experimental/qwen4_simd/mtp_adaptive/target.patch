@@ -872,16 +872,16 @@
          fprintf(stderr,"q4ple_ring %u %u\n",pos-i-1,i+1);
 --- a/native_qwen4_project.m
 +++ b/native_qwen4_project.m
-@@ -27,6 +27,9 @@
+@@ -31,5 +31,9 @@
          }
          NSString *text=[NSString stringWithUTF8String:source];
-         if (!text) return NULL;
++        if (!text) return NULL;
 +        NSRange cut=[text rangeOfString:@"// Q4_PAIR_COLUMNS is fixed"];
 +        if(cut.location==NSNotFound)return NULL;
 +        text=[[text substringToIndex:cut.location] stringByAppendingString:@PACKET_FOUR_SOURCE];
-         NSError *failure=nil;
-         MTLCompileOptions *options=lamq_safe_options(NO);
-         id<MTLLibrary> library=[(__bridge id<MTLDevice>)device
+         BOOL routed=formats==(columns==512?112u:48u);
+         BOOL pairs=routed && q4_gather_enabled(1);
+         BOOL gather=pairs || (routed && q4_gather_enabled(0));
 @@ -127,13 +130,41 @@
  }
 

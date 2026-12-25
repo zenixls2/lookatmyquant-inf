@@ -25,11 +25,13 @@ static NSString *const source = @
     "uint r=pos-lo,d=b*6u,fid=dims[d],k=dims[d+1],wpr=dims[d+2];\n"
     "uint co=dims[d+3]+r*wpr,so=dims[d+4]+r,level=dims[d+5];\n"
     "bool lm=fid==10u || fid==11u; uint width=lm?k:12u;\n"
+    "bool periodic=fid==12u || fid==13u;\n"
     "threadgroup float row[2304],rotated[2304],sums[8];\n"
     "for(uint j=lane;j<2304u;j+=256u) {\n"
-    " uint bit=(lm?j:2303u-j)*k,w=bit/32u,off=bit%32u;\n"
+    " uint bit=(lm?j:2303u-j)*k; if(periodic) bit=(bit+1u)>>1;\n"
+    " uint w=bit/32u,off=bit%32u;\n"
     " uint v=lamq_window(codes+co,wpr,w,off,width);\n"
-    " v&=(1u<<width)-1u; row[j]=float(lm?levels[level+v]:luts[(fid-3u)*4096u+v])*float(scales[so]); }\n"
+    " v&=(1u<<width)-1u; row[j]=float((lm||periodic)?levels[level+v]:luts[(fid-3u)*4096u+v])*float(scales[so]); }\n"
     "threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "for(uint step=1u;step<32u;step*=2u) { uint stride=step*72u;\n"
     " for(uint j=lane;j<1152u;j+=256u) { uint x=(j/stride)*2u*stride+j%stride,y=x+stride;\n"
@@ -45,19 +47,22 @@ static NSString *const source = @
     "threadgroup_barrier(mem_flags::mem_threadgroup); float total=0.0f;\n"
     "for(uint i=0;i<8u;++i) total+=sums[i]; float inv=rsqrt(total/2304.0f+e.eps);\n"
     "for(uint j=lane;j<2304u;j+=256u) out[(ulong)t*2304u+j]=rotated[j]*inv*norm[j]; }\n"
-    "struct Head { uint tokens,n,m,k,offset; float cap; uint storage; };\n"
+    "struct Head { uint tokens,n,m,rate2,offset; float cap; uint storage; };\n"
+    /* Last column occupies the low bits. Alternating (k,k+1) steps put
+     * the wider field first when counting back from that column. */
+    "inline uint head_rtr_bit(uint reverse_col,uint rate2){return (reverse_col*rate2+1u)/2u;}\n"
     "inline float head_value(device const uchar *p,uint i,bool half_storage){"
     "return half_storage?float(((device const half*)p)[i]):((device const float*)p)[i];}\n"
     "template<typename Table> inline void head_direct(device const float *x,device const uchar *codes,"
     "device const uchar *scales,device const Table *table,device float *y,"
     "constant Head &p,uint group,uint tid,uint lane) {\n"
-    "uint hl=lane&15u,n=p.n,m=p.m,k=p.k,blocks=(m+3u)/4u; uint hw=group*8u+tid/16u;\n"
+    "uint hl=lane&15u,n=p.n,m=p.m,k=p.rate2/2u,blocks=(m+3u)/4u; uint hw=group*8u+tid/16u;\n"
     "uint t=hw/blocks,r0=(hw%blocks)*4u; if(t>=p.tokens)return;\n"
     "float acc[4]={}; auto xs=x+(ulong)t*n;\n"
     "if(k==6u)" QKV_LM_VALUE(6,"float(table[idx])")
     "else if(k==8u)" QKV_LM_VALUE(8,"float(table[idx])")
-    "else { uint wpr=n*k/32u;\n"
-    "for(uint col=hl;col<n;col+=16u) { uint bit=(n-1u-col)*k,w=bit/32u,off=bit%32u;\n"
+    "else { uint wpr=n*p.rate2/64u;\n"
+    "for(uint col=hl;col<n;col+=16u) { uint bit=head_rtr_bit(n-1u-col,p.rate2),w=bit/32u,off=bit%32u;\n"
     "for(uint r=0;r<4u && r0+r<m;++r) { const device uint *row=(const device uint*)codes+(ulong)(r0+r)*wpr;\n"
     "uint v=lamq_window(row,wpr,w,off,12u);\n"
     "acc[r]+=float(table[v&4095u])*xs[col]; } } }\n"
@@ -79,10 +84,14 @@ static NSString *const source = @
      * rows by default, or eight in register-cache mode. Only one 16-FP32
      * activation window is live, with four additional row accumulators.
      * Width specialization makes packed word shifts compile-time. */
-    "template<uint K,uint R,bool Interleaved,bool Pair=false> inline void head_tiled_dot(device const float *x,"
+    "template<uint Rate2,uint R,bool Interleaved,bool Pair=false> inline void head_tiled_dot(device const float *x,"
     "device const uchar *codes,device const uchar *scales,threadgroup const float *table,"
     "device float *y,constant Head &p,uint t,uint hw,uint stride,uint hl) {\n"
-    "const uint n=p.n,m=p.m,blocks=(m+R-1u)/R,wpr=n*K/32u;\n"
+    "constexpr uint K=Rate2/2u;\n"
+    "const uint n=p.n,m=p.m,blocks=(m+R-1u)/R,wpr=n*Rate2/64u;\n"
+    /* Start of a 16-column tile is aligned to 8, 16 or 32 bits. */
+    "constexpr uint max_off=(Rate2&1u)?24u:((K&1u)?16u:0u);\n"
+    "constexpr uint rtr_words=((15u*Rate2+1u)/2u+12u+max_off+31u)/32u;\n"
     "for(;hw<blocks;hw+=stride) { uint r0=hw*R;float acc[R]={},acc2[R]={};\n"
     "for(uint col=hl*16u;col<n;col+=256u) {\n"
     "const device float4 *px=(const device float4*)(x+(ulong)t*n+col);\n"
@@ -92,9 +101,9 @@ static NSString *const source = @
     /* Complete tiles have one aligned uint4 per source word. The final
      * partial tile keeps row-major bytes and uses the original extractor. */
     "uint4 packed[4]={}; bool vector_tile=Interleaved && r0+4u<=m;\n"
-    "if(vector_tile) { uint bit=(K==6u || K==8u)?col*K:(n-col-16u)*K,w=bit/32u;\n"
+    "if(vector_tile) { uint bit=(K==6u || K==8u)?col*K:(n-col-16u)*Rate2/2u,w=bit/32u;\n"
     "const device uint4 *q=(const device uint4*)codes+(ulong)hw*wpr+w;\n"
-    "const uint count=(K==6u || K==8u)?K/2u:(15u*K+12u+((K&1u)?16u:0u)+31u)/32u;\n"
+    "const uint count=(K==6u || K==8u)?K/2u:rtr_words;\n"
     "#pragma unroll\n"
     "for(uint i=0;i<count;++i)if(w+i<wpr)packed[i]=q[i]; }\n"
     "#pragma unroll\n"
@@ -109,17 +118,17 @@ static NSString *const source = @
     "if(K==8u)bits|=uint(z[3])<<24u; }\n"
     "#pragma unroll\n"
     "for(uint j=0;j<4u;++j){float w=table[(bits>>(j*K))&((1u<<K)-1u)];v+=w*a[b][j];if(Pair)v2+=w*a2[b][j];} }\n"
-    "} else { uint bit=(n-col-16u)*K,w=bit/32u;\n"
+    "} else { uint bit=(n-col-16u)*Rate2/2u,w=bit/32u;\n"
     "const device uint *q=(const device uint*)codes+(ulong)row*wpr+w;\n"
     "uint words[4]={};\n"
     "#pragma unroll\n"
-    "for(uint i=0;i<(15u*K+12u+((K&1u)?16u:0u)+31u)/32u;++i)\n"
+    "for(uint i=0;i<rtr_words;++i)\n"
     "words[i]=vector_tile?packed[i][r]:w+i<wpr?q[i]:0u;\n"
-    "if((K&1u)&&(bit&16u)) {\n"
+    "uint align=bit%32u; if(align) {\n"
     "#pragma unroll\n"
-    "for(uint i=0;i<3u;++i)words[i]=(words[i]>>16u)|(words[i+1u]<<16u); }\n"
+    "for(uint i=0;i<3u;++i)words[i]=(words[i]>>align)|(words[i+1u]<<(32u-align)); }\n"
     "#pragma unroll\n"
-    "for(uint j=0;j<16u;++j) { const uint shift=(15u-j)*K,wi=shift/32u,off=shift%32u;\n"
+    "for(uint j=0;j<16u;++j) { const uint shift=head_rtr_bit(15u-j,Rate2),wi=shift/32u,off=shift%32u;\n"
     "uint idx=lamq_window(words,4u,wi,off,12u);\n"
     "float w=table[idx&4095u];v+=w*a[j/4u][j%4u];if(Pair)v2+=w*a2[j/4u][j%4u]; } } acc[r]+=v;if(Pair)acc2[r]+=v2; } }\n"
     "#pragma unroll\n"
@@ -134,17 +143,20 @@ static NSString *const source = @
     "device const uchar *codes,device const uchar *scales,device const uchar *table,"
     "device float *y,constant Head &p,uint2 group,uint2 groups,uint tid,uint lane,"
     "threadgroup float *staged) {\n"
-    "uint k=p.k,count=(k==6u || k==8u)?(1u<<k):4096u;\n"
+    "uint k=p.rate2/2u,count=(k==6u || k==8u)?(1u<<k):4096u;\n"
     "for(uint i=tid;i<count;i+=256u)staged[i]=head_value(table,i,p.storage&2u);\n"
     "threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "uint hw=group.x*16u+tid/16u,stride=groups.x*16u,hl=lane&15u;\n"
-    "uint t=group.y*(Pair?2u:1u);switch(k) {\n"
-    "case 1:head_tiled_dot<1,R,Interleaved,Pair>(x,codes,scales,staged,y,p,t,hw,stride,hl);break;\n"
+    "uint t=group.y*(Pair?2u:1u);switch(p.rate2) {\n"
     "case 2:head_tiled_dot<2,R,Interleaved,Pair>(x,codes,scales,staged,y,p,t,hw,stride,hl);break;\n"
     "case 3:head_tiled_dot<3,R,Interleaved,Pair>(x,codes,scales,staged,y,p,t,hw,stride,hl);break;\n"
     "case 4:head_tiled_dot<4,R,Interleaved,Pair>(x,codes,scales,staged,y,p,t,hw,stride,hl);break;\n"
+    "case 5:head_tiled_dot<5,R,Interleaved,Pair>(x,codes,scales,staged,y,p,t,hw,stride,hl);break;\n"
     "case 6:head_tiled_dot<6,R,Interleaved,Pair>(x,codes,scales,staged,y,p,t,hw,stride,hl);break;\n"
-    "case 8:head_tiled_dot<8,R,Interleaved,Pair>(x,codes,scales,staged,y,p,t,hw,stride,hl);break; } }\n"
+    "case 7:head_tiled_dot<7,R,Interleaved,Pair>(x,codes,scales,staged,y,p,t,hw,stride,hl);break;\n"
+    "case 8:head_tiled_dot<8,R,Interleaved,Pair>(x,codes,scales,staged,y,p,t,hw,stride,hl);break;\n"
+    "case 12:head_tiled_dot<12,R,Interleaved,Pair>(x,codes,scales,staged,y,p,t,hw,stride,hl);break;\n"
+    "case 16:head_tiled_dot<16,R,Interleaved,Pair>(x,codes,scales,staged,y,p,t,hw,stride,hl);break; } }\n"
     "kernel void native_target_head_project_tiled(device const float *x [[buffer(0)]],"
     "device const uchar *codes [[buffer(1)]],device const uchar *scales [[buffer(2)]],"
     "device const uchar *table [[buffer(3)]],device float *y [[buffer(4)]],"
@@ -274,25 +286,27 @@ int native_target_head_upload_bucket_storage(id<MTLDevice> device, uint32_t hidd
     if (exact_f16>1 || word_interleaved>1 || (word_interleaved && hidden%16u)) return 0;
     if (!device || !b || !binding || b->rows>INT32_MAX || b->k>8 ||
         !native_dense_rotation_factor(hidden) || !b->signs.data || b->signs.count!=hidden) return 0;
-    native_target_head_bucket shape={(uint32_t)b->rows,(uint32_t)b->k};
+    native_target_head_bucket shape={(uint32_t)b->rows,b->k};
     native_target_head_config c={1,hidden,shape.rows,1,0,0};
     size_t sizes[NTH_BUCKET_BUFFER_COUNT];
     if (!native_target_head_sizes(c,shape,sizes) || !b->codes.data || b->codes.bytes!=sizes[NTH_CODES]) return 0;
     int lm=b->k==6 || b->k==8;
-    if (lm ? (strcmp(b->format,b->k==6?"lm6":"lm8") || strcmp(b->codes.dtype+1,"u1") ||
-        b->codes.rank!=1 || b->codes.shape[0]!=b->codes.bytes) :
-        (strncmp(b->format,"rtr",3) || b->format[3]!='0'+(int)b->k || b->format[4] ||
-        b->g!=1 || b->K!=4096 || b->hash_mult || strcmp(b->codes.dtype+1,"u4") ||
-        b->codes.rank!=2 || b->codes.shape[0]!=b->rows || b->codes.shape[1]!=hidden*b->k/32 ||
+    if (!inkling_rate_matches(head_format_id(b->format),b->k)) return 0;
+    size_t stride=sizes[NTH_CODES]/b->rows;
+    if (lm ? (strcmp(b->codes.dtype+1,"u1") ||
+        !((b->codes.rank==1 && b->codes.shape[0]==b->codes.bytes) ||
+          (b->codes.rank==2 && b->codes.shape[0]==b->rows && b->codes.shape[1]==stride))) :
+        (b->g!=1 || b->K!=4096 || b->hash_mult || strcmp(b->codes.dtype+1,"u4") ||
+        b->codes.rank!=2 || b->codes.shape[0]!=b->rows || b->codes.shape[1]!=stride/4 ||
         (b->codes.dtype[0]!='<' && b->codes.dtype[0]!='>' && b->codes.dtype[0]!='='))) return 0;
-    if (lm && (!b->levels.data || b->levels.count!=(1u<<b->k))) return 0;
+    if (lm && (!b->levels.data || b->levels.count!=(1u<<(uint32_t)b->k))) return 0;
     for (unsigned i=0;i<NTH_BUCKET_BUFFER_COUNT;++i) if (binding->buffers[i]) return 0;
     id<MTLBuffer> codes=word_interleaved?
         [device newBufferWithLength:sizes[NTH_CODES] options:MTLResourceStorageModeShared]:
         [device newBufferWithBytes:b->codes.data length:sizes[NTH_CODES] options:MTLResourceStorageModeShared];
     if (!codes) return 0;
     if (word_interleaved) {
-        native_target_head_interleave_words(codes.contents,b->codes.data,shape.rows,hidden*shape.k/32,
+        native_target_head_interleave_words(codes.contents,b->codes.data,shape.rows,(uint32_t)(stride/4),
             !lm && b->codes.dtype[0]=='>');
     } else if (!lm && b->codes.dtype[0]=='>') {
         uint32_t *words=codes.contents;
@@ -337,7 +351,7 @@ int native_target_embedding_encode(id<MTLComputeCommandEncoder> encoder,
     return 1;
 }
 
-typedef struct { uint32_t tokens,n,m,k,offset; float cap; uint32_t storage; } head_dispatch;
+typedef struct { uint32_t tokens,n,m,rate2,offset; float cap; uint32_t storage; } head_dispatch;
 
 int native_target_head_encode_logits(id<MTLComputeCommandEncoder> encoder,
     id<MTLComputePipelineState> rotate, id<MTLComputePipelineState> project,
@@ -381,7 +395,7 @@ int native_target_head_encode_logits(id<MTLComputeCommandEncoder> encoder,
     offset=0;
     for (uint32_t i=0;i<c.buckets;++i) {
         const native_target_head_binding *b=buckets+i;
-        head_dispatch p={c.tokens,c.hidden,b->shape.rows,b->shape.k,(uint32_t)offset,c.cap,b->storage};
+        head_dispatch p={c.tokens,c.hidden,b->shape.rows,(uint32_t)(2*b->shape.k),(uint32_t)offset,c.cap,b->storage};
         native_dense_rotation_encode(encoder,rotate,c.tokens,c.hidden,0,input,b->buffers[NTH_SIGNS],rotated);
         [encoder setComputePipelineState:project];
         [encoder setBuffer:rotated offset:0 atIndex:0];

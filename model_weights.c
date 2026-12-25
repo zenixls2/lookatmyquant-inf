@@ -2,6 +2,7 @@
 #include "component_check.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 void model_weights_free(model_weights *m) {
     free(m->layers);
@@ -12,6 +13,24 @@ void model_weights_free(model_weights *m) {
 
 static int64_t field(json_object *c, const char *key) {
     return json_object_get_int64(json_object_object_get(c, key));
+}
+
+/* Packed initializers use NumPy descriptors. Safetensors payloads already
+ * have the required little-endian C layout, so only the tags need changing.
+ * Steering and vision tensors retain their Safetensors descriptors. */
+static void normalize_packed(const checkpoint_part *part) {
+    static const struct { const char *safe, *numpy; } types[] = {
+        {"I8","|i1"}, {"U8","|u1"}, {"I16","<i2"}, {"I32","<i4"},
+        {"U32","<u4"}, {"F16","<f2"}, {"F32","<f4"}
+    };
+    for (size_t i=0;i<part->weights.count;++i) {
+        tensor *t=&part->weights.items[i];
+        for (size_t j=0;j<sizeof(types)/sizeof(types[0]);++j)
+            if (!strcmp(t->dtype,types[j].safe)) {
+                strcpy(t->dtype,types[j].numpy);
+                break;
+            }
+    }
 }
 
 int model_weights_load(model_weights *dst, const char *directory) {
@@ -36,12 +55,25 @@ int model_weights_load_with_override(model_weights *dst, const char *directory,
         start > end || end > n || block <= 0 ||
         hidden <= 0 || (uint64_t)hidden > SIZE_MAX) goto fail;
     m.count = (size_t)n;
+    json_object *layers;
+    if (json_object_object_get_ex(m.checkpoint.manifest,"layers",&layers)) {
+        if (!json_object_is_type(layers,json_type_array) ||
+            json_object_array_length(layers)!=m.count) goto fail;
+        for (size_t i=0;i<m.count;++i) {
+            json_object *idx=json_object_array_get_idx(layers,i);
+            if (!json_object_is_type(idx,json_type_int) ||
+                json_object_get_int64(idx)!=(int64_t)i) goto fail;
+        }
+    }
     m.embedding = checkpoint_store_find(&m.checkpoint, required[0]);
     m.head = checkpoint_store_find(&m.checkpoint, required[1]);
     m.luts = checkpoint_store_find(&m.checkpoint, required[2]);
     m.steering = checkpoint_store_find(&m.checkpoint, required[3]);
     if (!component_buckets_check(m.embedding, (size_t)hidden) ||
         !component_buckets_check(m.head, (size_t)hidden)) goto fail;
+    normalize_packed(m.embedding);
+    normalize_packed(m.head);
+    normalize_packed(m.luts);
     m.layers = calloc(m.count, sizeof(*m.layers));
     if (!m.layers) goto fail;
     json_object *ids = json_object_object_get(m.config, "local_layer_ids");
@@ -54,6 +86,15 @@ int model_weights_load_with_override(model_weights *dst, const char *directory,
         model_layer_weights *l = &m.layers[i];
         l->packed = checkpoint_store_find(&m.checkpoint, name);
         if (!component_decoder_check(l->packed, i)) goto fail;
+        normalize_packed(l->packed);
+        json_object *meta=l->packed->metadata;
+        if (!json_object_object_get(meta,"layer")) {
+            json_object *idx=json_object_get(json_object_object_get(meta,"layer_idx"));
+            if (json_object_object_add(meta,"layer",idx)) {
+                json_object_put(idx);
+                goto fail;
+            }
+        }
         l->is_loop = i >= (size_t)start && i < (size_t)end;
         l->is_block_boundary = i % (size_t)block == 0;
         for (size_t j = 0; j < json_object_array_length(ids); ++j)

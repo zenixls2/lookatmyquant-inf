@@ -7,7 +7,7 @@
 typedef struct {
     size_t kb, lo, hi, k;
     char format[16];
-    int fid;                         /* FMT_ID; -1 for unknown slow format */
+    int fid; /* embedding-local ID; 12/13 store bits per pair in k */
     size_t words_per_row, code_offset, scale_offset, level_offset;
     const tensor *codes;              /* borrowed, original serialized representation */
     initialized_tensor scales, signs, levels, lut; /* float32 copies */

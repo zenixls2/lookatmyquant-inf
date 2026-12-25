@@ -27,15 +27,17 @@
     "else if(g==2u)" NDP_WINDOW_HT(3,2,"((v&4095u)*2654435761u)>>22u", \
         "float2 wv=float2(((threadgroup half2*)staged4)[idx]);\n#pragma unroll\n" \
         "for(uint j=0;j<2u;++j){float w=wv[j];" NDP_WINDOW_ACCUM "}\n") \
+    "else if(g==1u && k!=4u)" NDP_WINDOW_RTR \
     "else if(g==1u)" NDP_WINDOW_HT(4,1,"v&4095u", \
         "constexpr uint j=0;float w=float(((threadgroup half*)staged4)[idx]);" NDP_WINDOW_ACCUM) \
+    "else if(k==5u)" NDP_WINDOW_LM(5) \
     "else if(k==6u)" NDP_WINDOW_LM(6) \
     "else" NDP_WINDOW_LM(8) \
     NDP_WINDOW_REDUCE
 
 #define FIXED_TRELLIS_DOT(N,ROWS) \
     "#if NDP_FIXED_TRELLIS\n" \
-    "if(g && n==" QKV_STRING(N) "u && m%" QKV_STRING(ROWS) "u==0u){\n" \
+    "if((g>1u || (g==1u && k==4u)) && n==" QKV_STRING(N) "u && m%" QKV_STRING(ROWS) "u==0u){\n" \
     "constexpr uint n=" QKV_STRING(N) "u;\n" \
     "if(g==4u)" NDP_WINDOW_HT_BODY(2,4,"((v&4095u)*2654435761u)>>23u", \
         "float4 wv=float4(staged4[idx]);\n#pragma unroll\n" \
@@ -74,6 +76,7 @@
 static NSString *const source = @
     "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n"
 #include "lamq_quant.metalh"
+    NDP_RTR_HELPERS
 #include "lamq_rotation.metalh"
     "struct Rotation { uint n,p,inverse,chi[71]; };\n"
     "kernel void native_dense_rotate(device const float *raw [[buffer(0)]],"
@@ -134,7 +137,8 @@ static NSString *const source = @
     " uint t=hw/blocks,r0=(hw%blocks)*4u;float acc[4]={};auto xs=x+(ulong)t*n;\n"
     " if(g==4u)" QKV_TRELLIS(2,4,"((v&4095u)*2654435761u)>>23u")
     " else if(g==2u)" QKV_TRELLIS(3,2,"((v&4095u)*2654435761u)>>22u")
-    " else if(g==1u)" QKV_TRELLIS(4,1,"v&4095u")
+    " else if(g==1u)" NDP_RTR_DOT("float","xs[col]")
+    " else if(k==5u)" QKV_LM(5)
     " else if(k==6u)" QKV_LM(6)
     " else" QKV_LM(8)
     QKV_REDUCE_ROWS "}\n"
@@ -171,7 +175,8 @@ static NSString *const source = @
     "else" REUSE_INTERLEAVED(4,1,"v&4095u", "float(staged[idx[r]])")
     "}else if(g==4u)" QKV_TRELLIS_BODY(2,4,"((v&4095u)*2654435761u)>>23u","float4",REUSE_READ("col+j"))
     "else if(g==2u)" QKV_TRELLIS_BODY(3,2,"((v&4095u)*2654435761u)>>22u","float4",REUSE_READ("col+j"))
-    "else if(g==1u)" QKV_TRELLIS_BODY(4,1,"v&4095u","float4",REUSE_READ("col+j"))
+    "else if(g==1u)" NDP_RTR_DOT("float4",REUSE_READ("col"))
+    "else if(k==5u)" QKV_LM_BODY(5,"((const device float*)table)[idx]","float4",REUSE_READ("col"))
     "else if(k==6u)" QKV_LM_BODY(6,"((const device float*)table)[idx]","float4",REUSE_READ("col"))
     "else" QKV_LM_BODY(8,"((const device float*)table)[idx]","float4",REUSE_READ("col"))
     "#pragma unroll\nfor(uint r=0;r<4u;++r){\n"

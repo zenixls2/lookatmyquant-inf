@@ -168,6 +168,7 @@ native_qwen4_model *native_qwen4_model_open_with_router(const char *root,const c
 
 int native_qwen4_model_step(native_qwen4_model *m,unsigned position,uint32_t token,
                             uint32_t *prediction,float *logits) {
+    if (!prediction && logits) return 0;
 #if NATIVE_QWEN4_PROFILE && defined(NATIVE_QWEN4_STANDALONE)
     // Standalone protocol: the first 64 teacher inputs are outside timing.
     native_qwen4_profile_decode=position>=64;

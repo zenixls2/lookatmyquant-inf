@@ -31,10 +31,8 @@ def build(directory, upstream, http=False):
                     *framework, "-o", str(library)], check=True)
     cpu = directory / "target-checkpoint-cpu"
     host = ("native_target_checkpoint_plan.c", "tests/inkling/test_native_target_checkpoint.c",
-            "embed_init.c", "head_init.c", "embed_forward.c", "head_forward.c",
-            "tensor_init.c", "tensor_bytes.c", "tensor_numeric.c", "tensor_store.c",
-            "extract_npy.c", "checkpoint_json.c")
-    subprocess.run([*common, *[str(ROOT / name) for name in host], *link,
+            "embed_forward.c", "head_forward.c")
+    subprocess.run([*common, *[str(ROOT / name) for name in host], str(model), *link,
                     "-o", str(cpu)], check=True)
     fixture = directory / "target-checkpoint-metal"
     subprocess.run([*common, "-fobjc-arc", str(ROOT / "tests/inkling/test_native_target_checkpoint_metal.m"),

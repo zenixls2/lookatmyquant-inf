@@ -20,8 +20,11 @@ typedef struct {
 
 /* Single owner. Synchronously load layers [0,layers), 1..40, on borrowed
  * id<MTLDevice>. Keep index and files immutable through create only. Budget
- * covers aggregate requested buffer lengths (slabs + 2048 signs per layer),
- * excluding driver overhead and CPU metadata. NULL with errno on failure;
+ * covers aggregate requested buffer lengths (slabs + 2048 signs per layer;
+ * sign_bytes also includes 6144 bytes of GPU maps per nonempty layer if
+ * either gather flag is 1, or 9216 bytes total per nonempty layer for
+ * device MV including rotation maps), excluding driver overhead and CPU metadata.
+ * Keep flags stable from initialization to destroy. NULL with errno on failure;
  * EFBIG before any buffer allocation or payload I/O if budget is exceeded.
  *
  * Views, stats and tracked shared buffers are borrowed, read-only until

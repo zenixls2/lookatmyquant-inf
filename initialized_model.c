@@ -102,12 +102,46 @@ int initialized_model_load(initialized_model *dst, const char *directory,
     return initialized_model_load_with_override(dst, directory, fast_norms, NULL);
 }
 
+/* Expert maps contain numeric IDs. Refuse a different numbering scheme even
+ * when its slab names and row sizes happen to coincide with known formats. */
+static int valid_format_ids(json_object *manifest) {
+    json_object *ids;
+    if (!json_object_object_get_ex(manifest,"fmt_ids",&ids)) return 1;
+    if (!json_object_is_type(ids,json_type_object)) return 0;
+    json_object_object_foreach(ids,name,value) {
+        int fid=inkling_format_id(name);
+        if (fid<0 || fid>=INKLING_EXPERT_COUNT ||
+            !json_object_is_type(value,json_type_int) ||
+            json_object_get_int64(value)!=fid) return 0;
+    }
+    return 1;
+}
+
+/* Stacks reserve zero slots for unused formats. A referenced slot must have
+ * a real checkpoint table, including on the fast path that bypasses linears. */
+static int valid_linear_tables(const checkpoint_part *layer,const lut_init *luts) {
+    json_object *linears=json_object_object_get(layer->metadata,"linears");
+    if (!json_object_is_type(linears,json_type_object)) return 0;
+    json_object_object_foreach(linears,key,meta) {
+        (void)key;
+        json_object *name=json_object_object_get(meta,"fmt");
+        if (!json_object_is_type(name,json_type_string)) return 0;
+        int fid=inkling_format_id(json_object_get_string(name));
+        const inkling_format *fmt=inkling_format_get(fid);
+        if (!fmt || fid==INKLING_NVFP4) return 0;
+        if (fmt->rtr_slot>=0 && !(luts->rtr_mask & (1u<<fid))) return 0;
+        if (fid<3 && luts->table[LUT_HT1+fid].count!=2048) return 0;
+    }
+    return 1;
+}
+
 int initialized_model_load_with_override(initialized_model *dst, const char *directory,
                                          int fast_norms, const char *override_path) {
     initialized_model m = {0};
     if (!dst || !directory || (fast_norms != 0 && fast_norms != 1 &&
                                 fast_norms != INITIALIZED_MODEL_AUTO)) return 0;
     if (!model_weights_load_with_override(&m.weights, directory, override_path)) goto fail;
+    if (!valid_format_ids(m.weights.checkpoint.manifest)) goto fail;
     checkpoint_part steering = *m.weights.steering;
     if (!steering_overlay_view_load(&m.effective_steering, &steering.weights,
                                     override_path)) goto fail;
@@ -193,7 +227,8 @@ int initialized_model_load_with_override(initialized_model *dst, const char *dir
         (fast_norms && (!m.fast_routers || !m.fast_gates || !m.qkv_stages || !m.output_stages || !m.decoder_rotations ||
                         !m.gu_layouts || !m.dn_layouts || !m.fast_attention))) goto fail;
     for (size_t i = 0; i < m.count; ++i)
-        if (!decoder_norms_init(&m.norms[i], &steering, i, hidden,
+        if (!valid_linear_tables(m.weights.layers[i].packed,&m.fast_luts) ||
+            !decoder_norms_init(&m.norms[i], &steering, i, hidden,
                                 m.weights.layers[i].is_local, fast_norms) ||
              !moe_router_init_load(&m.routers[i], &steering,
                                   m.weights.layers[i].packed, i, hidden,

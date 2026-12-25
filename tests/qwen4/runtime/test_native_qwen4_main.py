@@ -22,7 +22,7 @@ class StandaloneCLI(unittest.TestCase):
 #include <time.h>
 static unsigned steps,expected;
 int test_clock(clockid_t id,struct timespec *t) {
-    if (id!=CLOCK_MONOTONIC || (steps!=64 && steps!=expected)) return -1;
+    if (id!=CLOCK_MONOTONIC || (steps && steps!=64 && steps!=expected)) return -1;
     *t=(struct timespec){steps,0};
     return 0;
 }
@@ -36,6 +36,8 @@ native_qwen4_model *native_qwen4_model_open_with_router(const char *r,const char
 int native_qwen4_model_step(native_qwen4_model *m,unsigned p,uint32_t x,uint32_t *id,float *logits) {
     if (p!=m->pos++ || x!=(p<64?p:100+p-1) || p==expected || (logits && p!=63)) return 0;
     steps++;
+    if (getenv("ELIDE") && p<63) return !id && !logits;
+    if (!id) return 0;
     *id=p+100;
     if (logits) {
         memset(logits,0,248320*sizeof(float));
@@ -65,6 +67,16 @@ int native_qwen4_model_close(native_qwen4_model *m) {
             cmd.append(logits)
         result = subprocess.run(cmd, env=env, capture_output=True)
         return result.returncode, report, logits
+
+    def test_elide_known_only(self):
+        data = struct.pack('<64I', *range(64))
+        status, report, _ = self.invoke('elide', data, '--elide-prefill', ELIDE='1')
+        self.assertEqual(status, 0)
+        record = json.loads(report.read_text())
+        self.assertTrue(record['elide_prefill'])
+        self.assertEqual(record['prompt_seconds'], 64)
+        self.assertEqual(record['decode_seconds'], 15)
+        self.assertEqual(record['output_ids'], list(range(163, 179)))
 
     def test_prompt_to_greedy_and_first_logits(self):
         data = struct.pack('<64I', *range(64))

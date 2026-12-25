@@ -1,4 +1,5 @@
 import json
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,10 +7,57 @@ from unittest.mock import patch
 
 import numpy as np
 
+from tools.benchmarks.bench_inkling_inference import checkpoint_info
 from tools.benchmarks.bench_native_target_checkpoint import benchmark_environment, load_reference, main, specification
 
 
 class BenchmarkFixtureTests(unittest.TestCase):
+    def test_mlx_to_native_prepare_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'config.json').write_text('{}')
+            (root / 'head_packed.npz').touch()
+            self.assertEqual(checkpoint_info(root)['packed_format'], 'npz')
+            (root / 'head_packed.safetensors').write_bytes(b'new')
+            reference = root / 'mlx.json'
+            reference.write_text(json.dumps({
+                **checkpoint_info(root), 'prompt_token_ids': [1, 2], 'loop_passes': 3,
+                'shared_loop_kv': True, 'runs': {'fresh': [{'tokens': [3, 4]}]},
+            }))
+            with patch('sys.argv', ['bench', '--checkpoint', str(root), '--reference', str(reference),
+                                    '--mode', 'teacher', '--tokens', '2', '--context', '8',
+                                    '--skip-build', '--prepare-only', '--build-dir', str(root),
+                                    '--output', str(root / 'result.json')]):
+                main()
+            fixture = json.loads((root / 'result.fixture.json').read_text())
+            self.assertEqual(fixture['packed_shards'], {'head_packed.safetensors': 3})
+            self.assertEqual(fixture['decode_ids'], [3])
+            self.assertEqual(fixture['output_ids'], [3, 4])
+            self.assertTrue(fixture['shared_loop_kv'])
+            self.assertEqual(fixture['loop_passes'], 3)
+            (root / 'head_packed.safetensors').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'checkpoint mismatch'):
+                load_reference(reference, root)
+
+    def test_tensor_reference_formats(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'config.json').write_bytes(b'{}')
+            meta = json.dumps(dict(schema_version=1, loop_passes=3, shared_loop_kv=False,
+                                   config_sha256=hashlib.sha256(b'{}').hexdigest(),
+                                   steps=[dict(name='prompt', start_position=0, end_position=2)]))
+            tensors = {'prompt/token_ids': np.array([1, 2], dtype=np.int32),
+                       'prompt/argmax': np.array([4, 5], dtype=np.int32)}
+            np.savez(root / 'ref.npz', metadata_json=np.frombuffer(meta.encode(), np.uint8), **tensors)
+            legacy = load_reference(root / 'ref.npz', root)
+            self.assertEqual(legacy['output_ids'], [5])
+            try:
+                from safetensors.numpy import save_file
+            except ImportError:
+                self.skipTest('Safetensors dependency unavailable')
+            save_file(tensors, str(root / 'ref.safetensors'), metadata={'metadata_json': meta})
+            self.assertEqual(load_reference(root / 'ref.safetensors', root), legacy)
+
     def test_kernel_profiles(self):
         with patch.dict('os.environ', {'NATIVE_METAL_T1_MOE': '0'}, clear=True):
             env, flags = benchmark_environment('optimized')

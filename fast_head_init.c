@@ -1,4 +1,5 @@
 #include "fast_head_init.h"
+#include "head_init.h"
 #include "tensor_init.h"
 #include <limits.h>
 #include <stdio.h>
@@ -80,14 +81,13 @@ int fast_head_init(initialized_fast_head *dst,const checkpoint_part *part,
             !number(meta,"rows",&rows) || !rows || !(items[i].fmt=format(meta))) goto fail;
         for (size_t j=0;j<i;j++) if (h.bucket_ids[j]==id) goto fail;
         h.bucket_ids[i]=id;
-        int k=0, lm=0;
-        const char *fmt=items[i].fmt;
-        if (!strcmp(fmt,"lm6")) {lm=1; k=6;}
-        else if (!strcmp(fmt,"lm8")) {lm=1; k=8;}
-        else if (strlen(fmt)==4 && !memcmp(fmt,"rtr",3) && fmt[3]>='1' && fmt[3]<='4')
-            k=fmt[3]-'0';
-        else goto fail;
-        if (rows>INT32_MAX-h.vocabulary || rows>SIZE_MAX/(hidden*(size_t)k)) goto fail;
+        int fid=head_format_id(items[i].fmt), lm=inkling_is_lm(fid);
+        size_t words=inkling_words_per_row(fid,hidden);
+        json_object *rate=json_object_object_get(meta,"k");
+        if (!words || (rate && ((!json_object_is_type(rate,json_type_int) &&
+            !json_object_is_type(rate,json_type_double)) ||
+            !inkling_rate_matches(fid,json_object_get_double(rate)))) ||
+            rows>INT32_MAX-h.vocabulary || rows>SIZE_MAX/(words*4)) goto fail;
         h.vocabulary+=rows;
         items[i].m=rows;
         items[i].codes=bucket(part,id,"codes");
@@ -95,7 +95,7 @@ int fast_head_init(initialized_fast_head *dst,const checkpoint_part *part,
         items[i].signs_in=bucket(part,id,"signs_in");
         if (!items[i].signs_in ||
             !count_tensor(items[i].codes,'u',lm?1:4,&c,&little) ||
-            c!=rows*hidden*(size_t)k/(lm?8:32)) goto fail;
+            c!=rows*words*(lm?4:1)) goto fail;
         if (lm) {
             const tensor *src=bucket(part,id,"levels");
             tensor_init_dtype dtype;
@@ -104,7 +104,7 @@ int fast_head_init(initialized_fast_head *dst,const checkpoint_part *part,
             else if (count_tensor(src,'i',1,&levels,&little)) dtype=TENSOR_INIT_I8;
             else if (count_tensor(src,'u',1,&levels,&little)) dtype=TENSOR_INIT_U8;
             else goto fail;
-            if (levels!=((size_t)1<<k) ||
+            if (levels!=((size_t)1<<inkling_format_get(fid)->bits) ||
                 tensor_init_f32(&level_values[i],src->data,src->bytes,dtype,little)!=0)
                 goto fail;
             tensor *converted=&level_tensors[i];

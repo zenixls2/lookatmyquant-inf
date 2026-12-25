@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include "native_qwen4_project_gather.h"
 
 #if !__has_feature(objc_arc)
 #error "Compile with -fobjc-arc"
@@ -144,6 +145,10 @@ static int run(native_qwen4_routed_moe *s,uint32_t layer,
     native_qwen4_prefix_fn prefix,void *prefix_context,
     native_qwen4_shared_encode_fn encode,void *context) {
     if (!native_qwen4_routed_moe_drain(s)) return 0;
+#ifdef NATIVE_QWEN4_STANDALONE
+    int device=q4_device_mv_enabled();
+    if (device && q4_gather_enabled(0)) return fail(EINVAL);
+#endif
     @autoreleasepool {
         int rc=preflight(s,layer,b,gate,logits,probs,ids,encode!=NULL,prefix!=NULL);
         if (rc) return fail(rc);
@@ -159,6 +164,10 @@ static int run(native_qwen4_routed_moe *s,uint32_t layer,
         s->pending=cb;
         [cb commit];
         Q4_END(submit,s->router_pipeline_submit);
+#ifdef NATIVE_QWEN4_STANDALONE
+        // Commit first: a bounded queue can block on the second allocation.
+        if (device && !q4_device_begin(s->moe,layer,ids,b)) return 0;
+#endif
         if (!fence(s)) return 0;
     }
     uint32_t experts[8];
@@ -168,6 +177,9 @@ static int run(native_qwen4_routed_moe *s,uint32_t layer,
         for (unsigned j=0;j<i;++j)
             if (experts[j]==experts[i]) return fail(EDOM);
     }
+#ifdef NATIVE_QWEN4_STANDALONE
+    if (device) return q4_device_finish(s->moe,layer,experts,b);
+#endif
     return native_qwen4_moe_submit_run(s->moe,layer,experts,8,1,b);
 }
 

@@ -70,7 +70,7 @@ class ScatterReduceParityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "LookAtMyQuant"):
                 parity.pinned_oracle(".")
         with patch.object(parity.subprocess, "check_output", return_value=parity.REVISION), \
-                patch.object(parity, "version", return_value="0.32.4"):
+                patch("qwen4_parity_environment.version", return_value="0.32.4"):
             with self.assertRaisesRegex(ValueError, "MLX"):
                 parity.pinned_oracle(".")
         with patch.dict(os.environ, {}, clear=True), self.assertRaises(RuntimeError):

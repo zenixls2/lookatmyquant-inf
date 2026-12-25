@@ -19,6 +19,7 @@
 @interface RegionPipelines : NSObject
 @property(nonatomic,strong) id<MTLDevice> device;
 @property(nonatomic,strong) NSArray *plan, *route, *glue, *scalar, *paired;
+@property(nonatomic,strong) NSArray *whole;
 @property(nonatomic) BOOL routerPair;
 @property(nonatomic,strong) NSArray *direct;
 @property(nonatomic,strong) NSArray *directBins;
@@ -50,7 +51,15 @@
 @end
 @implementation RegionSlab
 @end
+@interface WholeSide : NSObject
+@property(nonatomic,strong) NSArray *buffers;
+@property(nonatomic,strong) id<MTLBuffer> signs;
+@property(nonatomic) BOOL nv;
+@end
+@implementation WholeSide
+@end
 @interface RegionLayer : NSObject
+@property(nonatomic,strong) NSArray<WholeSide *> *whole;
 @property(nonatomic,strong) RegionPipelines *pipelines;
 @property(nonatomic,strong) NSArray *slabs, *layouts, *directPipelines, *directWeights;
 @property(nonatomic,strong) id<MTLBuffer> weight, bias, guSigns, dnSigns;
@@ -301,7 +310,7 @@ static BOOL tensor_matches(const tensor *t, const char *dtype, size_t count,
                            size_t width, size_t leading) {
     if (!t || !t->data || !t->rank || t->rank>TENSOR_MAX_RANK || t->fortran_order ||
         !memchr(t->dtype,0,sizeof(t->dtype)) || strcmp(t->dtype+1,dtype) ||
-        (t->dtype[0]!='<' && t->dtype[0]!='=') || count>SIZE_MAX/width ||
+        (t->dtype[0]!='<' && t->dtype[0]!='=' && !(width==1 && t->dtype[0]=='|')) || count>SIZE_MAX/width ||
         t->bytes!=count*width || (leading && t->shape[0]!=leading)) return NO;
     size_t n=1;
     for (size_t d=0;d<t->rank;d++) {
@@ -309,6 +318,98 @@ static BOOL tensor_matches(const tensor *t, const char *dtype, size_t count,
         n*=t->shape[d];
     }
     return n==count;
+}
+
+/* Validate and concatenate packed slabs directly into tracked Metal buffers.
+ * Only format metadata, offsets and the original lookup tables live on host. */
+static WholeSide *load_whole(id<MTLDevice> dev, const expert_side *side,
+                             const expert_fallback_side *view, unsigned n) {
+    if (side->experts!=128 || side->groups!=1 || side->has_row_groups ||
+        !side->fid || !side->loc || view->count>INKLING_RTR_COUNT) return nil;
+    WholeSide *result=[WholeSide new];
+    if (side->signs_out) {
+        if (!tensor_matches(side->signs_out,"i1",2304,1,2304)) return nil;
+        result.signs=upload(dev,side->signs_out->data,2304);
+        if (!result.signs) return nil;
+    }
+    const tensor *tables[INKLING_EXPERT_COUNT]={0};
+    for (size_t i=0;i<view->count;i++) {
+        const expert_fallback_slab *v=&view->slabs[i];
+        unsigned f=v->fid;
+        if (f>=INKLING_EXPERT_COUNT || inkling_format_get(f)->rtr_slot<0 ||
+            tables[f] || v->slab!=&side->slabs[f] ||
+            !tensor_matches(v->lut,"f2",4096,2,4096)) return nil;
+        tables[f]=v->lut;
+    }
+    uint32_t offsets[INKLING_EXPERT_COUNT][4]={0}, map[128][4];
+    float nv[16+256+128]={0};
+    size_t words=0, scales=0;
+    const expert_slab *native=&side->slabs[INKLING_NVFP4];
+    for (unsigned f=0;f<INKLING_EXPERT_COUNT;f++) {
+        const expert_slab *b=&side->slabs[f];
+        if (!b->codes) { if (tables[f]) return nil; continue; }
+        if (!b->locations || b->locations>128) return nil;
+        size_t rows=b->locations*2304, wpr=inkling_words_per_row(f,n);
+        BOOL isNV=f==INKLING_NVFP4;
+        if (!wpr || b->codes->rank!=3 || b->codes->shape[1]!=2304 ||
+            b->codes->shape[2]!=(isNV?n/2:wpr) || !b->scales ||
+            b->scales->rank!=(isNV?3u:2u) || b->scales->shape[1]!=2304) return nil;
+        offsets[f][0]=(uint32_t)words;
+        offsets[f][2]=(uint32_t)wpr;
+        words+=rows*wpr;
+        if (isNV) {
+            if (b->scales->shape[2]!=n/16 ||
+                !tensor_matches(b->codes,"u1",rows*n/2,1,b->locations) ||
+                !tensor_matches(b->scales,"u1",rows*n/16,1,b->locations) ||
+                !tensor_matches(b->outer,"f4",b->locations,4,b->locations) ||
+                !tensor_matches(view->e2m1,"f4",16,4,16) ||
+                !tensor_matches(view->e4m3,"f4",256,4,256)) return nil;
+            memcpy(nv,view->e2m1->data,16*4);
+            memcpy(nv+16,view->e4m3->data,256*4);
+            offsets[f][3]=INKLING_RTR_COUNT;
+            result.nv=YES;
+        } else {
+            if (!tables[f] || !tensor_matches(b->codes,"u4",rows*wpr,4,b->locations) ||
+                !tensor_matches(b->scales,"f2",rows,2,b->locations)) return nil;
+            offsets[f][1]=(uint32_t)scales;
+            offsets[f][3]=inkling_format_get(f)->rtr_slot;
+            scales+=rows;
+        }
+    }
+    for (unsigned e=0;e<128;e++) {
+        unsigned f=side->fid[e], loc=side->loc[e];
+        if (f>=INKLING_EXPERT_COUNT || !offsets[f][2] || loc>=side->slabs[f].locations) return nil;
+        memcpy(map[e],offsets[f],sizeof(map[e]));
+        map[e][0]+=loc*2304*map[e][2];
+        map[e][1]+=loc*2304*(f==INKLING_NVFP4?n/16:1);
+        if (f==INKLING_NVFP4) memcpy(nv+272+e,native->outer->data+4*loc,4);
+    }
+    MTLResourceOptions opts=MTLResourceStorageModeShared|MTLResourceHazardTrackingModeTracked;
+    if (words>dev.maxBufferLength/4) return nil;
+    id<MTLBuffer> codes=[dev newBufferWithLength:words*4 options:opts];
+    id<MTLBuffer> scale=[dev newBufferWithLength:MAX(scales,1u)*2 options:opts];
+    id<MTLBuffer> lut=[dev newBufferWithLength:INKLING_RTR_COUNT*4096*2 options:opts];
+    id<MTLBuffer> bits=[dev newBufferWithLength:INKLING_RTR_COUNT*n*2 options:opts];
+    id<MTLBuffer> routes=upload(dev,map,sizeof(map)), nvTable=upload(dev,nv,sizeof(nv));
+    id<MTLBuffer> blocks=result.nv?upload(dev,native->scales->data,native->scales->bytes):routes;
+    if (!codes || !scale || !lut || !bits || !routes || !nvTable || !blocks) return nil;
+    for (unsigned f=0;f<INKLING_EXPERT_COUNT;f++) {
+        const expert_slab *b=&side->slabs[f];
+        if (!b->codes) continue;
+        memcpy((uint32_t *)codes.contents+offsets[f][0],b->codes->data,b->codes->bytes);
+        if (f==INKLING_NVFP4) continue;
+        memcpy((uint16_t *)scale.contents+offsets[f][1],b->scales->data,b->scales->bytes);
+        const inkling_format *fmt=inkling_format_get(f);
+        memcpy((uint16_t *)lut.contents+fmt->rtr_slot*4096,tables[f]->data,4096*2);
+        uint16_t *positions=(uint16_t *)bits.contents+fmt->rtr_slot*n;
+        unsigned bit=0;
+        for (unsigned j=n;j--;) {
+            positions[j]=bit;
+            bit+=fmt->widths[j%fmt->period];
+        }
+    }
+    result.buffers=@[routes,codes,scale,lut,bits,blocks,nvTable];
+    return result;
 }
 
 static NSArray *load_side(id<MTLDevice> dev, const expert_side *side,
@@ -401,6 +502,25 @@ packed_moe_region_layer *packed_moe_region_layer_create(
         RegionLayer *l=[RegionLayer new];
         l.pipelines=(__bridge RegionPipelines *)(void *)pipelines;
         id<MTLDevice> dev=l.pipelines.device;
+        l.weight=upload(dev,fast->data,128*2304*2);
+        l.bias=upload(dev,router->router_bias.data,128*4);
+        l.guSigns=upload(dev,router->gu_signs_in.data,2304*4);
+        l.dnSigns=upload(dev,router->dn_signs_in.data,1152*4);
+        l.scale=(float)router->route_scale;
+        if (!l.weight || !l.bias || !l.guSigns || !l.dnSigns) return NULL;
+        if (!experts->gu.has_row_groups || !experts->dn.has_row_groups) {
+            WholeSide *gu=load_whole(dev,&experts->gu,&view->gu,2304);
+            WholeSide *dn=load_whole(dev,&experts->dn,&view->dn,1152);
+            if (!gu || !dn) return NULL;
+            l.whole=@[gu,dn];
+            @synchronized (l.pipelines) {
+                if (!l.pipelines.whole)
+                    l.pipelines.whole=compile_set(dev,packed_moe_region_source,
+                        @[@"moe_whole",@"moe_whole_inverse",@"moe_whole_raw"],YES,256);
+                if (!l.pipelines.whole) return NULL;
+            }
+            return (__bridge_retained void *)l;
+        }
         BOOL direct=l.pipelines.direct!=nil;
         NSArray *gu=load_side(dev,&experts->gu,&view->gu,NO,direct,l.pipelines.guWordInterleaved,
                               l.pipelines.rtr1ScalarTail);
@@ -440,12 +560,6 @@ packed_moe_region_layer *packed_moe_region_layer_create(
             }
             l.directWeights=sides;
         }
-        l.weight=upload(dev,fast->data,128*2304*2);
-        l.bias=upload(dev,router->router_bias.data,128*4);
-        l.guSigns=upload(dev,router->gu_signs_in.data,2304*4);
-        l.dnSigns=upload(dev,router->dn_signs_in.data,1152*4);
-        l.scale=(float)router->route_scale;
-        if (!l.weight || !l.bias || !l.guSigns || !l.dnSigns) return NULL;
         return (__bridge_retained void *)l;
     } @catch (NSException *exception) { (void)exception; return NULL; } }
 }
@@ -523,7 +637,18 @@ static BOOL encode_kernel(id<MTLCommandBuffer> command, id<MTLComputePipelineSta
 }
 
 static BOOL encode_side(id<MTLCommandBuffer> command, RegionLayer *l, RegionWorkspace *w,
-                        id<MTLBuffer> x, id<MTLBuffer> out, uint32_t tokens, BOOL down, BOOL paired) {
+                        id<MTLBuffer> x, id<MTLBuffer> raw, id<MTLBuffer> out,
+                        uint32_t tokens, BOOL down, BOOL paired) {
+    if (l.whole) {
+        WholeSide *side=l.whole[down];
+        uint32_t n=down?1152:2304;
+        NSArray *buffers=[@[x,raw,w.ids,out] arrayByAddingObjectsFromArray:side.buffers];
+        if (!encode_kernel(command,l.pipelines.whole[0],buffers,&n,sizeof(n),
+            MTLSizeMake(288,tokens*8,1),256,down?@"moe_down":@"moe_gate_up")) return NO;
+        return !side.signs || encode_kernel(command,l.pipelines.whole[1],
+            @[out,side.signs,w.ids,side.buffers[0]],NULL,0,
+            MTLSizeMake(tokens*8,1,1),256,down?@"moe_down":@"moe_gate_up");
+    }
     NSArray<RegionSlab *> *slabs=l.slabs[down];
     if ((tokens==1 || l.pipelines.batchDirect) && l.pipelines.direct) {
         NSArray *buffers=[@[x,w.ids,l.layouts[down],out] arrayByAddingObjectsFromArray:l.directWeights[down]];
@@ -677,9 +802,12 @@ static int region_encode(const packed_moe_region_layer *layer,
         BOOL matrix=l.pipelines.paley!=nil;
         NSArray *rotation=matrix?@[x,l.guSigns,w.rotated,l.pipelines.paley]:@[x,l.guSigns,w.rotated];
         return encode_kernel(cmd,glue[matrix?3:0],rotation,NULL,0,MTLSizeMake(tokens,1,1),matrix?288:256,@"moe_rotation") &&
-            encode_side(cmd,l,w,w.rotated,w.gu,(uint32_t)tokens,NO,paired) &&
+            encode_side(cmd,l,w,w.rotated,x,w.gu,(uint32_t)tokens,NO,paired) &&
             encode_activation(cmd,l,w,tokens,caps) &&
-            encode_side(cmd,l,w,w.activation,w.dn,(uint32_t)tokens,YES,paired) &&
+            (!l.whole[1].nv || encode_kernel(cmd,l.pipelines.whole[2],
+                @[w.gu,w.activation,w.ids,l.whole[1].buffers[0]],caps,sizeof(caps),
+                MTLSizeMake(tokens*8,1,1),256,@"moe_activation")) &&
+            encode_side(cmd,l,w,w.activation,w.activation,w.dn,(uint32_t)tokens,YES,paired) &&
             (conv ? encode_kernel(cmd,l.pipelines.reduceConv,[@[w.dn,w.weights] arrayByAddingObjectsFromArray:convBuffers],
                 conv,sizeof(*conv),MTLSizeMake(9,1,1),256,@"moe_reduce_conv") :
             encode_kernel(cmd,glue[2],@[w.dn,w.weights,out],shape,sizeof(shape),MTLSizeMake(tokens*9,1,1),256,@"moe_reduce"));

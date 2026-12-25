@@ -15,8 +15,8 @@ INPUTS = ('build_port.py', 'inputs.json', 'gather_record.patch', 'simd.patch',
 def sources(src, arm):
     prepare(src, True)
     if arm == 'layer_cache':
-        subprocess.run(['git', 'apply', '--no-index', HERE/'layer_cache.patch'],
-                       cwd=src, check=True)
+        from build_port import apply_local
+        apply_local(src, HERE/'layer_cache.patch')
     elif arm != 'control':
         raise ValueError('Unknown cache build')
     return inventory(src)
@@ -54,7 +54,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--model', type=Path, default=DEFAULT_MODEL)
-    parser.add_argument('--upstream', type=Path, default=Path.home()/'qwen4-upstream-review')
+    from build_port import DEFAULT_UPSTREAM
+    parser.add_argument('--upstream', type=Path, default=DEFAULT_UPSTREAM)
     parser.add_argument('--pair', action='store_true', help='Also compile the SIMD control')
     args = parser.parse_args()
     build(args.out.resolve(), args.model.resolve(strict=True), args.upstream.resolve(strict=True), args.pair)

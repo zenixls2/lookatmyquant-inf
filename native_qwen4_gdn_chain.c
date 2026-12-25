@@ -17,6 +17,10 @@ static int encode(const native_qwen4_gdn_chain *c,
     native_qwen4_gdn_buffers s;
     if (reserved) s=*reserved;
     else if (!native_qwen4_gdn_cache_next(c->cache,position,layer,&s)) return 0;
+#if defined(NATIVE_QWEN4_STANDALONE) && NATIVE_QWEN4_STANDALONE
+    if (bf16 && native_qwen4_gdn_fused_enabled(c->step))
+        return native_qwen4_gdn_fused_encode(c->step,command,&s,p,core);
+#endif
     return native_qwen4_gdn_pre_encode(c->pre,command,p->qkv,s.conv_in,p->conv,
                                         c->normalized,s.conv_out) &&
            native_qwen4_gdn_step_encode(c->step,command,c->normalized,p->a,p->b,

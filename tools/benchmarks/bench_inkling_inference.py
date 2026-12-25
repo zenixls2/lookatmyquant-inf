@@ -14,6 +14,22 @@ import time
 from pathlib import Path
 
 
+def checkpoint_info(directory):
+    """Mirror 0.8.14's per-shard preference without importing MLX or reading weights."""
+    config = directory / "config.json"
+    shards = {}
+    for ext in ("npz", "safetensors"):
+        for path in directory.glob(f"*.{ext}"):
+            if path.stem.endswith(("_packed", "_luts")) or path.stem == "luts":
+                shards[path.stem] = path
+    formats = {p.suffix[1:] for p in shards.values()}
+    return {
+        "config_sha256": hashlib.sha256(config.read_bytes()).hexdigest() if config.is_file() else None,
+        "packed_format": "mixed" if len(formats) > 1 else next(iter(formats), None),
+        "packed_shards": {p.name: p.stat().st_size for p in sorted(shards.values())},
+    }
+
+
 def run_one(stream, model, ids, max_tokens, prompt_cache):
     stats = {}
     start = time.perf_counter()
@@ -28,6 +44,8 @@ def run_one(stream, model, ids, max_tokens, prompt_cache):
     end = time.perf_counter()
     if first is None:
         raise RuntimeError("generation produced no tokens")
+    if len(tokens) != max_tokens:
+        raise RuntimeError(f"generated {len(tokens)} tokens, expected {max_tokens}")
     return {
         "tokens": tokens,
         "ttft_seconds": first - start,
@@ -80,8 +98,6 @@ def extension_trials(stream, model, seed_ids, extended_ids, max_tokens, repetiti
             if result["upstream_stats"].get("prompt_cached_tokens") != expected:
                 raise RuntimeError(f"{label} expected {expected} reused tokens, got "
                                    f"{result['upstream_stats'].get('prompt_cached_tokens')!r}")
-            if len(result["tokens"]) != max_tokens:
-                raise RuntimeError(f"{label} generated {len(result['tokens'])} tokens, expected {max_tokens}")
             results[label] = result
         return {"seed": seed, "order": list(labels), **results,
                 "parity": comparison(results["fresh"]["tokens"], results["prefix_reuse"]["tokens"])}
@@ -107,7 +123,7 @@ def extension_trials(stream, model, seed_ids, extended_ids, max_tokens, repetiti
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--model", required=True, type=Path)
+    p.add_argument("--model", required=True, type=Path, help="Packed Safetensors or NPZ directory")
     p.add_argument("--prompt-file", required=True, type=Path)
     p.add_argument("--extension-file", type=Path,
                    help="optional full longer prompt, beginning with the seed prompt")
@@ -117,6 +133,7 @@ def main():
                    help="prompt-cache implementation (default: upstream)")
     p.add_argument("--output", type=Path)
     args = p.parse_args()
+    args.model = args.model.expanduser()
     if args.max_tokens < 2 or args.repetitions < 1:
         p.error("--max-tokens must be >= 2 and --repetitions >= 1")
 
@@ -126,7 +143,12 @@ def main():
     import runtime_mlx
 
     if args.prompt_cache == "safe":
-        from inkling_safe_prompt_cache import create_safe_prompt_cache
+        try:
+            from inkling_safe_prompt_cache import create_safe_prompt_cache
+        except ModuleNotFoundError as exc:
+            if exc.name != "inkling_safe_prompt_cache":
+                raise
+            p.error("--prompt-cache safe requires kv-cache-lab on PYTHONPATH")
         cache_type = create_safe_prompt_cache
     else:
         cache_type = PromptCache
@@ -196,6 +218,8 @@ def main():
         "scope": "upstream MLX inference; C loader and experimental KV cache not used",
         "prompt_cache": {"implementation": args.prompt_cache, "max_entries": 1, "min_tokens": 1},
         "model": str(args.model.resolve()),
+        **checkpoint_info(args.model),
+        "loop_passes": model.inner.cfg.loop_passes,
         "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
         "prompt_tokens": len(ids),
         "prompt_token_ids": ids,

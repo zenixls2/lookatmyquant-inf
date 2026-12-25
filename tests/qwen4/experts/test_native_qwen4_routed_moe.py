@@ -109,6 +109,18 @@ int native_qwen4_moe_submit_run(native_qwen4_moe_submitter *s,uint32_t layer,
     return 1;
 }
 
+#ifdef NATIVE_QWEN4_STANDALONE
+int q4_device_begin(native_qwen4_moe_submitter *s,uint32_t layer,void *i,
+                    const native_qwen4_moe_batch *b) {
+    assert(s==tag && !layer && b==&batch && i==arg(3));
+    assert(command.status==MTLCommandBufferStatusCommitted && ids[0]==UINT32_MAX);
+    event('H'); return !bad_submit;
+}
+int q4_device_finish(native_qwen4_moe_submitter *s,uint32_t layer,const uint32_t *e,
+                     const native_qwen4_moe_batch *b) {
+    event('F'); return native_qwen4_moe_submit_run(s,layer,e,8,1,b);
+}
+#endif
 int main(void) {
     @autoreleasepool {
         queue=[Mock new];
@@ -146,6 +158,17 @@ int main(void) {
         assert(SHARED(encode_shared)); expect("DQESCWM");
 #define LAYER() native_qwen4_routed_moe_layer(s,0,&batch,arg(0),arg(1),arg(2),arg(3),prefix,&bad_encode,encode_shared,&refuse)
         assert(LAYER()); expect("DQPESCWM");
+#ifdef NATIVE_QWEN4_STANDALONE
+        setenv("NATIVE_QWEN4_DEVICE_MV","1",1);
+        assert(LAYER()); expect("DQPESCHWFM");
+        next[7]=256; assert(!RUN() && errno==EDOM); expect("DQECHW"); next[7]=7;
+        bad_submit=1; assert(!RUN()); expect("DQECH"); bad_submit=0;
+        assert(native_qwen4_routed_moe_drain(s)); expect("WD");
+        setenv("NATIVE_QWEN4_GATHER_QMV","1",1);
+        assert(!RUN() && errno==EINVAL); expect("D");
+        unsetenv("NATIVE_QWEN4_GATHER_QMV");
+        unsetenv("NATIVE_QWEN4_DEVICE_MV");
+#endif
         refuse=1; assert(!LAYER() && errno==EIO); expect("DQP"); refuse=0;
         batch.x=batch.output; assert(!LAYER() && errno==EINVAL); expect("D"); batch.x=arg(5);
         bad_encode=1; assert(!SHARED(encode_shared)); expect("DQE"); bad_encode=0;
@@ -207,6 +230,9 @@ class RoutedMoe(unittest.TestCase):
     def test_mock(self):
         self.exercise([])
 
+    def test_device_submission_before_host_read(self):
+        self.exercise(["-DNATIVE_QWEN4_STANDALONE=1"])
+
     def test_profile(self):
         self.exercise(["-DNATIVE_QWEN4_PROFILE=1"])
 
@@ -218,7 +244,7 @@ class RoutedMoe(unittest.TestCase):
                                     "-o", binary], cwd=ROOT, input=MOCK, text=True, check=True)
             output = subprocess.run([binary], check=True, capture_output=True, text=True)
             lines = output.stderr.splitlines()
-            if not defines:
+            if "-DNATIVE_QWEN4_PROFILE=1" not in defines:
                 self.assertEqual(lines, [])
                 return
             self.assertEqual(len(lines), 2)

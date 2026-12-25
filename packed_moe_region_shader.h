@@ -51,6 +51,7 @@ static const char packed_moe_region_source[] =
     " float up=metal::precise::tanh(u/caps.y)*caps.y;\n"
     " return lamq_swiglu(g,gate,up);\n"
     "}\n"
+#include "native_moe_whole_shader.h"
     "kernel void moe_rotate_gu(device const float *x [[buffer(0)]],\n"
     " device const float *signs [[buffer(1)]], device float *out [[buffer(2)]],\n"
     " uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"

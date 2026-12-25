@@ -104,18 +104,34 @@ class NativeDenseWindowTests(unittest.TestCase):
                                 actual[(c + i) // g] = v & 4095
                     self.assertEqual(actual, expected)
 
+    def test_rtr_reverse_offsets(self):
+        for widths in ((2,), (2, 3), (3,), (3, 4), (4,)):
+            k = sum(widths)
+            for n in (64, 2304, 3072):
+                bits = n * k // len(widths)
+                end = bits
+                for col in range(n):
+                    end -= widths[col % len(widths)]
+                    bit = bits - (col + 1) * k // (2 if k > 4 else 1)
+                    self.assertEqual(bit, end)
+                    self.assertIn(bit // 32, range(bits // 32))
+                self.assertEqual(end, 0)
+
     def test_lm_windows(self):
         rng = random.Random(456)
-        for k in (6, 8):
-            for n in (16, 32, 384, 1152, 3072):
+        for k in (5, 6, 8):
+            for n in (16, 32, 384, 1152, 2304, 3072):
+                if n * k % 32:
+                    continue
                 words = [rng.getrandbits(32) for _ in range(n * k // 32)]
                 packed = sum(v << (32 * i) for i, v in enumerate(words))
                 actual = []
                 for c in range(0, n, 16):
-                    start = c * k // 32
-                    window = words[start:start + k // 2]
+                    start, phase = divmod(c * k, 32)
+                    window = words[start:start + (k + 1) // 2]
+                    self.assertEqual(len(window), (k + 1) // 2)
                     for i in range(16):
-                        w, off = divmod(i * k, 32)
+                        w, off = divmod(phase + i * k, 32)
                         v = window[w] >> off
                         if off + k > 32:
                             v |= window[w + 1] << (32 - off)

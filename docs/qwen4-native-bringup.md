@@ -1,8 +1,104 @@
 # Qwen4 native component checks
 
+## Individual Metal kernel experiments
+
+All seven switches default off. Set one to `1` before opening the native model.
+Keep `NATIVE_QWEN4_LM5_T1=1` fixed for the reference and every variant.
+
+| Variable | Scope |
+| --- | --- |
+| `NATIVE_QWEN4_FUSED_GDN` | Single-token recurrent update and normalization |
+| `NATIVE_QWEN4_FUSE_EXPERT_MID` | Routed SwiGLU and signed 512-wide Hadamard transform |
+| `NATIVE_QWEN4_GATHER_QMV` | Indexed resident projections, one token |
+| `NATIVE_QWEN4_DEVICE_MV` | Standalone T1 resident projections and rotations using GPU router IDs |
+| `NATIVE_QWEN4_GATHER_QMM` | Resident projections for 2–4 tokens; repeated expert pairs share decoding |
+| `NATIVE_QWEN4_GQA_TILED` | Stage BF16 KV for eight queries, then merge 32 FP32 streams |
+| `NATIVE_QWEN4_SDPA_2PASS` | Read KV directly, then merge the same 32 streams |
+
+The two attention switches are mutually exclusive. Both use 528,384 bytes
+of private scratch per encode. The grouped projection path requires multiple
+rows; a serial T1 decode cannot exercise it. Use fresh output names:
+
+```sh
+py=../lookatmyquant/.venv/bin/python
+$py -B ../kv-cache-lab/qwen4_kernel_check.py build/kernels-002 results/gdn-probe \
+    --name FUSED_GDN --gpu-screen
+$py -B ../kv-cache-lab/qwen4_kernel_check.py build/kernels-002 results/gdn-long \
+    --name FUSED_GDN --gpu-confirm results/gdn-probe/candidate
+NATIVE_QWEN4_GATHER_GPU_TEST=1 NATIVE_QWEN4_GATHER_QMM=1 \
+    QWEN4_GATHER_RESULTS=results/qmm-probe $py -B -m unittest \
+    tests.qwen4.experts.test_native_qwen4_project_gather.GatherTest.test_build_guarded_runner
+```
+
+The short diagnostic checks 16 complete FP32 rows before timing ABBA.
+The long diagnostic compares 128 greedy outputs against its first native
+control in ABBA/BAAB order and reports the first divergence from the
+historical hybrid separately. It does not grant quality qualification.
+The projection microbenchmark uses synthetic packed RTR data and seven
+routes (three pairs and one singleton). Its GPU times exclude model traversal.
+
+### Device-indexed resident experts
+
+`DEVICE_MV` and `GATHER_QMV` are mutually exclusive. The former adapts
+the indexed dispatch in llama.cpp `59b7165` (`ggml-metal/kernels/mul_mv.metal`)
+to the native packed RTR tables. It queues resident work after router commit,
+before reading the eight IDs on the host. The host still validates the IDs
+and schedules cold loads. The last rotation writes resident slots directly
+in top-k order. Cold scatter fills the other slots before reduction. An
+all-resident batch needs a separate reduction because its command is already
+committed. The sign buffer budget includes 9,216 extra bytes per nonempty
+layer for the two projection maps and three rotation maps.
+
+The experimental all-staged SIMD/MTP build rejects this switch. It has no
+resident expert slabs. To test the standalone build with fresh paths:
+
+```sh
+$py -B build_qwen4_native.py --out build/device-mv-new
+$py -B ../kv-cache-lab/qwen4_kernel_check.py build/device-mv-new \
+    results/device-mv-new --name DEVICE_MV --gpu-screen
+$py -B ../kv-cache-lab/qwen4_kernel_check.py build/device-mv-new \
+    results/device-mv-long-new --name DEVICE_MV --gpu-confirm results/device-mv-new/candidate
+```
+
+On the M3, `results/device-mv-001` matched all 3,973,120 FP32 logits.
+The short +11.27% estimate fell to +1.83% over eight 128-output runs
+(`results/device-mv-long-001`, 8.3551 to 8.5076 tok/s). ABBA gained
+4.26% and BAAB lost 0.38%, so leave the switch off by default. All eight
+runs matched the native control's 128 IDs and first logit row. The first
+difference from the historical hybrid remained at zero-based index 39.
+All guards passed; peak sampled footprint was 4,215,246,424 bytes and
+minimum reported free memory was 65%. Full-corpus quality remains unverified.
+
+### M3 results, 0.8.14 integration
+
+`build/kernels-002` matched the pre-integration native control for all
+3,973,120 FP32 logits per single-token variant. The initial tiled GQA
+experiment changed one prediction; the revised shader preserves the
+interleaved reduction order. All switches remain experimental.
+
+| Variant | Short ABBA decode change | 128-output ABBA/BAAB |
+| --- | ---: | --- |
+| Fused GDN | +4.13% | 8.41794 → 8.41817 tok/s (+0.003%) |
+| Fused expert middle | −5.43% | — |
+| Indexed QMV | +5.40% | 8.30361 → 8.35285 tok/s (+0.59%) |
+| Tiled GQA | −2.61% | — |
+| Two-pass SDPA | +0.11% | — |
+
+Short times: `results/kernel-*-timing-001` (first build), except revised
+GQA in `results/kernel-GQA_TILED-002`. Both `results/kernel-*-long-002`
+comparisons matched all 1,024 native IDs each; the hybrid first differed
+at zero-based index 39 in both. In `results/kernel-QMM-projection-001`,
+grouped QMM matched 21,504 FP32 outputs and reduced mean GPU time per
+gate/up projection from 215.00 to 115.87 µs and down from 105.66 to
+67.37 µs. Actual savings depend on repeated routes in multi-row batches.
+
 ## Standalone short screen (experimental)
 
 From the repository root, build with `python3 -B build_qwen4_native.py`.
+The default shader source is the sibling `~/src/lookatmyquant` at 0.8.14.
+Use `--upstream ~/qwen4-upstream-review` for the historical 0.6.2 build.
+Keep separate output directories. The component oracle has its own revision
+and MLX version, recorded as `parity_oracle` in benchmark reports.
 The build uses the split metadata and pinned shader exporters offline. It
 enables the T1 reduction tail in this executable only. The resulting program
 links Foundation and Metal; neither MLX nor a Python interpreter traverses
@@ -21,6 +117,13 @@ export NATIVE_QWEN4_LM5_T1=1
   build/qwen4/shaders results/native-screen-001 \
   --parity-dir results/native-parity-001 --first-logits
 ```
+
+For the experimental 0.8.14 prefill shortcut, add `--elide-prefill` and
+choose a fresh screen directory. Positions 0–62 still update all attention
+and recurrent state but omit the last MoE and readout. Position 63 produces
+the first prediction. Compare `prompt_seconds` separately from `decode_tps`;
+the lab quality worker follows the recorded mode for each independent window.
+Leave this flag off for the SIMD bulk ingestion builds.
 
 The wrapper checks the 12 recorded component results and watchdog reports
 before launching. It requires AC, the exclusive lane, normal pressure, at
@@ -476,7 +579,8 @@ Reducing each staged chunk separately would change the rounding order.
 The implementation follows MLX 0.32.5's small column reduction for this
 shape; device parity must be checked independently of projection parity.
 
-Use the Python environment containing MLX 0.32.5 for the test oracle.
+Use matching `mlx` and `mlx-metal` versions (0.33.0 or historical 0.32.5)
+for the test oracle. Keep one version across the complete suite.
 These commands assume a sibling `lookatmyquant` virtual environment:
 
 ```sh

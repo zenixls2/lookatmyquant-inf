@@ -4,6 +4,7 @@ import sys
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import struct
 
@@ -15,6 +16,12 @@ import run_native_parity as parity
 
 REFERENCE = Path.home() / 'kv-cache-validation/qwen4-lm5-t1-abba-v1/candidate0.json'
 VOCAB = 248320
+EXPERIMENTS = ('FUSED_GDN', 'FUSE_EXPERT_MID', 'GATHER_QMV', 'GATHER_QMM',
+               'GQA_TILED', 'SDPA_2PASS', 'DEVICE_MV')
+
+
+def active_kernels():
+    return [name for name in EXPERIMENTS if os.getenv('NATIVE_QWEN4_'+name) == '1']
 
 
 def library_digest(executable, reduce_tail, profile):
@@ -81,7 +88,11 @@ def validate_parity(directory, model):
             raise ValueError(f'Linked parity component: {name}')
         parity.validate_guard(parity.load(component / 'guard.json'))
         report = parity.load(component / 'parity.json')
-        parity.validate(name, report)
+        # Archived evidence can be read without installing its original MLX.
+        # All components of one suite must still share the same oracle version.
+        if name == 'gu_input':
+            mlx = report['mlx']
+        parity.validate(name, report, mlx=mlx)
         reports[name] = report
         if name == 'project_layer3_39':
             for side in ('gu', 'dn'):
@@ -93,13 +104,18 @@ def validate_parity(directory, model):
         if name.endswith('_tail'):
             for key in ('runs', 'cold_end'):
                 parity.expect(report[key], reports[name[:-5]][key], 'tail vs separate ' + key)
+    return dict(mlx=mlx, upstream_revision=parity.cold.REVISION)
 
 
 def run(executable, model, shaders, directory, *, parity_dir, first_logits=False,
-        tokens=16, reduce_tail=True, profile=False, router_mode='stock', fast_reference=None):
+        tokens=16, reduce_tail=True, profile=False, router_mode='stock', fast_reference=None,
+        elide_prefill=False):
     if tokens not in (16, 128) or (profile and tokens != 16):
         raise ValueError('Unsupported screen length')
-    validate_parity(parity_dir, model)
+    oracle = validate_parity(parity_dir, model)
+    kernels = active_kernels()
+    if len(kernels) > 1:
+        raise ValueError('Screen one experimental kernel at a time')
     if router_mode not in ('stock', 'fast') or (router_mode == 'fast') != (fast_reference is not None):
         raise ValueError('Only fast routing requires --fast-reference with matching native IDs')
     reference_path = fast_reference if router_mode == 'fast' else REFERENCE
@@ -120,6 +136,8 @@ def run(executable, model, shaders, directory, *, parity_dir, first_logits=False
     with prompt_bin.open('xb') as f:
         f.write(struct.pack('<64I', *prompt))
     command = [executable.absolute(), model, shaders, prompt_bin, output]
+    if elide_prefill:
+        command.insert(1, '--elide-prefill')
     if tokens == 128:
         command[1:1] = ['--tokens', '128']
     if router_mode == 'fast':
@@ -134,6 +152,12 @@ def run(executable, model, shaders, directory, *, parity_dir, first_logits=False
     memory_guard = parity.load(directory / 'guard.json')
     parity.validate_guard(memory_guard)
     result = parity.load(output)
+    if result.get('elide_prefill', False) is not elide_prefill:
+        raise ValueError('Prefill mode mismatch')
+    seconds = result.get('prompt_seconds')
+    if (elide_prefill or seconds is not None) and (
+            type(seconds) not in (float, int) or not 0 < seconds < math.inf):
+        raise ValueError('Invalid prompt timing')
     if result.get('router_mode', 'stock') != router_mode:
         raise ValueError('Decoder router mode mismatch')
     if result.get('reduce_tail') is not reduce_tail or result.get('profile_enabled') is not profile:
@@ -144,10 +168,11 @@ def run(executable, model, shaders, directory, *, parity_dir, first_logits=False
                 or any(not math.isfinite(x) for x, in struct.iter_unpack('<f', logits.read_bytes()))):
             raise ValueError('Invalid first logits')
     report = dict(reference=str(reference_path), router_mode=router_mode, prompt_ids=prompt, output_ids=expected,
-                  parity_dir=str(parity_dir.absolute()), model=str(model.resolve()),
+                  parity_dir=str(parity_dir.absolute()), parity_oracle=oracle, model=str(model.resolve()),
                   diagnostic_only=tokens==16, memory_guard=memory_guard,
+                  elide_prefill=elide_prefill, prompt_seconds=seconds,
                   reduce_tail=reduce_tail, profile_enabled=profile, library_sha256=identity,
-                  shaders_sha256=shader_identity,
+                  shaders_sha256=shader_identity, experimental_kernels=kernels,
                   timing_scope='synchronous-in-process-token-availability-not-http',
                   exact_output_match=True, standalone_native=True, measured_decode_tokens=tokens-1,
                   decode_seconds=result['decode_seconds'], decode_tps=None if profile else tps)
@@ -164,6 +189,8 @@ if __name__ == '__main__':
     parser.add_argument('--fast-reference', type=Path,
                         help='Native fast-router JSON with router_mode, prompt_ids and output_ids')
     parser.add_argument('--first-logits', action='store_true')
+    parser.add_argument('--elide-prefill', action='store_true',
+                        help='Skip the final MoE and head for the first 63 known prompt tokens')
     parser.add_argument('--profile', action='store_true', help='Instrumented diagnostic, no throughput credit')
     parser.add_argument('--parity-dir', required=True, type=Path,
                         help='Completed run_native_parity output directory')

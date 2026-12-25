@@ -19,8 +19,8 @@ def sources(src, arm):
         raise ValueError('Expected staged control or bulk decoder')
     staged.parent.sources(src,'attlanes','attlanes')
     if arm=='bulk':
-        subprocess.run(['git','apply','--no-index','--whitespace=error',HERE/'bulk.patch'],
-                       cwd=src,check=True)
+        from build_port import apply_local
+        apply_local(src, HERE/'bulk.patch', strict=True)
     return inventory(src)
 
 
@@ -62,7 +62,8 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--model',type=Path,default=DEFAULT_MODEL)
-    parser.add_argument('--upstream',type=Path,default=Path.home()/'qwen4-upstream-review')
+    from build_port import DEFAULT_UPSTREAM
+    parser.add_argument('--upstream',type=Path,default=DEFAULT_UPSTREAM)
     parser.add_argument('--pair',action='store_true',help='Also build the staged control')
     args=parser.parse_args()
     build(args.out.resolve(),args.model.resolve(strict=True),args.upstream.resolve(strict=True),args.pair)

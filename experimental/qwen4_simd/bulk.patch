@@ -208,12 +208,17 @@
 +}
 --- a/native_qwen4_main.m
 +++ b/native_qwen4_main.m
-@@ -18,13 +18,17 @@
+@@ -18,17 +18,18 @@
  static int run(native_qwen4_model *m,const uint32_t *prompt,uint32_t *ids,
                 unsigned outputs,double *seconds,float *logits) {
      uint32_t pick=0;
 -    for (unsigned i=0;i<Prompt;i++) {
+-        if (elide && i+1<Prompt) {
+-            if (!native_qwen4_model_step(m,i,prompt[i],NULL,NULL)) return 0;
+-            continue;
+-        }
 +    struct timespec p0,p1;
++    if (elide) return 0;
 +    if (clock_gettime(CLOCK_MONOTONIC,&p0) || !native_qwen4_model_prefill(m,prompt,Prompt-1)) return 0;
 +    for (unsigned i=Prompt-1;i<Prompt;i++) {
          if (!native_qwen4_model_step(m,i,prompt[i],&pick,i+1==Prompt?logits:NULL) ||

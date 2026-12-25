@@ -1,8 +1,8 @@
-"""Opt-in, guarded single-row LM5 device parity. Requires macOS and MLX 0.32.5."""
+"""Opt-in, guarded single-row LM5 device parity on a supported MLX pair."""
 import argparse
 import ctypes as C
 import hashlib
-from importlib.metadata import version
+from qwen4_parity_environment import MLX, require_pair
 import json
 import os
 from pathlib import Path
@@ -40,8 +40,7 @@ def inputs(config, upstream, model):
         raise ValueError(f'Requires LookAtMyQuant {REVISION}')
     # Read the committed source directly, avoiding dirty files and package shadowing.
     source = subprocess.check_output([*git, 'show', f'{REVISION}:runtime_mlx/lamq.py'])
-    if version('mlx') != '0.32.5':
-        raise ValueError('Requires MLX 0.32.5')
+    require_pair()
     layers = []
     for i in range(40):
         meta = json.loads((model / f'layer_{i:02d}_meta.json').read_text())
@@ -119,7 +118,7 @@ def worker(config, upstream, model, tmp):
         mx.clear_cache()
     require_guard()
     result = dict(layer_indices=layers, fp32_values=count, bit_differences=different,
-                  reference_revision=REVISION, mlx='0.32.5', full_model=False,
+                  reference_revision=REVISION, mlx=MLX, full_model=False,
                   packed_inputs_sha256=digest.hexdigest(), config={KEY: '1'})
     with (tmp / 'result.json').open('x') as out:
         json.dump(result, out)
@@ -129,7 +128,7 @@ def validate(result, layers):
     if (result['layer_indices'] != layers or len(layers) != 17
             or result['fp32_values'] != 17 * 3 * 8192 or result['bit_differences'] != 0
             or result['reference_revision'] != REVISION or result['full_model'] is not False
-            or result['mlx'] != '0.32.5' or result['config'] != {KEY: '1'}
+            or result['mlx'] != MLX or result['config'] != {KEY: '1'}
             or len(bytes.fromhex(result['packed_inputs_sha256'])) != 32):
         raise ValueError(f'LM5 parity failed: {result}')
 

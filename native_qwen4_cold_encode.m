@@ -88,10 +88,13 @@ int native_qwen4_cold_encode(const native_qwen4_cold_chain *c,
         gu_in,slab,c->gu_luts,s->gu_raw,c->groups);
     if (rc) return rc;
     if (!native_qwen4_rotate_encode(c->rotate,command,NATIVE_QWEN4_GU_OUT,
-            jobs,count,gu_disabled,s->gu_raw,slab,s->gu_rot) ||
-        !native_qwen4_swiglu_encode(c->swiglu,command,s->gu_rot,s->mid,count) ||
-        !native_qwen4_rotate_encode(c->rotate,command,NATIVE_QWEN4_DN_IN,
-            jobs,count,0,s->mid,slab,s->dn_in)) return EIO;
+            jobs,count,gu_disabled,s->gu_raw,slab,s->gu_rot)) return EIO;
+    if (native_qwen4_swiglu_fused(c->swiglu)) {
+        if (!native_qwen4_swiglu_dn_encode(c->swiglu,command,jobs,count,
+                s->gu_rot,slab,s->dn_in)) return EIO;
+    } else if (!native_qwen4_swiglu_encode(c->swiglu,command,s->gu_rot,s->mid,count) ||
+               !native_qwen4_rotate_encode(c->rotate,command,NATIVE_QWEN4_DN_IN,
+                   jobs,count,0,s->mid,slab,s->dn_in)) return EIO;
     rc=native_qwen4_route_project(a,c->dn,NATIVE_QWEN4_DN,command,jobs,count,
         s->dn_in,slab,c->dn_luts,s->dn_raw,c->groups);
     if (rc) return rc;

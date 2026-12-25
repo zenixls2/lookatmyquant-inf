@@ -1,0 +1,28 @@
+--- a/decode.cpp
++++ b/decode.cpp
+@@ -110,2 +110,13 @@
+     F first(scores.begin(),scores.begin()+Vocab);
++    auto audit_row=[](unsigned row,const float *data,uint32_t pick){
++        unsigned best=0;
++        for(unsigned k=0;k<Vocab;++k){
++            assert(__builtin_isfinite(data[k]));
++            if(data[k]>data[best]) best=k;
++        }
++        assert(pick<Vocab && data[pick]==data[best]);
++        unsigned char hash[32]; CC_SHA256(data,Vocab*sizeof(float),hash);
++        fprintf(stderr,"q4row %u ",row);for(auto c:hash)fprintf(stderr,"%02x",c);fputc('\n',stderr);
++    };
++    audit_row(0,first.data(),token);
+     double neural=0, vocabulary=0, repair=0, verify=0;
+@@ -185,5 +196,5 @@
+         if(n==1){
+-            assert(step(model,pos,token,picks,nullptr));
++            assert(step(model,pos,token,picks,scores.data()));
+         }else{
+-            keep=group(model,pos,input,n,picks,raw.data(),nullptr);
++            keep=group(model,pos,input,n,picks,raw.data(),scores.data());
+             assert(keep && keep<=n);
+@@ -196,2 +207,3 @@
+         verify+=elapsed(t0);
++        for(unsigned i=0;i<keep;++i)audit_row(pos-63+i,scores.data()+i*Vocab,picks[i]);
+         for(unsigned i=0;i<keep;i++){

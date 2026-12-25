@@ -27,14 +27,11 @@ their partners can use --n-mats 1. Neither missing format is a DenseStage.
 import argparse
 from pathlib import Path
 import sys
-import ast
-import subprocess
-from types import SimpleNamespace
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tools.exporters.export_qwen4_project import REVISION
+from tools.exporters.export_qwen4_project import emitter
 
 
 INPUTS = ("x codes scales levels dims lut_ht1 lut_ht2 lut_ht3 lut_rtr1 "
@@ -42,29 +39,7 @@ INPUTS = ("x codes scales levels dims lut_ht1 lut_ht2 lut_ht3 lut_rtr1 "
 
 
 def factory(upstream):
-    path = "runtime_mlx/inkling/fast_kernels.py"
-    source = subprocess.check_output(
-        ["git", "--no-replace-objects", "-C", upstream, "show", f"{REVISION}:{path}"],
-        text=True)
-    wanted = {"_RTR_ARGS", "_rtr_params", "_rtr_value", "_emit_rtr_tables",
-              "_emit_rtr_bindings", "_emit_decode_ch16", "_make_dense_stage_kernel"}
-    body = []
-    for node in ast.parse(source).body:
-        if isinstance(node, ast.FunctionDef):
-            name = node.name
-            node.decorator_list = []
-        elif isinstance(node, ast.Assign):
-            name = getattr(node.targets[0], "id", None)
-        else:
-            continue
-        if name in wanted:
-            body.append(node)
-            wanted.remove(name)
-    if wanted:
-        raise ValueError(f"Missing pinned emitter symbols: {sorted(wanted)}")
-    namespace = dict(mx=SimpleNamespace(fast=SimpleNamespace(metal_kernel=lambda **kw: kw)))
-    exec(compile(ast.Module(body=body, type_ignores=[]), path, "exec"), namespace)
-    return namespace["_make_dense_stage_kernel"]
+    return emitter(upstream, dense=True)
 
 
 def shared_source(upstream, columns, fids, n_mats=None):

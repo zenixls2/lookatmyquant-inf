@@ -94,7 +94,7 @@ def stop(child):
         raise RuntimeError('Worker group did not drain')
 
 
-def supervise(command, report):
+def supervise(command, report, *, stderr=None):
     with (Path.home() / '.qwen4-gpu.lock').open('a') as lock, report.open('x') as out:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         child = None
@@ -122,7 +122,7 @@ def supervise(command, report):
                 if not child:
                     env = dict(os.environ, QWEN4_MEMORY_GUARD_PID=str(os.getpid()),
                                QWEN4_LOCK_FD=str(lock.fileno()))
-                    child = subprocess.Popen(command, env=env, start_new_session=True,
+                    child = subprocess.Popen(command, env=env, stderr=stderr, start_new_session=True,
                                              pass_fds=(lock.fileno(),))
                 elif child.poll() is not None:
                     if child.returncode or not peak:

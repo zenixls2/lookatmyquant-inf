@@ -15,7 +15,11 @@ extern "C" {
  *
  * Borrow tracked buffers: BF16 input[rows,2048], FP16 gu_in[n,2048] and
  * scratch for n=min(8,popcount(mask)). Reserve two fresh project slots per
- * chunk of eight. Keep CPU arguments (including mask) separate from buffers,
+ * chunk of eight. NATIVE_QWEN4_GATHER_QMV=1 (one row) or
+ * NATIVE_QWEN4_GATHER_QMM=1 (2..4 rows) uses the resident RTR maps and
+ * consumes no slots. Set before store and pipeline creation. Grouped jobs
+ * share a packed decode in pairs, with singleton tails handled by QMV.
+ * Keep CPU arguments (including mask) separate from buffers,
  * exclude hidden backing aliases, and retain store and resources through
  * completion. Fence all readers before reuse, arena reset or destruction.
  * On positive errno mask is unchanged: discard the WHOLE command, including

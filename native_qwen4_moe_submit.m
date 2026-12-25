@@ -3,6 +3,8 @@
 #include "native_qwen4_profile.h"
 #include <errno.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include "native_qwen4_project_gather.h"
 
 struct native_qwen4_moe_submitter {
     __strong id<MTLCommandQueue> queue;
@@ -10,6 +12,7 @@ struct native_qwen4_moe_submitter {
     native_qwen4_project_arena *active;
     native_qwen4_cold_submitter *cold;
     int cold_pending;
+    int device_reported;
     const native_qwen4_index *index;
     const native_qwen4_hot_store *store;
 #if NATIVE_QWEN4_PROFILE
@@ -172,15 +175,53 @@ static int profile_reduce_tail(void *cb,const void *context) {
 }
 #endif
 
+#ifdef NATIVE_QWEN4_STANDALONE
+int q4_device_begin(native_qwen4_moe_submitter *s,uint32_t layer,void *ids,
+                    const native_qwen4_moe_batch *b) {
+    const native_qwen4_hot_view *v=native_qwen4_hot_store_layer(s->store,layer);
+    if (!v || s->pending || s->cold_pending) { errno=EINVAL; return 0; }
+    if (!v->count) return 1;
+    int rc=resources(s,b,1);
+    if (rc) { errno=rc; return 0; }
+    const native_qwen4_cold_chain *c=b->chain;
+    const native_qwen4_cold_scratch *p=&b->scratch;
+    native_qwen4_route_job jobs[8]={0};
+    for (unsigned i=0;i<8;i++) jobs[i].scatter=i;
+    Q4_START(start,1);
+    id<MTLCommandBuffer> hot=[s->queue commandBuffer];
+    void *cmd=(__bridge void *)hot,*signs=v->gu_s_in,*slab=v->slab;
+    // Preserve original top-k slots. The final rotation writes resident routes
+    // directly; the cold scatter owns every remaining slot on this same queue.
+    if (!hot || !native_qwen4_gu_input_encode(b->gu_input,cmd,jobs,8,1,b->x,signs,b->gu_in) ||
+        !q4_project_device(c->gu,cmd,0,ids,b->gu_in,slab,signs,c->gu_luts,p->gu_raw) ||
+        !q4_rotate_device(c->rotate,cmd,NATIVE_QWEN4_GU_OUT,ids,signs,p->gu_raw,slab,p->gu_rot) ||
+        !native_qwen4_swiglu_encode(c->swiglu,cmd,p->gu_rot,p->mid,8) ||
+        !q4_rotate_device(c->rotate,cmd,NATIVE_QWEN4_DN_IN,ids,signs,p->mid,slab,p->dn_in) ||
+        !q4_project_device(c->dn,cmd,1,ids,p->dn_in,slab,signs,c->dn_luts,p->dn_raw) ||
+        !q4_rotate_device(c->rotate,cmd,NATIVE_QWEN4_DN_OUT,ids,signs,p->dn_raw,slab,b->routes)) {
+        errno=EIO;
+        return 0;
+    }
+#if NATIVE_QWEN4_PROFILE
+    s->pending_t1=1;
+#endif
+    s->pending=hot;
+    s->active=b->hot;
+    [hot commit];
+    Q4_END(start,s->hot_encode);
+    return 1;
+}
+#endif
+
 static int run(native_qwen4_moe_submitter *s,uint32_t layer,const uint32_t *ids,
-               size_t count,size_t rows,const native_qwen4_moe_batch *b) {
+               size_t count,size_t rows,const native_qwen4_moe_batch *b,int device) {
     const native_qwen4_hot_view *v=native_qwen4_hot_store_layer(s->store,layer);
     uint32_t gu,dn;
     if (!v || !ids || !rows || rows>4 || count!=8*rows || !b || !b->chain ||
         !b->gu_input || !b->reduce ||
         !native_qwen4_index_rotation_masks(s->index,layer,&gu,&dn) ||
         gu!=v->gu_disabled || dn!=v->dn_disabled) return EINVAL;
-    int rc=resources(s,b,rows);
+    int rc=device && v->count ? 0 : resources(s,b,rows);
     if (rc) return rc;
     native_qwen4_cold_stats stats;
     if (!native_qwen4_cold_submit_stats(s->cold,&stats)) return errno;
@@ -197,7 +238,17 @@ static int run(native_qwen4_moe_submitter *s,uint32_t layer,const uint32_t *ids,
     native_qwen4_tail_fn encode_tail=reduce_tail;
     const void *tail_context=b;
 #endif
-    @autoreleasepool {
+    if (device) {
+        // The CPU still owns cold staging and validates its partition against
+        // the very same immutable plan from which the GPU maps were built.
+        mask=0;
+        for (unsigned j=0;j<8;++j) {
+            native_qwen4_route_job job;
+            int lookup=native_qwen4_hot_store_job(s->store,layer,ids[j],j,1,&job);
+            if (!lookup) mask|=1u<<j;
+            else if (lookup!=ENOENT) return lookup;
+        }
+    } else @autoreleasepool {
         id<MTLCommandBuffer> cb=[s->queue commandBuffer];
         if (!cb) return EIO;
         Q4_START(encode,rows==1);
@@ -222,6 +273,7 @@ static int run(native_qwen4_moe_submitter *s,uint32_t layer,const uint32_t *ids,
     // A single T1 batch has at most eight jobs, hence one scatter encoder.
     // Tracked buffers on this serial queue order hot writes before cold reads.
     int tail=!rc && NATIVE_QWEN4_T1_REDUCE_TAIL && rows==1 && layout.plan.batches<=1;
+    if (tail && device && !layout.plan.unique) tail=0; // hot already committed
     if (tail && !layout.plan.unique && !encode_tail((__bridge void *)hot,tail_context)) rc=EIO;
     if (rc) {
         // Empty on entry, never committed: discard the entire recording.
@@ -229,7 +281,7 @@ static int run(native_qwen4_moe_submitter *s,uint32_t layer,const uint32_t *ids,
         native_qwen4_project_after_fence(b->hot);
         return rc;
     }
-    if (mask) {
+    if (hot) {
         s->pending=hot;
         s->active=b->hot;
         [hot commit];
@@ -249,6 +301,10 @@ static int run(native_qwen4_moe_submitter *s,uint32_t layer,const uint32_t *ids,
     int hot_error=wait_command(s);
     if (s->cold_pending || hot_error==EBUSY) return EBUSY;
     if (rc || hot_error) return rc ? rc : hot_error;
+    if (device && mask && !s->device_reported) {
+        fprintf(stderr,"NATIVE_QWEN4_DEVICE_MV=1\n");
+        s->device_reported=1;
+    }
     if (tail) return 0;
     id<MTLCommandBuffer> reduce=[s->queue commandBuffer];
     if (!reduce) return EIO;
@@ -266,7 +322,17 @@ int native_qwen4_moe_submit_run(native_qwen4_moe_submitter *s,uint32_t layer,
     const uint32_t *ids,size_t count,size_t rows,const native_qwen4_moe_batch *b) {
     if (!native_qwen4_moe_submit_drain(s)) return 0;
     int rc;
-    @autoreleasepool { rc=run(s,layer,ids,count,rows,b); }
+    @autoreleasepool { rc=run(s,layer,ids,count,rows,b,0); }
     if (rc) errno=rc;
     return !rc;
 }
+
+#ifdef NATIVE_QWEN4_STANDALONE
+int q4_device_finish(native_qwen4_moe_submitter *s,uint32_t layer,const uint32_t *ids,
+                     const native_qwen4_moe_batch *b) {
+    int rc;
+    @autoreleasepool { rc=run(s,layer,ids,8,1,b,1); }
+    if (rc) errno=rc;
+    return !rc;
+}
+#endif

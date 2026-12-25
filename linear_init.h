@@ -4,7 +4,7 @@
 #include "checkpoint_store.h"
 #include "tensor_init.h"
 
-/* Serialized C-order payload, preserving NPZ dtype and byte order. */
+/* Serialized C-order payload, preserving normalized dtype and byte order. */
 typedef struct {
     char dtype[24];
     size_t rank, shape[TENSOR_MAX_RANK], bytes;
@@ -12,6 +12,8 @@ typedef struct {
 } linear_raw_tensor;
 
 typedef struct {
+    /* k counts bits per period: for scalar RTR2p5/RTR3p5 (g=1) this
+     * is 5/7 bits per pair. All other supported formats have period 1. */
     size_t m, n, k, g, K, hash_mult;
     char format[8];
     int out_rot;
@@ -27,7 +29,7 @@ typedef struct {
 } decoder_linears;
 
 /* layer metadata must contain "linears" with the six decoder keys; luts is
- * the loaded luts.npz part. Supports bounded ht2, ht3, rtr4, lm6 and lm8 layouts.
+ * the loaded LUT part. Supports HT2/3, RTR2/2p5/3/3p5/4 and LM5/6/8.
  * LM levels are owned FP32; their unused g, K, hash_mult and LUT are zero.
  * Shapes, dtype, parameters and C order are checked; this does not validate
  * model-wide architectural dimensions or implement DenseStage/inference.

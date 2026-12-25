@@ -24,7 +24,7 @@ from parity_native_qwen4_project import (ROOT, SHAPES, interrupted, read, requir
                                          validate, validate_bridge)
 from qwen4_lm5_guard import supervise
 
-MLX = "0.32.5"
+from qwen4_parity_environment import MLX
 MODEL = "1f52bb1fe448f6672f5f551c32af9628b73cdb0c"
 META = "ba23ec7ea396910aed06881bef4f4b6dad46fac30fd9a58f8b149ddd473bfcb7"
 ARCHIVE = "8736a125427d284231d26365f0e4e2dac699f4c9b2f045568791f9a13268026c"

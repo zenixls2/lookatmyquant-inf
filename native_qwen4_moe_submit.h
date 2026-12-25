@@ -40,6 +40,14 @@ int native_qwen4_moe_submit_run(native_qwen4_moe_submitter *s,uint32_t layer,
     const uint32_t *experts,size_t count,size_t rows,const native_qwen4_moe_batch *batch);
 int native_qwen4_moe_submit_drain(native_qwen4_moe_submitter *s);
 int native_qwen4_moe_submit_destroy(native_qwen4_moe_submitter *s);
+#ifdef NATIVE_QWEN4_STANDALONE
+/* Internal router continuation. Begin after router commit and preflight;
+ * finish with the same batch after validating the fenced IDs. Drain on error. */
+int q4_device_begin(native_qwen4_moe_submitter *s,uint32_t layer,void *ids,
+    const native_qwen4_moe_batch *b);
+int q4_device_finish(native_qwen4_moe_submitter *s,uint32_t layer,const uint32_t *ids,
+    const native_qwen4_moe_batch *b);
+#endif
 #ifdef __cplusplus
 }
 #endif

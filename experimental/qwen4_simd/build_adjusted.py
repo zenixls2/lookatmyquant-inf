@@ -17,8 +17,8 @@ def inputs():
 
 
 def apply(src, patch):
-    subprocess.run(['git', 'apply', '--no-index', '--whitespace=error', HERE/patch],
-                   cwd=src, check=True)
+    from build_port import apply_local
+    apply_local(src, HERE/patch, strict=True)
 
 
 def sources(src):
@@ -69,6 +69,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--model', type=Path, default=DEFAULT_MODEL)
-    parser.add_argument('--upstream', type=Path, default=Path.home()/'qwen4-upstream-review')
+    from build_port import DEFAULT_UPSTREAM
+    parser.add_argument('--upstream', type=Path, default=DEFAULT_UPSTREAM)
     args = parser.parse_args()
     build(args.out.resolve(), args.model.resolve(strict=True), args.upstream.resolve(strict=True))

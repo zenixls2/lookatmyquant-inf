@@ -21,7 +21,7 @@ typedef struct {
     float *nv_outer;
 } unified_moe_layout;
 
-/* Slice of UnifiedMoESide: 128 experts, formats 0..7. Takes validated mappings
+/* Slice of UnifiedMoESide: 128 experts, formats 0..13. Takes validated mappings
  * and borrowed tensors from expert_init_load. m_rows is the full row count.
  * See UNIFIED_MOE_INIT.md for the bounded NVFP4 and other input formats.
  * Zero-initialize dst; failure preserves it. Success owns all result buffers. */

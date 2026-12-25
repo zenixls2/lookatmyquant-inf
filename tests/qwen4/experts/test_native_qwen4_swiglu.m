@@ -6,6 +6,7 @@
 @interface Mock : NSObject
 @property(nonatomic,weak) id device, input, output;
 @property NSUInteger length, maxTotalThreadsPerThreadgroup, count, starts, ends, bound;
+@property NSUInteger threadExecutionWidth, fusedLookups;
 @property MTLStorageMode storageMode;
 @property uint64_t gpuAddress;
 @property void *contents;
@@ -19,7 +20,8 @@
     return self;
 }
 - (id)newFunctionWithName:(NSString *)name {
-    assert([name isEqualToString:@"qwen4_swiglu"]);
+    if ([name isEqualToString:@"qwen4_swiglu_dn"]) ++_fusedLookups;
+    else assert([name isEqualToString:@"qwen4_swiglu"]);
     return self;
 }
 - (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err {
@@ -46,11 +48,13 @@ int main(void) {
         d.output=b;
         void *dev=(__bridge void *)d, *gu=(__bridge void *)a, *mid=(__bridge void *)b;
         char error[64]={0};
+        const char *key="NATIVE_QWEN4_FUSE_EXPERT_MID";
+        assert(!unsetenv(key));
         d.maxTotalThreadsPerThreadgroup=255;
         assert(!native_qwen4_swiglu_create(dev,"mock",error,sizeof(error)) && error[0]);
         d.maxTotalThreadsPerThreadgroup=256;
         native_qwen4_swiglu *s=native_qwen4_swiglu_create(dev,"mock",NULL,0);
-        assert(s);
+        assert(s && !native_qwen4_swiglu_fused(s) && !d.fusedLookups);
         a.device=b.device=d;
         a.length=16384;
         b.length=8192;
@@ -82,6 +86,15 @@ int main(void) {
             b.length=n*1024;
             assert(RUN(n) && d.starts==n && d.ends==n);
         }
+        native_qwen4_swiglu_destroy(s);
+        assert(!setenv(key,"1",1));
+        d.threadExecutionWidth=16;
+        assert(!native_qwen4_swiglu_create(dev,"mock",error,sizeof(error)));
+        assert(strstr(error,"qwen4_swiglu_dn"));
+        d.threadExecutionWidth=32;
+        s=native_qwen4_swiglu_create(dev,"mock",NULL,0);
+        assert(native_qwen4_swiglu_fused(s) && d.fusedLookups==2);
+        assert(RUN(8)); // Standalone BF16 output remains available.
         native_qwen4_swiglu_destroy(s);
     }
 }

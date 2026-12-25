@@ -25,6 +25,7 @@ typedef struct {
 typedef struct native_qwen4_decode native_qwen4_decode;
 native_qwen4_decode *native_qwen4_decode_create(const native_qwen4_decode_bindings *b);
 /* On success the input token is committed, next is the greedy prediction.
+ * A NULL next requests cache-only ingestion of a known token (no logits).
  * On failure *next is unchanged; drain before retry or releasing buffers. */
 int native_qwen4_decode_step(native_qwen4_decode *s,unsigned position,unsigned token,
                             uint32_t *next);

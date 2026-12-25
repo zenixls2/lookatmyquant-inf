@@ -71,8 +71,11 @@ def validate_guard(report):
                         free_floor_percent=guard.FREE_FLOOR, required_pressure=1), "watchdog")
 
 
-def validate(name, report):
-    identity = dict(upstream_revision=cold.REVISION, mlx=cold.MLX)
+def validate(name, report, *, mlx=cold.MLX):
+    from qwen4_parity_environment import SUPPORTED
+    if mlx not in SUPPORTED:
+        raise ValueError("Unknown parity MLX version")
+    identity = dict(upstream_revision=cold.REVISION, mlx=mlx)
     if name == "gu_input":
         cases = [dict(rows=r, slots=list(s), fp16_values=len(s)*2048,
                       untouched_tail_values=(9-len(s))*2048, bit_differences=0)
@@ -102,7 +105,7 @@ def validate(name, report):
                 layers != sorted(set(layers))):
             raise ValueError("Invalid LM5 layer indices")
         expected = dict(layer_indices=layers, fp32_values=17*3*8192, bit_differences=0,
-                        reference_revision=cold.REVISION, mlx=cold.MLX, full_model=False,
+                        reference_revision=cold.REVISION, mlx=mlx, full_model=False,
                         packed_inputs_sha256=digest(report["packed_inputs_sha256"]),
                         config={lm5.KEY: "1"})
     elif name in ("mixed_moe", "routed_moe", "mixed_moe_tail", "routed_moe_tail"):

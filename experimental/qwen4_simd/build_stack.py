@@ -28,7 +28,8 @@ def inputs(candidate):
 def sources(src, candidate, arm):
     parent.sources(src,'hclanes')
     for step in patches(candidate,arm):
-        subprocess.run(['git','apply','--no-index',HERE/(step+'.patch')],cwd=src,check=True)
+        from build_port import apply_local
+        apply_local(src, HERE/(step+'.patch'))
     return inventory(src)
 
 
@@ -64,7 +65,8 @@ if __name__ == '__main__':
     parser.add_argument('candidate',choices=STEPS)
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--model',type=Path,default=DEFAULT_MODEL)
-    parser.add_argument('--upstream',type=Path,default=Path.home()/'qwen4-upstream-review')
+    from build_port import DEFAULT_UPSTREAM
+    parser.add_argument('--upstream',type=Path,default=DEFAULT_UPSTREAM)
     parser.add_argument('--pair',action='store_true',help='Also build the preceding version')
     args = parser.parse_args()
     build(args.out.resolve(),args.model.resolve(strict=True),args.upstream.resolve(strict=True),

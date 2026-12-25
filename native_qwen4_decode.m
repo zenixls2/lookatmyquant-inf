@@ -134,16 +134,24 @@ static int traverse(native_qwen4_decode *s,uint32_t *next) {
                 }
             }
 #endif
+            // Known input with no readout: layer 39 still owns a KV row.
+            // Keep its complete prefix, omitting only stateless MoE and head.
+            if (i==38 && !next) break;
         }
     }
+    if (!next && !native_qwen4_routed_moe_drain(b->moe)) return 0;
     id<MTLCommandQueue> queue=(__bridge id<MTLCommandQueue>)b->queue;
     id<MTLCommandBuffer> cmd=[queue commandBuffer];
-    if (!cmd || !native_qwen4_tail_encode(b->tail,b->prefix,(__bridge void *)cmd)) return 0;
+    if (!cmd) return 0;
+    if (!next) {
+        if (!native_qwen4_prefix_encode(b->prefix,(__bridge void *)cmd,39,b->batch->x)) return 0;
+    } else if (!native_qwen4_tail_encode(b->tail,b->prefix,(__bridge void *)cmd)) return 0;
     s->tail=cmd;
     [cmd commit];
     [cmd waitUntilCompleted];
     if (cmd.status!=MTLCommandBufferStatusCompleted) return 0;
     s->tail=nil;
+    if (!next) return finish(s,1);
     id<MTLBuffer> out=(__bridge id<MTLBuffer>)b->tail->token;
     uint32_t prediction;
     memcpy(&prediction,out.contents,sizeof(prediction));
@@ -154,7 +162,11 @@ static int traverse(native_qwen4_decode *s,uint32_t *next) {
 
 int native_qwen4_decode_step(native_qwen4_decode *s,unsigned position,unsigned token,uint32_t *next) {
     @autoreleasepool {
-        if (!s || !next || s->pending || s->invalid || s->position!=position ||
+#if Q4_CHAIN_LAYERS
+        // The experimental pipeline has a separate bulk ingestion path.
+        if (!next) return 0;
+#endif
+        if (!s || s->pending || s->invalid || s->position!=position ||
             position>=s->b.capacity || token>=NATIVE_QWEN4_EMBED_VOCAB ||
             !s->b.begin(s->b.ple,position,token)) return 0;
         s->pending=1;

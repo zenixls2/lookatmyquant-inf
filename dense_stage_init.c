@@ -1,4 +1,5 @@
 #include "dense_stage_init.h"
+#include "inkling_format.h"
 #include "tensor_init.h"
 #include <limits.h>
 #include <stdio.h>
@@ -61,12 +62,6 @@ int decoder_rotation_view_init(decoder_rotation_view *dst,
     *dst=v;
     return 1;
 }
-static int fid(const char *s) {
-    static const char *names[]={"ht1","ht2","ht3","rtr1","rtr2","rtr3","rtr4","nvfp4",NULL,NULL,"lm6","lm8"};
-    if (!s) return -1;
-    for (int i=0;i<12;i++) if (names[i] && !strcmp(s,names[i])) return i;
-    return -1;
-}
 /* Strict subset of NumPy's accepted dtypes, with arbitrary C-order shape. */
 static int info(const tensor *t, char kind, int width, size_t *count, int *little) {
     if (!t || t->fortran_order || t->rank>TENSOR_MAX_RANK ||
@@ -89,6 +84,15 @@ static uint32_t word(const unsigned char *p,int little,int width) {
     uint32_t x=0;
     for(int i=0;i<width;i++) x |= (uint32_t)p[i] << (8*(little?i:width-1-i));
     return x;
+}
+static int code_words(const tensor *t,int id,size_t rows,size_t *words,int *le) {
+    if (id==INKLING_LM6 || id==INKLING_LM8) {
+        if (!info(t,'u',1,words,le) || *words%4) return 0;
+        *words/=4;
+        *le=1;
+    } else if (!info(t,'u',4,words,le) &&
+               !(id==INKLING_LM5 && info(t,'i',4,words,le))) return 0;
+    return *words && !(*words%rows);
 }
 /* Round-to-nearest-even float32 -> IEEE binary16. */
 static uint16_t half(float f) {
@@ -139,16 +143,15 @@ int dense_stage_init(dense_stage *dst,const dense_stage_item *it,size_t count,si
     unsigned mask=0;
     if(!dst || !it || !count || !n || count>UINT32_MAX || n>UINT32_MAX) return 0;
     for(size_t i=0;i<count;i++) {
-        int id=fid(it[i].fmt), le; size_t c,s,l=0,si;
+        int id=inkling_format_id(it[i].fmt), le; size_t c,s,l=0,si;
         if(id<0 || !it[i].m || it[i].m>UINT32_MAX ||
-           !info(it[i].codes,'u',id>=10?1:4,&c,&le) ||
-           c%it[i].m || (id>=10 && (c/it[i].m)%4) ||
+           !code_words(it[i].codes,id,it[i].m,&c,&le) ||
            !numeric_count(it[i].scales,&s) || s!=it[i].m ||
-           (id>=10 && (!numeric_count(it[i].levels,&l))) ||
+           (inkling_is_lm(id) && (!numeric_count(it[i].levels,&l) ||
+             l!=((size_t)1<<inkling_format_get(id)->bits))) ||
            (it[i].signs_in && (!numeric_count(it[i].signs_in,&si) || si!=n)) ||
            (it[i].out_rot && it[i].signs_out &&
             (!numeric_count(it[i].signs_out,&si) || si!=it[i].m))) goto fail;
-        if(id>=10) c/=4;
         if(c/it[i].m>UINT32_MAX || !add(cc,c,&cc) || !add(sc,s,&sc) ||
            !add(lc,l,&lc) || (it[i].signs_in && !add(sg,n,&sg)) ||
            (it[i].out_rot && it[i].signs_out && !add(rc,1,&rc)) ||
@@ -158,7 +161,7 @@ int dense_stage_init(dense_stage *dst,const dense_stage_item *it,size_t count,si
     p.n=n; p.n_mats=count; p.total_out=sc; p.scale_count=sc;
     if(!add(cc,4,&p.code_count)) goto fail;
     p.level_count=lc?lc:512; p.signs_count=sg; p.rotation_count=rc;
-    for(int i=0;i<12;i++) if(mask&(1u<<i)) p.fid_count++;
+    for(int i=0;i<INKLING_FORMAT_COUNT;i++) if(mask&(1u<<i)) p.fid_count++;
     if(count>SIZE_MAX/8 || count>SIZE_MAX/2) goto fail;
     p.codes=alloc(p.code_count,4); p.scales=alloc(sc,2);
     p.levels=alloc(p.level_count,2); p.dims=alloc(count*8,4);
@@ -168,21 +171,18 @@ int dense_stage_init(dense_stage *dst,const dense_stage_item *it,size_t count,si
     if(!p.codes || !p.scales || !p.levels || !p.dims || !p.slices || !p.fids ||
        (sg && !p.signs_in) || (rc && !p.rotations)) goto fail;
     size_t co=0,so=0,lo=0,sio=0,ro=0,fi=0;
-    for(int i=0;i<12;i++) if(mask&(1u<<i)) p.fids[fi++]=(uint32_t)i;
+    for(int i=0;i<INKLING_FORMAT_COUNT;i++) if(mask&(1u<<i)) p.fids[fi++]=(uint32_t)i;
     for(size_t i=0;i<count;i++) {
-        int id=fid(it[i].fmt), le=0; size_t c=0,l=0; float *v=NULL;
-        info(it[i].codes,'u',id>=10?1:4,&c,&le);
-        if(id>=10) c/=4;
+        int id=inkling_format_id(it[i].fmt), le=0; size_t c=0,l=0; float *v=NULL;
+        if (!code_words(it[i].codes,id,it[i].m,&c,&le)) goto fail;
         uint32_t dim[8]={(uint32_t)id,(uint32_t)it[i].m,(uint32_t)(c/it[i].m),
                          (uint32_t)co,(uint32_t)so,(uint32_t)lo,(uint32_t)so,(uint32_t)i};
         memcpy(p.dims+i*8,dim,sizeof(dim));
         p.slices[2*i]=(uint32_t)so; p.slices[2*i+1]=(uint32_t)(so+it[i].m);
-        uint16_t one=1;
-        int native_little=*(unsigned char *)&one;
         for(size_t j=0;j<c;j++)
-            p.codes[co+j]=word(it[i].codes->data+4*j,id>=10?native_little:le,4);
+            p.codes[co+j]=word(it[i].codes->data+4*j,le,4);
         if(!to_half(it[i].scales,it[i].m,p.scales+so)) goto fail;
-        if(id>=10) {
+        if(inkling_is_lm(id)) {
             numeric_count(it[i].levels,&l);
             if(l && !to_half(it[i].levels,l,p.levels+lo)) goto fail;
             lo+=l;
@@ -237,7 +237,21 @@ int dense_stage_layer_init(dense_stage *dst,const checkpoint_part *p,int output,
             items[i].out_rot=json_object_get_boolean(v);
         }
         if(items[i].out_rot && !(items[i].signs_out=array(p,safe,"signs_out"))) return 0;
-        if(fid(items[i].fmt)>=10) items[i].levels=array(p,safe,"levels");
+        int id=inkling_format_id(items[i].fmt);
+        size_t words=inkling_words_per_row(id,n);
+        const tensor *codes=items[i].codes;
+        if(!words || items[i].m>SIZE_MAX/4/words || !codes ||
+           codes->bytes!=items[i].m*words*4 ||
+           !json_object_object_get_ex(m,"n",&v) || !json_object_is_type(v,json_type_int) ||
+           json_object_get_uint64(v)!=n ||
+           !json_object_object_get_ex(m,"k",&v) ||
+           !(json_object_is_type(v,json_type_int) || json_object_is_type(v,json_type_double)) ||
+           !inkling_rate_matches(id,json_object_get_double(v))) return 0;
+        int bytes=id==INKLING_LM6 || id==INKLING_LM8;
+        if (!(bytes && codes->rank==1) &&
+            (codes->rank!=2 || codes->shape[0]!=items[i].m ||
+             codes->shape[1]!=words*(bytes?4:1))) return 0;
+        if(inkling_is_lm(id)) items[i].levels=array(p,safe,"levels");
     }
     return dense_stage_init(dst,items,count,n);
 }

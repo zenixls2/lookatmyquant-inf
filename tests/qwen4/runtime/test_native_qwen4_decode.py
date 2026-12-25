@@ -46,6 +46,7 @@ void *native_qwen4_router_store_layer(const native_qwen4_router_store *s,uint32_
 int native_qwen4_prefix_encode(void *p,void *cmd,uint32_t i,void *x){
     native_qwen4_prefix *b=p;
     assert(b->token==history.token && b->position==pos && layer==i);
+    if (cmd!=H(20)) {assert(i==39);layer++;return fail!=39;}
     return 1;
 }
 int native_qwen4_shared_runtime_encode(void *s,void *cmd,uint32_t i,void *x,void *shared){
@@ -103,6 +104,19 @@ int main(void) {
     assert(native_qwen4_decode_drain(s) && history.history[1]==4);
     assert(native_qwen4_decode_step(s,1,6,&next) && history.history[0]==4 && history.history[1]==6);
     assert(!native_qwen4_decode_step(s,2,7,&next) && native_qwen4_decode_destroy(s));
+    pos=0;
+    memset(&history,0,sizeof(history));
+    s=native_qwen4_decode_create(&b);
+    assert(s);
+    fail=39;
+    assert(!native_qwen4_decode_step(s,0,11,NULL) && !pos && !ple_pending);
+    fail=40;tail_error=1;
+    assert(!native_qwen4_decode_step(s,0,12,NULL) && !pos && !ple_pending);
+    tail_error=0;
+    assert(native_qwen4_decode_step(s,0,13,NULL) && history.history[1]==13);
+    fail=-1;
+    assert(native_qwen4_decode_step(s,1,14,&next) && next==77 && history.history[0]==13);
+    assert(native_qwen4_decode_destroy(s));
 }
 '''
 

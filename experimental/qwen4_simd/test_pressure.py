@@ -1,8 +1,12 @@
 """CPU tests for the pressure build and independent ranked bank replay."""
 
 import unittest
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
-from build_mtp_adaptive import pressure_inputs, validate_pressure
+from build_mtp_adaptive import parse_args, pressure_inputs, validate_pressure
+import run_mtp_adaptive
 from run_pressure import audit, visit, check_history
 
 
@@ -31,6 +35,31 @@ def fixture():
 
 
 class Pressure(unittest.TestCase):
+    def test_default_profile(self):
+        args = ["--base", "tiles", "--out", "fresh"]
+        default = parse_args(args)
+        self.assertEqual(default, parse_args(args + ["--pressure-overlap"]))
+        self.assertTrue(default.packed_draft and default.async_history and
+                        default.output_grid and default.ranked_experts)
+        self.assertFalse(default.mtp_fused_mid or default.audit_logits)
+        for variant in ("--no-pressure-overlap", "--eight", "--warm-chain"):
+            self.assertFalse(parse_args(args + [variant]).pressure_overlap)
+
+    def test_default_launcher(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = Path(root) / "build.json"
+            manifest.write_text('{"pressure_overlap":true}')
+            args = ["--gpu", "--build", root, "--weights", root, "--prompt", root, "--out", root]
+            with patch("run_pressure.run") as launch:
+                run_mtp_adaptive.main(args)
+                self.assertTrue(launch.call_args.kwargs["down"])
+                run_mtp_adaptive.main(args + ["--no-prefill-down"])
+                self.assertFalse(launch.call_args.kwargs["down"])
+            manifest.write_text('{}')
+            with patch.object(run_mtp_adaptive, "run") as legacy:
+                run_mtp_adaptive.main(args)
+                self.assertEqual(legacy.call_args.args[7], "standard")
+
     def test_recipe(self):
         validate_pressure(True, True, True, True, True, False)
         for i in range(1, 6):
@@ -39,6 +68,8 @@ class Pressure(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_pressure(*args)
         self.assertEqual(len(pressure_inputs({})), 6)
+        self.assertEqual(set(pressure_inputs({}, True)) - set(pressure_inputs({})),
+                         {"mtp_fused_mid.patch"})
 
     def test_history(self):
         lines = fixture()

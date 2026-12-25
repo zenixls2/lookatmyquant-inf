@@ -5,6 +5,7 @@
 #include <string.h>
 
 typedef struct {
+    /* As in initialized_linear, g=1 k=5/7 denotes a two-column period. */
     uint32_t tokens, n, m, k, g, out_rot, word_interleaved;
 } native_dense_projection_config;
 
@@ -58,15 +59,17 @@ static inline int native_dense_projection_sizes(native_dense_projection_config c
         c.out_rot>1 || (c.out_rot && !native_dense_rotation_factor(c.m)) ||
         c.word_interleaved>1 || (c.word_interleaved && !native_dense_projection_interleave_supported(c)) ||
         c.tokens>UINT32_MAX/c.n || c.tokens>UINT32_MAX/c.m) return 0;
-    uint32_t entries;
-    if (!c.g && (c.k==6 || c.k==8)) entries=1u<<c.k;
+    uint32_t entries, period=1;
+    if (!c.g && (c.k==5 || c.k==6 || c.k==8)) entries=1u<<c.k;
     else if ((c.g==4 && c.k==2) || (c.g==2 && c.k==3)) entries=2048;
-    else if (c.g==1 && c.k==4) entries=4096;
+    else if (c.g==1 && c.k>=2 && c.k<=4) entries=4096;
+    else if (c.g==1 && (c.k==5 || c.k==7)) { entries=4096; period=2; }
     else return 0;
-    if ((c.n*c.k)%(c.g?32:8) || (c.g && c.n%c.g)) return 0;
+    uint32_t bits=c.n/period*c.k;
+    if (c.n%period || bits%((c.g || c.k==5)?32:8) || (c.g && c.n%c.g)) return 0;
     bytes[NDP_INPUT]=bytes[NDP_SCRATCH]=(size_t)c.tokens*c.n*4;
     bytes[NDP_OUTPUT]=(size_t)c.tokens*c.m*4;
-    bytes[NDP_CODES]=(size_t)c.m*c.n*c.k/8;
+    bytes[NDP_CODES]=(size_t)c.m*bits/8;
     bytes[NDP_SCALES]=(size_t)c.m*2;
     bytes[NDP_TABLE]=(size_t)entries*(c.g?2:4);
     bytes[NDP_SIGNS_IN]=(size_t)c.n*4;

@@ -13,6 +13,8 @@ typedef struct {
     void *keys,*values; /* [capacity,2,256] each */
     void *query,*output; /* [16,256] each, output feeds o_proj */
 } native_qwen4_full_io;
+/* Optional, mutually exclusive at creation: NATIVE_QWEN4_GQA_TILED=1 or
+ * NATIVE_QWEN4_SDPA_2PASS=1. The first encoded dispatch logs its selection. */
 native_qwen4_full_attention *native_qwen4_full_attention_create(void *device,const char *source);
 void native_qwen4_full_attention_destroy(native_qwen4_full_attention *s);
 /* T1, BF16 KV only. On failure discard command and abort token transaction. */

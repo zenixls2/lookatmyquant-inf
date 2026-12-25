@@ -293,13 +293,16 @@ def run(root, weights, prompt, out, router_mode="stock", split=True, resident=Fa
     return result
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("build", "weights", "prompt", "out"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--gpu", action="store_true", required=True)
     parser.add_argument("--serial-prefill", action="store_true")
-    parser.add_argument("--expert-policy", choices=expert_policy.POLICIES, default="standard")
+    parser.add_argument("--expert-policy", choices=expert_policy.POLICIES,
+                        help="Default: wide on pressure builds, standard otherwise")
+    parser.add_argument("--prefill-down", action=argparse.BooleanOptionalAction,
+                        help="Overlap prefill down projection (default on for pressure builds)")
     parser.add_argument("--expert-plan", type=Path)
     parser.add_argument("--expert-trace", type=Path)
     parser.add_argument("--extra-cache-mib", type=int, default=0, help="Extra budget for auto sizing")
@@ -309,8 +312,19 @@ if __name__ == "__main__":
     group.add_argument("--resident-layer0", action="store_true",
                         help="Load all layer-zero experts for GPU-only adaptive route planning")
     add_router_option(parser)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
+        pressure = json.loads((args.build / "build.json").read_bytes()).get("pressure_overlap") is True
+        if pressure and args.expert_policy in (None, "wide") and args.router_mode == "stock" and not any((
+            args.serial_prefill, args.resident_layers, args.resident_layer0, args.expert_plan,
+            args.expert_trace, args.extra_cache_mib
+        )):
+            import run_pressure
+            return run_pressure.run(args.build.resolve(strict=True), args.weights.resolve(strict=True),
+                                    args.prompt.resolve(strict=True), args.out.resolve(),
+                                    down=args.prefill_down is not False)
+        if args.prefill_down is not None:
+            parser.error("--[no-]prefill-down requires stock wide pressure mode without overrides")
         run(
             args.build.resolve(strict=True),
             args.weights.resolve(strict=True),
@@ -319,7 +333,12 @@ if __name__ == "__main__":
             args.router_mode,
             not args.serial_prefill,
             args.resident_layers or args.resident_layer0,
-            args.expert_policy, args.expert_plan, args.expert_trace, args.extra_cache_mib,
+            args.expert_policy or ("wide" if pressure else "standard"),
+            args.expert_plan, args.expert_trace, args.extra_cache_mib,
         )
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

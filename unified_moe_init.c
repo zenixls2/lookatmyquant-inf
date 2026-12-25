@@ -35,7 +35,8 @@ static int byte_dtype(const tensor *t) {
 int unified_moe_init(unified_moe_layout *dst, const expert_side *s,
                      size_t m, size_t n) {
     unified_moe_layout v = {0};
-    size_t cb[8] = {0}, sb[8] = {0}, wpr[8] = {0}, locs[8] = {0};
+    size_t cb[INKLING_EXPERT_COUNT] = {0}, sb[INKLING_EXPERT_COUNT] = {0};
+    size_t wpr[INKLING_EXPERT_COUNT] = {0}, locs[INKLING_EXPERT_COUNT] = {0};
     size_t cc = 0, sc = 0, pairs, rows;
     size_t nv_count = 0;
     const expert_slab *nv;
@@ -46,7 +47,8 @@ int unified_moe_init(unified_moe_layout *dst, const expert_side *s,
         pairs > SIZE_MAX / sizeof(uint32_t)) return 0;
     nv = &s->slabs[7];
     rows = m / s->groups;
-    for (size_t f = 0; f < 7; ++f) {
+    for (size_t f = 0; f < INKLING_EXPERT_COUNT; ++f) {
+        if (f == INKLING_NVFP4) continue;
         const expert_slab *b = &s->slabs[f];
         const tensor *c = b->codes, *t = b->scales;
         if (!c) { if (t || b->outer) return 0; continue; }
@@ -54,7 +56,8 @@ int unified_moe_init(unified_moe_layout *dst, const expert_side *s,
         if (!native_dtype(c, "u4") || !native_dtype(t, "f2") ||
             c->rank != 3 || t->rank != 2 || !c->shape[0] ||
             c->shape[0] != b->locations || c->shape[1] != rows ||
-            !c->shape[2] || t->shape[0] != c->shape[0] ||
+            !c->shape[2] || (f>=8 && c->shape[2]!=inkling_words_per_row(f,n)) ||
+            t->shape[0] != c->shape[0] ||
             t->shape[1] != rows ||
             !mul(c->shape[0], rows, &scale_count) ||
             !mul(scale_count, c->shape[2], &count) ||
@@ -83,7 +86,16 @@ int unified_moe_init(unified_moe_layout *dst, const expert_side *s,
             o->bytes != outerbytes || !mul(c->shape[0], s->groups, &locs[7]) ||
             codebytes/4 > UINT32_MAX - cc || sc > UINT32_MAX - 64 ||
             nv_count > UINT32_MAX - 64) return 0;
+        /* UnifiedMoESide concatenates by ascending fid, placing the NV
+         * codes and dummy 64-half scale span before periodic slabs. */
         cb[7] = cc; sb[7] = sc; wpr[7] = n/8;
+        for (unsigned f=8;f<INKLING_EXPERT_COUNT;f++) {
+            if (!locs[f]) continue;
+            if (cb[f]<cb[7]) cb[7]=cb[f];
+            if (sb[f]<sb[7]) sb[7]=sb[f];
+            cb[f]+=codebytes/4;
+            sb[f]+=64;
+        }
         cc += codebytes/4; sc += 64; v.format_mask |= 1u << 7;
         v.has_nvfp4 = 1; v.nv_scale_count = nv_count + 64;
     } else if (nv->scales || nv->outer) return 0;
@@ -107,7 +119,8 @@ int unified_moe_init(unified_moe_layout *dst, const expert_side *s,
     if (!v.codes || !v.scales || !v.expert_fid || !v.kernel_fid ||
         !v.code_offset || !v.scale_offset ||
         (v.has_nvfp4 && (!v.nv_scales || !v.nv_scale_offset || !v.nv_outer))) goto fail;
-    for (size_t f = 0; f < 7; ++f) {
+    for (size_t f = 0; f < INKLING_EXPERT_COUNT; ++f) {
+        if (f == INKLING_NVFP4) continue;
         const expert_slab *b = &s->slabs[f];
         if (!b->codes) continue;
         memcpy(v.codes + cb[f], b->codes->data, b->codes->bytes);
@@ -122,7 +135,7 @@ int unified_moe_init(unified_moe_layout *dst, const expert_side *s,
             size_t i = e * s->groups + g;
             int32_t f = s->groups > 1 ? s->row_groups[2*i] : s->fid[e];
             int64_t loc = s->groups > 1 ? s->row_groups[2*i+1] : s->loc[e];
-            if (f < 0 || f >= 8 || loc < 0 || (uint64_t)loc >= locs[f]) goto fail;
+            if (f < 0 || f >= INKLING_EXPERT_COUNT || loc < 0 || (uint64_t)loc >= locs[f]) goto fail;
             v.kernel_fid[i] = (uint32_t)f;
             v.code_offset[i] = (uint32_t)(cb[f] + (size_t)loc * rows * wpr[f]);
             if (f == 7 && s->groups == 1) {

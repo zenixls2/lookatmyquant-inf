@@ -24,7 +24,7 @@ int native_target_checkpoint_plan_init(native_target_checkpoint_plan *dst,
     for (size_t i=0;i<h->count;++i) {
         const head_bucket *b=&h->buckets[i];
         if (b->offset!=offset || b->rows>h->vocabulary-offset || b->k>8) return 0;
-        native_target_head_bucket shape={(uint32_t)b->rows,(uint32_t)b->k};
+        native_target_head_bucket shape={(uint32_t)b->rows,b->k};
         size_t bytes[NTH_BUCKET_BUFFER_COUNT];
         if (!native_target_head_sizes(p.head,shape,bytes) || b->codes.bytes!=bytes[NTH_CODES]) return 0;
         offset+=b->rows;

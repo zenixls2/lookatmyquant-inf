@@ -71,8 +71,8 @@ static int location_bytes(const tensor *t, size_t locations) {
 
 static int load_side(expert_side *s, const checkpoint_part *p,
                      const char *prefix, size_t experts) {
-    static const char *formats[] = {"ht1","ht2","ht3","rtr1","rtr2","rtr3","rtr4","nvfp4"};
     const tensor *map = get(p,prefix,"","rg_map");
+    s->signs_out=get(p,prefix,"","signs_out");
     s->has_row_groups = map != NULL;
     if (!map) map=get(p,prefix,"","map");
     if (!map || map->rank != (s->has_row_groups ? 3u : 2u) ||
@@ -91,12 +91,13 @@ static int load_side(expert_side *s, const checkpoint_part *p,
     if (!entries || !s->fid || !s->loc) { free(entries); return 0; }
     read_map(map,pairs*2,width,entries);
 
-    for (size_t i=0; i<8; ++i) {
+    for (size_t i=0; i<INKLING_EXPERT_COUNT; ++i) {
+        const char *name=inkling_format_get((int)i)->name;
         expert_slab *b=&s->slabs[i];
-        b->codes=get(p,prefix,formats[i],"codes");
+        b->codes=get(p,prefix,name,"codes");
         if (!b->codes) continue;
-        b->scales=get(p,prefix,formats[i],"scales");
-        if (i==7) b->outer=get(p,prefix,formats[i],"outer");
+        b->scales=get(p,prefix,name,"scales");
+        if (i==7) b->outer=get(p,prefix,name,"outer");
         if (!b->codes->rank || b->codes->rank > TENSOR_MAX_RANK ||
             !b->codes->shape[0] ||
             !location_bytes(b->codes,b->codes->shape[0]) ||
@@ -111,7 +112,7 @@ static int load_side(expert_side *s, const checkpoint_part *p,
     }
     for (size_t i=0; i<pairs; ++i) {
         int32_t fid=entries[2*i], loc=entries[2*i+1];
-        if (fid<0 || fid>7 || loc<0 || !s->slabs[fid].codes ||
+        if (fid<0 || fid>=INKLING_EXPERT_COUNT || loc<0 || !s->slabs[fid].codes ||
             (size_t)loc>=s->slabs[fid].locations) { free(entries); return 0; }
     }
     for (size_t i=0; i<experts; ++i) {
@@ -136,25 +137,29 @@ int expert_init_load(expert_init *dst, const checkpoint_part *part,
 
 int expert_fallback_bind(expert_fallback_view *dst, const expert_init *experts,
                          const checkpoint_part *luts) {
-    static const char *const names[7] = {
-        "ht1", "ht2", "ht3", "rtr1", "rtr2", "rtr3", "rtr4"
-    };
-    static const expert_format_params params[7] = {
+    static const expert_format_params params[INKLING_EXPERT_COUNT] = {
         {1, 4, 512, UINT32_C(0x9e3779b1)},
         {2, 4, 512, UINT32_C(0x9e3779b1)},
         {3, 2, 1024, UINT32_C(0x9e3779b1)},
         {1, 1, 4096, 0}, {2, 1, 4096, 0},
-        {3, 1, 4096, 0}, {4, 1, 4096, 0}
+        {3, 1, 4096, 0}, {4, 1, 4096, 0}, {0},
+        {0, 1, 4096, 0}, {0, 1, 4096, 0}, {0, 1, 4096, 0},
+        {0, 1, 4096, 0}, {0, 1, 4096, 0}, {5, 1, 4096, 0}
     };
     if (!dst || !experts || !luts) return 0;
     expert_fallback_view view = {0};
     const expert_side *src[2] = {&experts->gu, &experts->dn};
     expert_fallback_side *out[2] = {&view.gu, &view.dn};
     for (size_t side = 0; side < 2; ++side) {
-        for (unsigned f = 0; f < 7; ++f) {
+        if (src[side]->slabs[INKLING_NVFP4].codes) {
+            out[side]->e2m1=tensor_store_find(&luts->weights,"nvfp4_e2m1");
+            out[side]->e4m3=tensor_store_find(&luts->weights,"nvfp4_e4m3");
+        }
+        for (unsigned f = 0; f < INKLING_EXPERT_COUNT; ++f) {
+            if (f==INKLING_NVFP4) continue;
             const expert_slab *slab = &src[side]->slabs[f];
             if (!slab->codes) continue;
-            const tensor *lut = tensor_store_find(&luts->weights, names[f]);
+            const tensor *lut = tensor_store_find(&luts->weights, inkling_format_get(f)->name);
             if (!lut) return 0;
             out[side]->slabs[out[side]->count++] =
                 (expert_fallback_slab){f, slab, lut, &params[f]};

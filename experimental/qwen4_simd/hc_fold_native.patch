@@ -597,18 +597,18 @@ diff --git a/native_qwen4_project.m b/native_qwen4_project.m
  struct native_qwen4_project {
 -    __strong id<MTLComputePipelineState> pipeline;
 +    __strong id<MTLComputePipelineState> pipeline,pairs;
+     __strong id<MTLComputePipelineState> gather,device_mv;
      unsigned columns, formats;
  };
- 
 @@ -40,7 +40,11 @@
          id<MTLFunction> function=[library newFunctionWithName:@"qwen4_project"];
          id<MTLComputePipelineState> pipeline=function?
              [(__bridge id<MTLDevice>)device newComputePipelineStateWithFunction:function error:&failure]:nil;
 -        if (!pipeline || pipeline.threadExecutionWidth!=32 ||
 +        id<MTLFunction> pairFn=[library newFunctionWithName:@"qwen4_prompt_pairs"];
-+        id<MTLComputePipelineState> pairs=pairFn ?
++        id<MTLComputePipelineState> promptPairs=pairFn ?
 +            [library.device newComputePipelineStateWithFunction:pairFn error:&failure] : nil;
-+        if (!pairs || pairs.threadExecutionWidth!=32 || pairs.maxTotalThreadsPerThreadgroup<256 ||
++        if (!promptPairs || promptPairs.threadExecutionWidth!=32 || promptPairs.maxTotalThreadsPerThreadgroup<256 ||
 +            !pipeline || pipeline.threadExecutionWidth!=32 ||
              pipeline.maxTotalThreadsPerThreadgroup<256) {
              if (error && error_bytes)
@@ -618,19 +618,19 @@ diff --git a/native_qwen4_project.m b/native_qwen4_project.m
          native_qwen4_project *p=calloc(1,sizeof(*p));
          if (p) {
 -            p->pipeline=pipeline;
-+            p->pipeline=pipeline; p->pairs=pairs;
++            p->pipeline=pipeline; p->pairs=promptPairs;
+             p->gather=extra[0];
+             p->device_mv=extra[1];
              p->columns=columns;
-             p->formats=formats;
-         }
 @@ -58,7 +62,7 @@
  
  void native_qwen4_project_destroy(native_qwen4_project *p) {
      if (!p) return;
 -    p->pipeline=nil;
 +    p->pipeline=nil; p->pairs=nil;
+     p->gather=nil;
+     p->device_mv=nil;
      free(p);
- }
- 
 @@ -127,3 +131,49 @@
      [encoder endEncoding];
      return 1;

@@ -1,26 +1,26 @@
 --- a/native_qwen4_full_attention.m
 +++ b/native_qwen4_full_attention.m
-@@ -15,7 +15,7 @@
+@@ -31,7 +31,7 @@
          if (!text) return NULL;
          id<MTLLibrary> lib=[dev newLibraryWithSource:text options:opt error:NULL];
          id<MTLFunction> a=[lib newFunctionWithName:@"q4_append"];
--        id<MTLFunction> b=[lib newFunctionWithName:@"q4_attend"];
-+        id<MTLFunction> b=[lib newFunctionWithName:@"q4_attend_pair32"];
+-        NSString *kernel=tiled ? @"q4_gqa_tiled" : split ? @"q4_sdpa_split" : @"q4_attend";
++        NSString *kernel=tiled ? @"q4_gqa_tiled" : split ? @"q4_sdpa_split" : @"q4_attend_pair32";
+         id<MTLFunction> b=[lib newFunctionWithName:kernel];
          if (!a || !b) return NULL;
          id<MTLComputePipelineState> p=[dev newComputePipelineStateWithFunction:a error:NULL];
-         id<MTLComputePipelineState> q=[dev newComputePipelineStateWithFunction:b error:NULL];
-@@ -62,7 +62,7 @@
-     const unsigned bindings[]={9,7,8,0,10};
-     for (unsigned i=0;i<5;i++) [e setBuffer:buf[bindings[i]] offset:0 atIndex:i];
-     [e setBytes:&pos length:sizeof(pos) atIndex:5];
--    [e dispatchThreadgroups:MTLSizeMake(16,1,1) threadsPerThreadgroup:MTLSizeMake(1024,1,1)];
-+    [e dispatchThreadgroups:MTLSizeMake(8,1,1) threadsPerThreadgroup:MTLSizeMake(1024,1,1)];
+@@ -111,7 +111,7 @@
+         for (unsigned i=3;i<5;i++) [e setBuffer:buf[bindings[i]] offset:0 atIndex:i];
+         [e setBytes:&pos length:sizeof(pos) atIndex:5];
+     }
+-    [e dispatchThreadgroups:MTLSizeMake(16,1,1)
++    [e dispatchThreadgroups:MTLSizeMake(s->merge ? 16 : 8,1,1)
+        threadsPerThreadgroup:MTLSizeMake(1024,1,1)];
      [e endEncoding];
-     return 1;
- }
+     static dispatch_once_t tiledOnce,splitOnce;
 --- a/qwen4_full_attention.metal
 +++ b/qwen4_full_attention.metal
-@@ -38,43 +38,66 @@
+@@ -38,46 +38,69 @@
      }
  }
  
@@ -120,3 +120,6 @@
      }
  }
 +}
+
+ // MLX sdpa_vector.h approach: a SIMD group owns a query and keeps eight
+ // FP32 numerator channels per lane. K/V can reside in a shared tile or cache.

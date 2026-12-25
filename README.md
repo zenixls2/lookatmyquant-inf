@@ -41,7 +41,32 @@ Separate research notes: [Unsloth Qwen4 decode mechanisms and portability](docs/
 
 Requirements: Apple Silicon macOS, Xcode with the Metal toolchain, Python 3.11+
 with NumPy, Rust/Cargo, `pkg-config`, `json-c`, and `libarchive`.
-Use a packed Inkling-2-Mini checkpoint from the table below.
+For the qualified native configuration use the original 3.9 GB NPZ checkpoint.
+The current Hub downloads use newer packed formats. Keep them in separate
+directories when reproducing earlier results. For a flat Hub cache snapshot on
+APFS, `python3 tools/prepare_native_snapshot.py SNAPSHOT NEW_DIRECTORY`
+creates regular files and checks their hashes. This also works for Qwen4
+companions whose native readers reject symlinks.
+
+The native benchmark prefers the local packed 3.9 GB snapshot when present.
+Pass `--checkpoint` explicitly to reproduce a legacy run. The 0.8.14
+Safetensors paths for 3.9 GB and 8.9 GB are experimental. To validate the
+packed target layout without submitting GPU work, use a fresh build directory:
+
+```sh
+python3 -B build_native_target_checkpoint.py --output build/inkling-current \
+  --cpu --checkpoint models/Inkling-2-Mini-LookAtMyQuant-3.9GB
+build/inkling-current/target-checkpoint-cpu models/Inkling-2-Mini-LookAtMyQuant-8.9GB
+```
+
+For these snapshots `--cpu` checks geometry only. Metal decodes the packed
+weights, including fractional RTR buckets. Whole-expert kernels bypass the
+legacy row-group tuning switches. They apply inverse rotation per route
+before reduction, which can round differently from rotating the weighted
+sum. GPU logit parity, throughput and full-corpus quality remain unverified.
+
+See [Qwen4 native bring-up](docs/qwen4-native-bringup.md) for the 0.8.14
+build, prompt benchmark and quality checks.
 
 ### Model downloads — Inkling-2-Mini quantization variants
 
@@ -51,7 +76,7 @@ allocations across weights; bpp is the average bits per parameter.
 
 | Checkpoint | Text weights | Average bpp | Hugging Face download | Native validation |
 |---|---:|---:|---|---|
-| 3.9 GB | 3.85 GB | 1.18 | [Download](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB) | Full-corpus qualified |
+| 3.9 GB | 3.85 GB | 1.18 | [Download](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB) | Legacy NPZ only: full-corpus qualified |
 | 4.7 GB | 4.72 GB | 1.45 | [Download](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-4.7GB) | Not qualified |
 | 5.4 GB | 5.38 GB | 1.65 | [Download](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB) | Not qualified |
 | 8.9 GB | 8.85 GB | 2.72 | [Download](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB) | Not qualified |
@@ -74,6 +99,12 @@ The native Qwen4 decoder supports [stock and fast routing](experimental/qwen4_si
 For guarded speculative requests, see [MTP expert caching and verification width](experimental/qwen4_simd/README.md#expert-policies-and-verification-width).
 Stock is the default. Use `--router-mode fast` to opt into different expert
 selection, which can change the output.
+
+The [adaptive MTP default](experimental/qwen4_simd/README.md#experimental-scheduling-during-expert-reads)
+uses stock routing, wide ranked expert banks, grouped expert fusion and
+overlapped reads through the prefill down projection. `native_qwen4 --mtp`
+selects this profile with a default adaptive build. The standalone T1
+path remains available without `--mtp`.
 
 This Qwen checkpoint uses a different model architecture and a split
 weight format. Its opt-in Apple Silicon decoder accepts fixed-length

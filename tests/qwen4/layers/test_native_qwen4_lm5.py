@@ -86,7 +86,7 @@ class NativeLM5Tests(unittest.TestCase):
     def test_artifact_gate(self):
         layers = list(range(17))
         good = dict(layer_indices=layers, fp32_values=417792, bit_differences=0,
-                    reference_revision=parity.REVISION, full_model=False, mlx='0.32.5',
+                    reference_revision=parity.REVISION, full_model=False, mlx=parity.MLX,
                     config={parity.KEY: '1'}, packed_inputs_sha256='01' * 32)
         parity.validate(good, layers)
         for bad in [dict(bit_differences=1), dict(fp32_values=0),

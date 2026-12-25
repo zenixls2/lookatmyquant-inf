@@ -291,7 +291,7 @@ def draft_object(src, work):
     return [obj, '-lc++', '-framework', 'Accelerate']
 
 
-def worker(work, model, log, eight=False, overlap=False, async_history=False, dflash=False):
+def worker(work, model, log, eight=False, overlap=False, async_history=False, dflash=False, audit=False):
     src = work/'worker'
     compact.prepare(src)
     mtp.apply(src, 'mtp_adaptive/predictor.patch')
@@ -305,6 +305,8 @@ def worker(work, model, log, eight=False, overlap=False, async_history=False, df
         mtp.apply(src, 'mtp_adaptive/overlap/history.patch')
     if dflash:
         mtp.apply(src, "mtp_adaptive/dflash/worker.patch")
+    if audit:
+        mtp.apply(src, 'mtp_logits.patch')
     previous = mtp.MTP
     try:
         mtp.MTP = src
@@ -378,9 +380,14 @@ PRESSURE_FILES = ('read_pressure.h', 'read_pressure.patch', 'expand_pressure.pat
                   'down_pressure.patch', 'prefill_pressure.patch', 'grant_trace.patch')
 
 
-def pressure_inputs(recipe):
-    return {**recipe, **{'mtp_adaptive/warm/'+name: digest(ADAPTIVE/'warm'/name)
-                         for name in PRESSURE_FILES}}
+def pressure_inputs(recipe, fused_mid=False, audit=False):
+    files = {'mtp_adaptive/warm/'+name: digest(ADAPTIVE/'warm'/name)
+             for name in PRESSURE_FILES}
+    if fused_mid:
+        files['mtp_fused_mid.patch'] = digest(ADAPTIVE.parent/'mtp_fused_mid.patch')
+    if audit:
+        files['mtp_logits.patch'] = digest(ADAPTIVE.parent/'mtp_logits.patch')
+    return {**recipe, **files}
 
 
 def cascade_inputs(recipe):
@@ -446,9 +453,15 @@ def check(root):
     if dflash or scatter or ranked or output_grid:
         recipes = [draft_inputs(recipes[0], dflash, scatter, ranked, output_grid)]
     pressure = doc.get('pressure_overlap', False)
+    fused_mid = doc.get('mtp_fused_mid', False)
+    audit = doc.get('audit_logits', False)
+    if type(audit) is not bool or (audit and not fused_mid):
+        raise ValueError('Expected fused middle comparison build for logits audit')
+    if type(fused_mid) is not bool or (fused_mid and not pressure):
+        raise ValueError('Fused middle requires pressure overlap')
     validate_pressure(pressure, ranked, output_grid, packed_draft, async_history, dflash)
     if pressure:
-        recipes = [pressure_inputs(recipes[0])]
+        recipes = [pressure_inputs(recipes[0], fused_mid, audit)]
     else:
         # Exact builder used by the ranked grid before pressure scheduling.
         recipes.append({**recipes[0], 'build_mtp_adaptive.py':
@@ -470,6 +483,14 @@ def check(root):
             raise ValueError('Unexpected expert pack')
         recipes.append({**recipes[0], 'build_mtp_adaptive.py':
                         '9c1fa1152f85b8b54a4bc324c71c6853827e7e3a7ffdb7ba4055a8f32a974fce'})
+    recipes.append({**recipes[0], 'build_mtp_adaptive.py':
+                    '3d73c77792f4e7c7c3e46cd80fc49b419408ff63a45ee429da19625d0fe59376'})
+    if not audit:
+        recipes.append({**recipes[0], 'build_mtp_adaptive.py':
+                        '4581f761c4c22cad768e466d42d79c76ec81118ddd9f2a5e7d2e13bbf00fd23a'})
+    if not fused_mid:
+        recipes.append({**recipes[0], 'build_mtp_adaptive.py':
+                        '960199373eaeded4c32b7b2b4a67681d293a6b91b81a2ee02b4f528c4ec09f16'})
     if not output_grid:
         recipes.append({**recipes[0], 'build_mtp_adaptive.py': 'f25e0b81d5e5a0587f05773567138edb96f21922478339fa7226f255855bb96b'})
     if not ranked and not output_grid:
@@ -507,7 +528,11 @@ def validate_grid(enabled, eight, reuse, scatter):
         raise ValueError('Output grid requires adaptive prompt expert reuse without scatter rows')
 
 
-def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, boundaries=False, ple_tiles=False, warm_chain=False, temporal=False, causal=False, packed_draft=False, prompt_hc8=False, cross_prompt=False, async_history=False, prepare_stage=False, reuse_prompt_experts=False, *, dflash=False, scatter=False, ranked=False, output_grid=False, pressure=False, cascade=False, coalesced=False):
+def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, boundaries=False, ple_tiles=False, warm_chain=False, temporal=False, causal=False, packed_draft=False, prompt_hc8=False, cross_prompt=False, async_history=False, prepare_stage=False, reuse_prompt_experts=False, *, dflash=False, scatter=False, ranked=False, output_grid=False, pressure=False, cascade=False, coalesced=False, fused_mid=False, audit=False):
+    if audit and not fused_mid:
+        raise ValueError('Expected fused middle comparison build for logits audit')
+    if fused_mid and not pressure:
+        raise ValueError('Fused middle requires pressure overlap')
     contiguous.validate(coalesced, pressure)
     validate_cascade(cascade, pressure)
     validate_pressure(pressure, ranked, output_grid, packed_draft, async_history, dflash)
@@ -528,7 +553,7 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
         raise ValueError('Use the unmodified --prompt-tiles target before compact conversion')
     recipe = draft_inputs(inputs(eight, overlap, concurrent, moe, boundaries, ple_tiles, warm_chain, temporal, causal, packed_draft, prompt_hc8, cross_prompt, async_history, prepare_stage, reuse_prompt_experts), dflash, scatter, ranked, output_grid)
     if pressure:
-        recipe = pressure_inputs(recipe)
+        recipe = pressure_inputs(recipe, fused_mid, audit)
     if cascade:
         recipe = cascade_inputs(recipe)
     if coalesced:
@@ -541,7 +566,7 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
         result.mkdir(mode=0o700)
         dest = result/mtp.ARM
         with (result/'build.log').open('x') as log:
-            mask = worker(work, model, log, eight, overlap, async_history, dflash)
+            mask = worker(work, model, log, eight, overlap, async_history, dflash, audit)
         if async_history:
             doc['async_history'] = True
         if scatter:
@@ -606,6 +631,10 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
             for name in PRESSURE_FILES[1:]:
                 mtp.apply(src, 'mtp_adaptive/warm/'+name)
             doc['pressure_overlap'] = True
+            if fused_mid:
+                mtp.apply(src, 'mtp_fused_mid.patch')
+                doc['mtp_fused_mid'] = True
+                doc['audit_logits'] = audit
         if cascade:
             install_cascade(src)
             doc['draft_cascade'] = True
@@ -633,7 +662,7 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
         prompt.check_build(base)
         current = draft_inputs(inputs(eight, overlap, concurrent, moe, boundaries, ple_tiles, warm_chain, temporal, causal, packed_draft, prompt_hc8, cross_prompt, async_history, prepare_stage, reuse_prompt_experts), dflash, scatter, ranked, output_grid)
         if pressure:
-            current = pressure_inputs(current)
+            current = pressure_inputs(current, fused_mid, audit)
         if cascade:
             current = cascade_inputs(current)
         if coalesced:
@@ -650,7 +679,7 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
         result.rename(out)
 
 
-if __name__=='__main__':
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
@@ -689,14 +718,26 @@ if __name__=='__main__':
                         help='Use router rank and recent reuse for wide expert banks and enable prompt reuse')
     parser.add_argument('--scatter-rows', action='store_true',
                         help='Distribute expert output reductions across SIMD lanes and enable prepared staging')
-    parser.add_argument('--pressure-overlap', action='store_true',
-                        help='Build wide ranked MTP with overlapped prompt and decode expert reads')
+    parser.add_argument('--audit-logits', action='store_true', help='Diagnostic only: hash each committed FP32 row')
+    parser.add_argument('--mtp-fused-mid', action='store_true',
+                        help='Include opt-in fused expert middle in the pressure verifier')
+    parser.add_argument('--pressure-overlap', action=argparse.BooleanOptionalAction,
+                        help='Wide ranked MTP with overlapped expert reads (default when no variant is selected)')
     parser.add_argument('--draft-cascade', action='store_true',
                         help='Screen packed MTP rows on GPU and enable pressure overlap')
     parser.add_argument('--contiguous-experts', action='store_true',
                         help='Pack seven-span experts into a local file and enable pressure overlap')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.pressure_overlap is None:
+        args.pressure_overlap = not any(v for k, v in vars(args).items() if k not in ('base', 'out'))
+    elif not args.pressure_overlap and (args.draft_cascade or args.contiguous_experts or
+                                        args.audit_logits or args.mtp_fused_mid):
+        parser.error('Selected variant requires pressure overlap')
     if args.draft_cascade or args.contiguous_experts:
+        args.pressure_overlap = True
+    if args.audit_logits:
+        args.mtp_fused_mid = True
+    if args.mtp_fused_mid:
         args.pressure_overlap = True
     if args.pressure_overlap:
         args.ranked_experts = args.output_grid = args.async_history = args.packed_draft = True
@@ -726,5 +767,10 @@ if __name__=='__main__':
         args.concurrent_projections = True
     if args.eight and args.concurrent_projections:
         parser.error('--concurrent-projections requires the adaptive verifier')
+    return args
+
+
+if __name__=='__main__':
+    args = parse_args()
     build(args.base.resolve(strict=True), args.out.resolve(), args.eight, args.overlap, args.concurrent_projections, args.concurrent_moe,
-          args.group_boundaries, args.tile_ple, args.warm_chain, args.temporal_gdn, args.causal_rows, args.packed_draft, args.prompt_hc8, args.cross_prompt, args.async_history, args.prepare_stage, args.reuse_prompt_experts, scatter=args.scatter_rows, ranked=args.ranked_experts, output_grid=args.output_grid, pressure=args.pressure_overlap, cascade=args.draft_cascade, coalesced=args.contiguous_experts)
+          args.group_boundaries, args.tile_ple, args.warm_chain, args.temporal_gdn, args.causal_rows, args.packed_draft, args.prompt_hc8, args.cross_prompt, args.async_history, args.prepare_stage, args.reuse_prompt_experts, scatter=args.scatter_rows, ranked=args.ranked_experts, output_grid=args.output_grid, pressure=args.pressure_overlap, cascade=args.draft_cascade, coalesced=args.contiguous_experts, fused_mid=args.mtp_fused_mid, audit=args.audit_logits)

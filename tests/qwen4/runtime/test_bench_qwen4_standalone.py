@@ -50,6 +50,19 @@ class StandaloneTests(unittest.TestCase):
         self.ps = self.enterContext(patch.object(bench.guard.subprocess, 'check_output',
                                                  side_effect=['AC Power', '']))
 
+    def test_versioned_oracle(self):
+        for version in ('0.32.5', '0.33.0'):
+            for path in self.parity.glob('*/parity.json'):
+                data = json.loads(path.read_text())
+                if 'mlx' in data:
+                    data['mlx'] = version
+                    path.write_text(json.dumps(data))
+            self.assertEqual(bench.validate_parity(self.parity, self.args[1])['mlx'], version)
+        path = self.parity/'lm5/parity.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), mlx='0.32.5')))
+        with self.assertRaises(ValueError):
+            bench.validate_parity(self.parity, self.args[1])
+
     def test_protocol(self):
         def simulate(command, report):
             self.assertEqual(command[:3], list(self.args[:3]))

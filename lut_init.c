@@ -114,6 +114,21 @@ int lut_init_load(lut_init *dst, const checkpoint_part *part) {
     const char *compact=getenv("NATIVE_MOE_RTR1_COMPACT_LUT");
     int use_compact=!use_quad && compact && !strcmp(compact,"1");
     if (!dst || !part) return 0;
+    lut_buffer *stack=&tmp.table[LUT_RTR_STACK];
+    if (!alloc(stack,INKLING_RTR_COUNT*INKLING_RTR_ENTRIES)) goto fail;
+    for (int fid=0;fid<INKLING_EXPERT_COUNT;++fid) {
+        const inkling_format *fmt=inkling_format_get(fid);
+        if (fmt->rtr_slot<0) continue;
+        const tensor *t=tensor_store_find(&part->weights,fmt->name);
+        if (!t) continue;
+        lut_buffer values={0};
+        if (t->rank!=1 || t->shape[0]!=INKLING_RTR_ENTRIES ||
+            !from_tensor(&values,t)) goto fail;
+        memcpy(stack->data+fmt->rtr_slot*INKLING_RTR_ENTRIES,values.data,
+               INKLING_RTR_ENTRIES*sizeof(uint16_t));
+        free(values.data);
+        tmp.rtr_mask|=1u<<fid;
+    }
     for (size_t i=0; i<7; ++i) {
         const tensor *t=tensor_store_find(&part->weights,names[i]);
         if (t ? !from_tensor(&tmp.table[i],t) : !alloc(&tmp.table[i],512)) goto fail;

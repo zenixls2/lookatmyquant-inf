@@ -21,6 +21,20 @@ int main(int argc,char **argv) {
     checkpoint_part e={0},h={0},tables={0};
     tensor_store steering={0};
     initialized_model model={0};
+    json_object *manifest=metadata(argv[1],"manifest.json");
+    if (manifest && json_object_object_get(manifest,"packed_sha256")) {
+        json_object_put(manifest);
+        CHECK(initialized_model_load(&model,argv[1],1));
+        native_target_checkpoint_plan plan={0};
+        CHECK(native_target_checkpoint_plan_init(&plan,&model,8));
+        CHECK(plan.embedding.vocabulary==201024 && plan.head.vocabulary==200058 &&
+              plan.head.hidden==2304 && plan.max_bucket_rows>0);
+        printf("packed target geometry: embed buckets=%u head buckets=%u max rows=%zu\n",
+               plan.embedding.buckets,plan.head.buckets,plan.max_bucket_rows);
+        initialized_model_free(&model);
+        return 0;
+    }
+    if (manifest) json_object_put(manifest);
     CHECK(npz(&e.weights,argv[1],"embed_packed.npz") && (e.metadata=metadata(argv[1],"embed_meta.json")));
     CHECK(npz(&h.weights,argv[1],"head_packed.npz") && (h.metadata=metadata(argv[1],"head_meta.json")));
     CHECK(npz(&tables.weights,argv[1],"luts.npz"));

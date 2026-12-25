@@ -24,10 +24,11 @@ def inputs(projected=False):
 def prepare(src, projected=False):
     shutil.copytree(build_mtp.MTP, src)
     shutil.copy2(HEADER, src/HEADER.name)
-    subprocess.run(['git', 'apply', '--no-index', PATCH], cwd=src, check=True)
+    from build_port import apply_local
+    apply_local(src, PATCH)
     if projected:
         shutil.copy2(CACHE_HEADER, src/CACHE_HEADER.name)
-        subprocess.run(['git', 'apply', '--no-index', CACHE_PATCH], cwd=src, check=True)
+        apply_local(src, CACHE_PATCH)
 
 
 def build(base, out, projected=False):

@@ -21,9 +21,10 @@ class RotateTest(unittest.TestCase):
 
     def test_offline_kernel(self):
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(['xcrun', 'metal', '-std=metal3.1', '-fno-fast-math',
-                            '-Werror', '-c', SHADER, '-o', Path(tmp) / 'rotate.air'],
-                           check=True)
+            for flags in ([], ['-DQ4_DEVICE_ROTATE=1']):
+                subprocess.run(['xcrun', 'metal', '-std=metal3.1', '-fno-fast-math',
+                                *flags, '-Werror', '-c', SHADER, '-o', Path(tmp) / 'rotate.air'],
+                               check=True)
 
     def test_synthetic_basis(self):
         # Serialize each butterfly stage into one host lane; compare a basis

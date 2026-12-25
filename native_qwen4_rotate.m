@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "native_qwen4_rotate.h"
+#include "native_qwen4_project_gather.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include "lamq_metal.h"
@@ -12,6 +13,7 @@
 
 struct native_qwen4_rotate {
     __strong id<MTLComputePipelineState> pipeline;
+    __strong id<MTLComputePipelineState> device_mv;
 };
 
 native_qwen4_rotate *native_qwen4_rotate_create(void *device, const char *source,
@@ -34,8 +36,18 @@ native_qwen4_rotate *native_qwen4_rotate_create(void *device, const char *source
                          "unsupported rotation pipeline");
             return NULL;
         }
+        id<MTLComputePipelineState> device_mv=nil;
+        if (q4_device_mv_enabled()) {
+            opts.preprocessorMacros=@{@"Q4_DEVICE_ROTATE":@1};
+            device_mv=lamq_compile_kernel(dev,text,opts,
+                (LamqKernel){@"qwen4_rotate_device",256,0},error,error_bytes);
+            if (!device_mv) return NULL;
+        }
         native_qwen4_rotate *s=calloc(1,sizeof(*s));
-        if (s) s->pipeline=pipeline;
+        if (s) {
+            s->pipeline=pipeline;
+            s->device_mv=device_mv;
+        }
         return s;
     }
 }
@@ -43,11 +55,33 @@ native_qwen4_rotate *native_qwen4_rotate_create(void *device, const char *source
 void native_qwen4_rotate_destroy(native_qwen4_rotate *s) {
     if (!s) return;
     s->pipeline=nil;
+    s->device_mv=nil;
     free(s);
 }
 
 static int overlap(uint64_t a, uint64_t b, size_t na, size_t nb) {
     return a<b ? b-a<na : a-b<nb;
+}
+
+int q4_rotate_device(native_qwen4_rotate *s,void *command,native_qwen4_rotation mode,
+    void *ids,void *signs,void *input,void *slab,void *output) {
+    if (!s || !s->device_mv || !command || (unsigned)mode>NATIVE_QWEN4_DN_OUT) return 0;
+    id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
+    const size_t in[]={4096,1024,8192}, out[]={2048,1024,8192};
+    const size_t start=Q4_SIGN_BYTES+2*Q4_MAP_BYTES;
+    void *args[]={input,slab,output,ids,signs};
+    size_t bytes[]={8*in[mode],1,8*out[mode],8*sizeof(uint32_t),start+3*Q4_ROTATE_MAP_BYTES};
+    if (cb.device!=s->device_mv.device || !lamq_validate_buffers(cb.device,args,bytes,5)) return 0;
+    id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+    if (!enc) return 0;
+    [enc setComputePipelineState:s->device_mv];
+    lamq_bind(enc,args,4);
+    [enc setBuffer:(__bridge id<MTLBuffer>)signs offset:start+mode*Q4_ROTATE_MAP_BYTES atIndex:4];
+    uint32_t op=mode;
+    [enc setBytes:&op length:sizeof(op) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(8,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+    [enc endEncoding];
+    return 1;
 }
 
 int native_qwen4_rotate_encode(native_qwen4_rotate *s, void *command,

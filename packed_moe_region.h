@@ -11,11 +11,13 @@ extern "C" {
 
 /* Direct Metal region: normalized FP32 hidden -> FP32 weighted expert sum.
  * Decoder normalization, convolution and residual are outside this API.
- * Fixed geometry H=2304, I=1152, E=128, K=8, 18 row groups per side.
+ * Fixed geometry H=2304, I=1152, E=128, K=8.
  * Device, command and buffer arguments are bridged Objective-C objects.
  * Create functions return owned handles (NULL on failure).
  * Layer creation snapshots all host weights; no source lifetime dependency.
- * All mapped groups must be HT/RTR formats 0..6 with valid locations.
+ * Legacy 18-group maps use HT/RTR formats 0..6. Whole-expert maps
+ * support scalar RTR (including periodic rates and RTR5) and NVFP4.
+ * Whole-expert projections bypass the row-group tuning switches below.
  * Layers retain their pipeline set, and workspaces are independent of layers.
  * NATIVE_METAL_T1_MOE=1 at pipeline creation selects direct routed packed
  * projections for one token, using expanded RTR lookup tables and FP32

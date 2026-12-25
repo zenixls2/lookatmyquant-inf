@@ -24,6 +24,10 @@ static int number(json_object *o, const char *key, size_t *out) {
     *out = (size_t)n; return 1;
 }
 static int fmt_id(const char *s) {
+    /* Private embedding ABI. Keep legacy LM IDs 10/11. For 12/13 k is
+     * the bit count of a complete two-column period. */
+    if (!strcmp(s,"rtr1p5")) return 12;
+    if (!strcmp(s,"rtr2p5")) return 13;
     const char *names[] = {"ht1", "ht2", "ht3", "rtr1", "rtr2", "rtr3", "rtr4", "nvfp4", "lm6", "lm8"};
     const int ids[] = {0,1,2,3,4,5,6,7,10,11};
     for (size_t i=0; i<sizeof(ids)/sizeof(ids[0]); ++i) if (!strcmp(s,names[i])) return ids[i];
@@ -144,7 +148,10 @@ static int fast_derived(embed_init *m, const checkpoint_part *part, const checkp
         d[3]=(uint32_t)b->code_offset; d[4]=(uint32_t)b->scale_offset;
         d[5]=(uint32_t)b->level_offset;
         to_half(m->fast_scales+b->scale_offset,&b->scales,find(part,b->kb,"scales"));
-        if (b->levels.count)
+        if (b->fid==12 || b->fid==13)
+            to_half(m->fast_levels+b->level_offset,&b->levels,
+                    tensor_store_find(&luts->weights,b->format));
+        else if (b->levels.count)
             to_half(m->fast_levels+b->level_offset,&b->levels,find(part,b->kb,"levels"));
     }
     for (size_t i=0;i<4;++i) {
@@ -187,12 +194,21 @@ int embed_init_load(embed_init *dst, const checkpoint_part *part,
         embed_bucket *b=&m.buckets[i]; json_object *e=json_object_array_get_idx(part->metadata,i), *opt;
         size_t rows;
         if (!json_object_is_type(e,json_type_object) || !number(e,"kb",&b->kb) ||
-            !number(e,"rows",&rows) || !rows || !number(e,"k",&b->k) || !b->k ||
+            !number(e,"rows",&rows) || !rows ||
             !json_object_object_get_ex(e,"opt",&opt) || !json_object_is_type(opt,json_type_string)) goto fail;
         const char *s=json_object_get_string(opt);
         if (strlen(s)>=sizeof(b->format) ||
             strlen(s)!=(size_t)json_object_get_string_len(opt)) goto fail;
         strcpy(b->format,s); b->fid=fmt_id(s);
+        int periodic=b->fid==12 || b->fid==13;
+        if (periodic) {
+            json_object *rate=json_object_object_get(e,"k");
+            b->k=b->fid==12 ? 3 : 5;
+            if (!m.fast || !json_object_is_type(rate,json_type_double) ||
+                json_object_get_double(rate)!=b->k*0.5) goto fail;
+            const tensor *lut=luts ? tensor_store_find(&luts->weights,s) : NULL;
+            if (!lut || !convert(&b->levels,lut) || b->levels.count!=4096) goto fail;
+        } else if (!number(e,"k",&b->k) || !b->k) goto fail;
         if (m.fast && b->fid<0) goto fail;
         for (size_t j=0;j<i;++j) if (m.buckets[j].kb==b->kb) goto fail;
         if (rows>m.vocab_size-lo) goto fail;
@@ -214,7 +230,7 @@ int embed_init_load(embed_init *dst, const checkpoint_part *part,
             int lmcode=!strcmp(s,"lm6") || !strcmp(s,"lm8");
             /* The upstream fast lookup implements only RTR and LM decoding.
              * Other FMT_IDs would index outside its four-table RTR stack. */
-            size_t expected_k = b->fid>=3 && b->fid<=6 ? (size_t)b->fid-2 :
+            size_t expected_k = periodic ? b->k : b->fid>=3 && b->fid<=6 ? (size_t)b->fid-2 :
                                 b->fid==10 ? 6 : b->fid==11 ? 8 : 0;
             if (!expected_k || b->k!=expected_k ||
                 (lmcode && b->levels.count < ((size_t)1 << expected_k))) goto fail;
@@ -224,7 +240,7 @@ int embed_init_load(embed_init *dst, const checkpoint_part *part,
             b->words_per_row=b->codes->bytes/4/rows;
             /* With hidden_size 2304, each supported k yields whole words.
              * Padding is harmless; truncation makes the lookup cross rows. */
-            if (b->words_per_row < 2304 * expected_k / 32) goto fail;
+            if (b->words_per_row < (periodic?1152:2304) * expected_k / 32) goto fail;
             b->code_offset=co; b->scale_offset=so; b->level_offset=lev;
             if (b->codes->bytes/4>SIZE_MAX-co || rows>SIZE_MAX-so || b->levels.count>SIZE_MAX-lev) goto fail;
             co+=b->codes->bytes/4; so+=rows; lev+=b->levels.count;

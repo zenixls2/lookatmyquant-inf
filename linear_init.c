@@ -1,4 +1,5 @@
 #include "linear_init.h"
+#include "inkling_format.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,20 +101,26 @@ int decoder_linears_init(decoder_linears *dst, const checkpoint_part *layer,
         !json_object_is_type(linears, json_type_object)) return 0;
     for (size_t i = 0; i < DECODER_LINEAR_COUNT; ++i) {
         initialized_linear *p = &tmp.items[i];
-        json_object *meta, *rot;
+        json_object *meta, *rot, *rate;
         if (!json_object_object_get_ex(linears, keys[i], &meta) ||
             !json_object_is_type(meta, json_type_object)) goto fail;
         const char *fmt = string(meta, "fmt"), *safe = string(meta, "safe");
         if (!fmt || !safe || !*safe ||
             !number(meta, "m", &p->m) || !p->m ||
             !number(meta, "n", &p->n) || !p->n ||
-            !number(meta, "k", &p->k)) goto fail;
+            !json_object_object_get_ex(meta,"k",&rate) ||
+            !(json_object_is_type(rate,json_type_int) ||
+              json_object_is_type(rate,json_type_double))) goto fail;
+        int fid=inkling_format_id(fmt);
+        const inkling_format *layout=inkling_format_get(fid);
+        if (!layout || !inkling_rate_matches(fid,json_object_get_double(rate))) goto fail;
+        p->k=layout->bits;
         int ht2 = !strcmp(fmt, "ht2"), ht3 = !strcmp(fmt, "ht3");
-        int ht = ht2 || ht3, rtr = !strcmp(fmt, "rtr4");
-        int lm6 = !strcmp(fmt, "lm6"), lm8 = !strcmp(fmt, "lm8");
-        int lm = lm6 || lm8;
+        int ht = ht2 || ht3, rtr = layout->rtr_slot>=0 &&
+            (layout->period==1 ? p->k>=2 && p->k<=4 :
+             layout->period==2 && (p->k==5 || p->k==7));
+        int lm = inkling_is_lm(fid);
         if ((!ht && !rtr && !lm) ||
-            (lm && p->k != (size_t)(lm6 ? 6 : 8)) ||
             (!lm && (!number(meta, "g", &p->g) ||
                      !number(meta, "K", &p->K) ||
                      !number(meta, "hash_mult", &p->hash_mult))) ||
@@ -121,11 +128,11 @@ int decoder_linears_init(decoder_linears *dst, const checkpoint_part *layer,
                     p->g != (size_t)(ht2 ? 4 : 2) ||
                     p->K != (size_t)(ht2 ? 512 : 1024) ||
                     p->hash_mult != UINT32_C(2654435761))) ||
-            (rtr && (p->k != 4 || p->g != 1 || p->K != 4096 ||
+            (rtr && (p->g != 1 || p->K != 4096 ||
                      p->hash_mult != 0)) ||
-            p->n > SIZE_MAX / p->k) goto fail;
-        size_t bits = p->n * p->k;
-        if (bits % (lm ? 8 : 32)) goto fail;
+            p->n % layout->period || p->n / layout->period > SIZE_MAX / p->k) goto fail;
+        size_t bits = p->n / layout->period * p->k;
+        if (bits % (lm && fid!=INKLING_LM5 ? 8 : 32)) goto fail;
         memcpy(p->format, fmt, strlen(fmt) + 1);
         if (json_object_object_get_ex(meta, "out_rot", &rot)) {
             if (!json_object_is_type(rot, json_type_boolean)) goto fail;
@@ -135,7 +142,11 @@ int decoder_linears_init(decoder_linears *dst, const checkpoint_part *layer,
         const tensor *scales = find_array(layer, safe, "scales");
         if (lm) {
             if (p->m > SIZE_MAX / (bits / 8) ||
-                !desc(codes, "u1", 1, 1, p->m * (bits / 8), 0) ||
+                !(fid==INKLING_LM5 ?
+                    (desc(codes,"u4",4,2,p->m,bits/32) ||
+                     desc(codes,"i4",4,2,p->m,bits/32)) :
+                    (desc(codes,"u1",1,2,p->m,bits/8) ||
+                     desc(codes,"u1",1,1,p->m*(bits/8),0))) ||
                 !convert(&p->levels, find_array(layer, safe, "levels"),
                          (size_t)1 << p->k, 0)) goto fail;
         } else {

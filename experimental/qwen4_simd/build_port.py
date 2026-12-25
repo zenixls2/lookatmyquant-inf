@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,10 +12,20 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 DEFAULT_MODEL = ROOT/'models/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB'
+DEFAULT_UPSTREAM = Path(os.getenv('QWEN4_UPSTREAM', Path.home()/'src/lookatmyquant'))
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def apply_local(folder, patch, *, strict=False, exclude=()):
+    # git apply can silently skip every hunk below an enclosing checkout.
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(folder.resolve().parent))
+    flags = ['--whitespace=error'] if strict else []
+    flags.extend('--exclude='+pattern for pattern in exclude)
+    subprocess.run(['git', 'apply', '--no-index', *flags, patch], cwd=folder,
+                   env=env, check=True)
 
 
 def inventory(folder):
@@ -36,7 +47,7 @@ def prepare(src, simd):
     if simd:
         diffs.append('simd.patch')
     for diff in diffs:
-        subprocess.run(['git','apply','--no-index',HERE/diff],cwd=src,check=True)
+        apply_local(src, HERE/diff)
     if not simd:
         router = src/'qwen4_router.metal'
         router.write_text('#define LAMQ_ROUTER_SERIAL 1\n' + router.read_text())
@@ -76,7 +87,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--model', type=Path, default=DEFAULT_MODEL)
-    parser.add_argument('--upstream', type=Path, default=Path.home()/'qwen4-upstream-review')
+    parser.add_argument('--upstream', type=Path, default=DEFAULT_UPSTREAM)
     parser.add_argument('--pair', action='store_true', help='Also compile the gathered control')
     args = parser.parse_args()
     build(args.out.resolve(), args.model.resolve(strict=True), args.upstream.resolve(strict=True), args.pair)

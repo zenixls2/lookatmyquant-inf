@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
-from build_port import HERE, ROOT, digest, inventory
+from build_port import HERE, ROOT, digest, inventory, apply_local
 from build_mtp import ARM, apply
 from run_mtp_warm import check
 
@@ -20,6 +20,24 @@ NAMES = {
 
 def inputs():
     return {name: digest(HERE/name) for name in (PATCH, 'build_mtp_trellis.py')}
+
+
+def patch_shaders(shaders):
+    shared = {name for name in NAMES if name.startswith('shared_')}
+    staged = set()
+    for name in shared:
+        body = (shaders/(name+'.metal')).read_text()
+        if ('threadgroup half4 lv4[1024]' in body and
+                'lv4[i] = ((const device half4*)scalar_luts)[i]' in body):
+            staged.add(name)
+    if staged:
+        if staged != shared:
+            raise ValueError('Mixed shared shader generations')
+        # 0.8.14 already stages the shared RTR4 tables.
+        apply_local(shaders, HERE/PATCH, strict=True, exclude=('shared_*.metal',))
+    else:
+        apply(shaders, PATCH)
+    return NAMES - staged
 
 
 def build(base, out):
@@ -39,8 +57,8 @@ def build(base, out):
         dest = work/ARM
         shutil.copytree(bundle,dest)
         shaders = dest/'shaders'
-        apply(shaders,PATCH)
-        for name in sorted(NAMES):
+        changed = patch_shaders(shaders)
+        for name in sorted(changed):
             path = shaders/(name+'.metal')
             obj = work/(name+'.air')
             subprocess.run(['xcrun','metal','-std=metal3.1','-fno-fast-math','-Werror',
@@ -48,7 +66,7 @@ def build(base, out):
             subprocess.run(['xcrun','metallib',obj,'-o',path.with_suffix('.metallib')],check=True)
         before = parent['variants'][ARM]['files']
         after = inventory(dest)
-        expected = {'shaders/'+n+ext for n in NAMES for ext in ('.metal','.metallib')}
+        expected = {'shaders/'+n+ext for n in changed for ext in ('.metal','.metallib')}
         if before.keys()!=after.keys() or {k for k in before if before[k]!=after[k]}!=expected:
             raise ValueError('Unexpected shader inventory')
         shutil.copy2(base/'stream',work/'stream')
@@ -63,7 +81,7 @@ def build(base, out):
     with (out/'build.json').open('x') as f:
         json.dump(parent,f,sort_keys=True,indent=2)
     check(out,joint=True)
-    print('Compiled',len(NAMES),'Metal libraries and verified',len(after),'target files')
+    print('Compiled',len(changed),'Metal libraries and verified',len(after),'target files')
 
 
 if __name__ == '__main__':

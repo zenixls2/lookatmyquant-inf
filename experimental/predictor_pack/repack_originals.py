@@ -39,7 +39,7 @@ REPOS = {
     ),
     "mtp": (
         "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-mtp",
-        "7cf7f0d15112f5cad4490372b5d62bc2093420af",
+        "6d3a256b807fabf043e117367d15d43a691690f5",
         {
             "layer_00_meta.json": "8a156a7717da3a8dca288a53b2fc741b4e4bd7f021108e11db6343cb611e6408",
             "luts.safetensors": "30cf7a89e1ac2c15c87ceae5cdc54e39fb43dfe1e3d65416805b5b78241e0772",

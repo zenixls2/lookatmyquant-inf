@@ -1,0 +1,114 @@
+--- a/native_qwen4_decode.m
++++ b/native_qwen4_decode.m
+@@ -257,4 +257,5 @@
+
++int q4_fused_mid_enabled(const native_qwen4_rotate *s);
+ int mid_grid_encode(native_qwen4_rotate *s,void *cmd,void *slab,
+         const native_qwen4_route_job jobs[8][8],unsigned width,
+         unsigned gu,void *const *src,void *const *dst,uint64_t visits) ;
+@@ -351,10 +352,13 @@
+     const int split=front && ((limit==32 && width<=4) || (limit==64 && width>=7 && getenv("LAB_PREFILL_DOWN"))) && direct && getenv("Q4_GRID");
+     if(!q4_partition(c->gu,cmd,slab,c->gu_luts,jobs,width,a,u,&ng,front,job_hits,limit,moved))return 0;
+-    if (direct && getenv("Q4_GRID")) {
++    const int fused_mid=q4_fused_mid_enabled(c->rotate);
++    if (fused_mid || (direct && getenv("Q4_GRID"))) {
+         if(split &&
+            !mid_grid_encode(c->rotate,front,slab,jobs,width,gu,u,z,job_hits))return 0;
+         if(!mid_grid_encode(c->rotate,cmd,slab,jobs,width,gu,u,z,split?~job_hits:UINT64_MAX))return 0;
+-        ++r[0].grids;
+-        r[0].experts+=8*width;
++        if(!fused_mid){
++            ++r[0].grids;
++            r[0].experts+=8*width;
++        }
+     } else
+     for (unsigned i=0;i<width;++i) {
+--- a/native_qwen4_rotate.m
++++ b/native_qwen4_rotate.m
+@@ -13,8 +13,11 @@
+ struct native_qwen4_rotate {
+     __strong id<MTLComputePipelineState> pipeline, direct, grid, output;
+-#if NATIVE_QWEN4_FUSE_EXPERT_MID
+     __strong id<MTLComputePipelineState> mid;
+-#endif
++    int grouped_mid;
+ };
++
++int q4_fused_mid_enabled(const native_qwen4_rotate *s) {
++    return s && s->grouped_mid;
++}
+
+ id<MTLComputePipelineState> q4_resident_rotation(native_qwen4_rotate *s,int direct) {
+@@ -100,9 +103,12 @@
+             return NULL;
+         }
+-#if NATIVE_QWEN4_FUSE_EXPERT_MID
+-        id<MTLFunction> mid_fn=[lib newFunctionWithName:@"qwen4_expert_mid"];
++        const char *flag=getenv("Q4_FUSED_MID");
++        const int grouped_mid=flag && flag[0]=='1' && !flag[1];
++        const int need_mid=grouped_mid || NATIVE_QWEN4_FUSE_EXPERT_MID;
++        id<MTLFunction> mid_fn=need_mid ? [lib newFunctionWithName:@"qwen4_expert_mid"] : nil;
+         id<MTLComputePipelineState> mid=mid_fn ?
+             [dev newComputePipelineStateWithFunction:mid_fn error:&failure] : nil;
+-        if (!mid || mid.threadExecutionWidth!=32 || mid.maxTotalThreadsPerThreadgroup<256) {
++        if (need_mid && (!mid || mid.threadExecutionWidth!=32 ||
++                         mid.maxTotalThreadsPerThreadgroup<256)) {
+             if (error && error_bytes)
+                 snprintf(error,error_bytes,"%s",failure.localizedDescription.UTF8String ?:
+@@ -110,5 +116,4 @@
+             return NULL;
+         }
+-#endif
+         native_qwen4_rotate *s=calloc(1,sizeof(*s));
+         if (s) {
+@@ -119,6 +124,5 @@
+         }
+-#if NATIVE_QWEN4_FUSE_EXPERT_MID
++            s->grouped_mid=grouped_mid;
+             s->mid=mid;
+-#endif
+         }
+         return s;
+@@ -129,7 +133,5 @@
+     if (!s) return;
+     s->pipeline=nil; s->direct=nil;     s->output=nil; s->grid=nil;
+-#if NATIVE_QWEN4_FUSE_EXPERT_MID
+     s->mid=nil;
+-#endif
+     free(s);
+ }
+@@ -245,6 +247,34 @@
+     }
++    if(s->grouped_mid && (!s->mid || s->mid.device!=cb.device))return 0;
+     id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+     if(!e || s->grid.device!=cb.device)return 0;
++    if(s->grouped_mid){
++        // The original kernel indexes from row zero and has no visit mask.
++        // Rebase both buffers and sign tables for each contiguous active run.
++        [e setComputePipelineState:s->mid];
++        [e setBuffer:b[16] offset:0 atIndex:1];
++        unsigned count=0;
++        for(unsigned i=0;i<width;i++){
++            for(unsigned j=0;j<8;){
++                if(offsets[i][8+j]==UINT64_MAX){ ++j; continue; }
++                unsigned first=j;
++                while(j<8 && offsets[i][8+j]!=UINT64_MAX)++j;
++                unsigned n=j-first;
++                [e setBuffer:b[i] offset:first*1024*sizeof(float) atIndex:0];
++                [e setBuffer:b[i+8] offset:first*512*sizeof(uint16_t) atIndex:2];
++                [e setBytes:offsets[i]+first length:n*sizeof(uint64_t) atIndex:3];
++                [e setBytes:offsets[i]+8+first length:n*sizeof(uint64_t) atIndex:4];
++                [e dispatchThreadgroups:MTLSizeMake(n,1,1)
++                    threadsPerThreadgroup:MTLSizeMake(256,1,1)];
++                count+=n;
++            }
++        }
++        [e endEncoding];
++        static int traced;
++        if(count && !__atomic_exchange_n(&traced,1,__ATOMIC_RELAXED))
++            fprintf(stderr,"q4fusedmid qwen4_expert_mid width=%u visits=%u\n",width,count);
++        return 1;
++    }
+     [e setComputePipelineState:s->grid];
+     for(unsigned i=0;i<17;i++) [e setBuffer:b[i] offset:0 atIndex:i];
+     [e setBytes:offsets length:width*sizeof(offsets[0]) atIndex:17];

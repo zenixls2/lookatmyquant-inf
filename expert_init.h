@@ -2,6 +2,7 @@
 #define EXPERT_INIT_H
 
 #include "checkpoint_store.h"
+#include "inkling_format.h"
 #include <stdint.h>
 
 /* Descriptors borrow tensors from the checkpoint part; the part must remain
@@ -19,7 +20,8 @@ typedef struct {
     uint32_t *loc;
     /* Row-group array [experts, groups, 2], as converted int32, or NULL. */
     int32_t *row_groups;
-    expert_slab slabs[8]; /* 0..6 ID_TO_FMT; 7 NVFP4 */
+    expert_slab slabs[INKLING_EXPERT_COUNT];
+    const tensor *signs_out;
 } expert_side;
 
 typedef struct {
@@ -41,7 +43,7 @@ void expert_init_free(expert_init *dst);
  * process-lifetime data. No buffers are copied.
  * NVFP4 is separate in PackedMoE and is not included in these tuples. */
 typedef struct {
-    unsigned k, g, K;
+    unsigned k, g, K; /* k=0 for periodic widths; use inkling_format_get(fid). */
     uint32_t hash_mult;
 } expert_format_params;
 
@@ -54,7 +56,8 @@ typedef struct {
 
 typedef struct {
     size_t count;
-    expert_fallback_slab slabs[7];
+    expert_fallback_slab slabs[INKLING_EXPERT_COUNT-1];
+    const tensor *e2m1, *e4m3; /* Optional checkpoint tables for native NVFP4. */
 } expert_fallback_side;
 
 typedef struct {

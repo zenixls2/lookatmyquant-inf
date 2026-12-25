@@ -21,7 +21,7 @@ def reports(name):
     watchdog = dict(completed=True, limit_bytes=16 << 30, stop_bytes=10 << 30,
                     peak_sampled_footprint_bytes=1234, minimum_free_percent=40,
                     free_floor_percent=30, required_pressure=1)
-    identity = dict(upstream_revision=runner.cold.REVISION, mlx="0.32.5")
+    identity = dict(upstream_revision=runner.cold.REVISION, mlx=runner.cold.MLX)
     if name == "gu_input":
         cases = [dict(rows=r, slots=list(s), fp16_values=2048*len(s),
                       untouched_tail_values=2048*(9-len(s)), bit_differences=0)
@@ -83,7 +83,7 @@ def reports(name):
         report = dict(**identity, layer=0, ok=True, cases=cases)
     else:
         report = dict(layer_indices=list(range(17)), fp32_values=417792, bit_differences=0,
-                      reference_revision=runner.cold.REVISION, mlx="0.32.5", full_model=False,
+                      reference_revision=runner.cold.REVISION, mlx=runner.cold.MLX, full_model=False,
                       packed_inputs_sha256="d"*64, config={"NATIVE_QWEN4_LM5_T1": "1"})
     return watchdog, report
 

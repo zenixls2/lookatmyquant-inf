@@ -1,5 +1,7 @@
 #import <Metal/Metal.h>
 #include "native_qwen4_hot_store.h"
+#include "native_qwen4_project_gather.h"
+#include "native_qwen4_rotate.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -55,20 +57,24 @@ native_qwen4_hot_store *native_qwen4_hot_store_create(void *device,
     native_qwen4_hot_store *s=calloc(1,sizeof(*s));
     if (!s) return NULL;
     s->stats.layers=layers;
+    const int device_mv=q4_device_mv_enabled();
+    const size_t extra=device_mv ? 2*Q4_MAP_BYTES+3*Q4_ROTATE_MAP_BYTES :
+        (q4_gather_enabled(0) || q4_gather_enabled(1)) ? 2*Q4_MAP_BYTES : 0;
     int rc=0;
     for (unsigned i=0;i<layers;++i) {
         native_qwen4_hot_plan *p=native_qwen4_hot_plan_create(index,i);
         if (!p) { rc=errno; goto fail; }
         s->plans[i]=p;
         if (p->gu_s_in.bytes!=2048) { rc=EINVAL; goto fail; }
-        if (p->slab_bytes>d.maxBufferLength || p->gu_s_in.bytes>d.maxBufferLength ||
-            p->slab_bytes>budget || p->gu_s_in.bytes>budget-p->slab_bytes) {
+        size_t signs=p->gu_s_in.bytes+(p->count?extra:0);
+        if (p->slab_bytes>d.maxBufferLength || signs>d.maxBufferLength ||
+            p->slab_bytes>budget || signs>budget-p->slab_bytes) {
             rc=EFBIG;
             goto fail;
         }
-        budget-=p->slab_bytes+p->gu_s_in.bytes;
+        budget-=p->slab_bytes+signs;
         s->stats.slab_bytes+=p->slab_bytes;
-        s->stats.sign_bytes+=p->gu_s_in.bytes;
+        s->stats.sign_bytes+=signs;
         s->stats.experts+=p->count;
     }
     for (unsigned i=0;i<layers;++i) @autoreleasepool {
@@ -79,9 +85,29 @@ native_qwen4_hot_store *native_qwen4_hot_store_create(void *device,
         v->gu_disabled=p->gu_disabled;
         v->dn_disabled=p->dn_disabled;
         if (p->slab_bytes) rc=allocate(d,p->slab_bytes,&v->slab);
-        if (!rc) rc=allocate(d,p->gu_s_in.bytes,&v->gu_s_in);
+        if (!rc) rc=allocate(d,p->gu_s_in.bytes+(p->count?extra:0),&v->gu_s_in);
         if (!rc) rc=load(&s->stats,p->fd,v->gu_s_in,0,p->gu_s_in.offset,p->gu_s_in.bytes);
         if (rc) goto fail;
+        if (extra && p->count) {
+            uint8_t *base=[(__bridge id<MTLBuffer>)v->gu_s_in contents];
+            q4_gather_binding *map=(void *)(base+Q4_SIGN_BYTES);
+            _Static_assert(NATIVE_QWEN4_HOT_MAX_BYTES<UINT32_MAX-1,"rotation offsets");
+            uint32_t *rot=(void *)(base+Q4_SIGN_BYTES+2*Q4_MAP_BYTES);
+            for (unsigned e=0;e<256;++e) {
+                native_qwen4_binding g=p->experts[e].gu,d=p->experts[e].dn;
+                map[e]=(q4_gather_binding){g.format_id,g.code_word,g.scale_half};
+                map[256+e]=(q4_gather_binding){d.format_id,d.code_word,d.scale_half};
+                if (device_mv) {
+                    // Reserve UINT32_MAX for bypass and UINT32_MAX-1 for cold.
+                    const uint32_t cold=UINT32_MAX-1;
+                    rot[256*NATIVE_QWEN4_GU_OUT+e]=!g.format_id ? cold :
+                        (p->gu_disabled & (1u<<g.format_id)) ? UINT32_MAX : (uint32_t)g.s_out_bits.offset;
+                    rot[256*NATIVE_QWEN4_DN_IN+e]=!d.format_id ? cold : (uint32_t)d.s_in_bits.offset;
+                    rot[256*NATIVE_QWEN4_DN_OUT+e]=!d.format_id ? cold :
+                        (p->dn_disabled & (1u<<d.format_id)) ? UINT32_MAX : (uint32_t)d.s_out_bits.offset;
+                }
+            }
+        }
         for (size_t j=0;j<p->copy_count;++j) {
             native_qwen4_hot_copy c=p->copies[j];
             rc=load(&s->stats,p->fd,v->slab,c.slab_offset,c.file_offset,c.bytes);

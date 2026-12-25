@@ -21,6 +21,13 @@ typedef struct {
     void *conv,*a_exp_neg,*dt_bias,*norm; /* FP32: [4,8192],32,32,128 */
 } native_qwen4_gdn_inputs;
 
+#if defined(NATIVE_QWEN4_STANDALONE) && NATIVE_QWEN4_STANDALONE
+/* Optional BF16 path. The step owns its pipeline; state is already reserved. */
+int native_qwen4_gdn_fused_enabled(const native_qwen4_gdn_step *step);
+int native_qwen4_gdn_fused_encode(const native_qwen4_gdn_step *step,void *command,
+    const native_qwen4_gdn_buffers *state,const native_qwen4_gdn_inputs *inputs,void *core);
+#endif
+
 /* Encoder only. Distinct tracked buffers retained through completion.
  * core is FP32[4096] before the BF16 cast for out_proj. No state publication.
  * On failure discard command, drain, then discard the token via cache_finish. */

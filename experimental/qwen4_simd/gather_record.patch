@@ -333,7 +333,7 @@
   * Duplicate keys share a slot. An oversized unique batch fails with ENOSPC.
 --- a/native_qwen4_cold_encode.m
 +++ b/native_qwen4_cold_encode.m
-@@ -87,11 +87,16 @@
+@@ -87,14 +87,19 @@
      int rc=native_qwen4_route_project(a,c->gu,NATIVE_QWEN4_GU,command,jobs,count,
          gu_in,slab,c->gu_luts,s->gu_raw,c->groups);
      if (rc) return rc;
@@ -342,10 +342,13 @@
 +            s->gu_raw,slab,s->dn_in)) return EIO;
 +#else
      if (!native_qwen4_rotate_encode(c->rotate,command,NATIVE_QWEN4_GU_OUT,
-             jobs,count,gu_disabled,s->gu_raw,slab,s->gu_rot) ||
-         !native_qwen4_swiglu_encode(c->swiglu,command,s->gu_rot,s->mid,count) ||
-         !native_qwen4_rotate_encode(c->rotate,command,NATIVE_QWEN4_DN_IN,
-             jobs,count,0,s->mid,slab,s->dn_in)) return EIO;
+             jobs,count,gu_disabled,s->gu_raw,slab,s->gu_rot)) return EIO;
+     if (native_qwen4_swiglu_fused(c->swiglu)) {
+         if (!native_qwen4_swiglu_dn_encode(c->swiglu,command,jobs,count,
+                 s->gu_rot,slab,s->dn_in)) return EIO;
+     } else if (!native_qwen4_swiglu_encode(c->swiglu,command,s->gu_rot,s->mid,count) ||
+                !native_qwen4_rotate_encode(c->rotate,command,NATIVE_QWEN4_DN_IN,
+                    jobs,count,0,s->mid,slab,s->dn_in)) return EIO;
 +#endif
      rc=native_qwen4_route_project(a,c->dn,NATIVE_QWEN4_DN,command,jobs,count,
          s->dn_in,slab,c->dn_luts,s->dn_raw,c->groups);
@@ -527,7 +530,15 @@
   * input signs, output signs. Load verbatim into a dedicated slab at offset
 --- a/native_qwen4_hot_store.m
 +++ b/native_qwen4_hot_store.m
-@@ -7,7 +7,6 @@
+@@ -1,7 +1,6 @@
+ #import <Metal/Metal.h>
+ #include "native_qwen4_hot_store.h"
+ #include "native_qwen4_project_gather.h"
+-#include "native_qwen4_rotate.h"
+ #include <errno.h>
+ #include <stdlib.h>
+ #include <unistd.h>
+@@ -9,7 +8,6 @@
  struct native_qwen4_hot_store {
      native_qwen4_hot_stats stats;
      native_qwen4_hot_view views[40];
@@ -535,7 +546,7 @@
  };
  
  void native_qwen4_hot_store_destroy(native_qwen4_hot_store *s) {
-@@ -15,7 +14,6 @@
+@@ -17,7 +15,6 @@
      for (size_t i=0;i<s->stats.layers;++i) {
          (void)(__bridge_transfer id)s->views[i].slab;
          (void)(__bridge_transfer id)s->views[i].gu_s_in;
@@ -543,23 +554,28 @@
      }
      free(s);
  }
-@@ -56,38 +54,19 @@
+@@ -57,63 +54,20 @@
+     native_qwen4_hot_store *s=calloc(1,sizeof(*s));
      if (!s) return NULL;
      s->stats.layers=layers;
+-    const int device_mv=q4_device_mv_enabled();
+-    const size_t extra=device_mv ? 2*Q4_MAP_BYTES+3*Q4_ROTATE_MAP_BYTES :
+-        (q4_gather_enabled(0) || q4_gather_enabled(1)) ? 2*Q4_MAP_BYTES : 0;
      int rc=0;
 -    for (unsigned i=0;i<layers;++i) {
 -        native_qwen4_hot_plan *p=native_qwen4_hot_plan_create(index,i);
 -        if (!p) { rc=errno; goto fail; }
 -        s->plans[i]=p;
 -        if (p->gu_s_in.bytes!=2048) { rc=EINVAL; goto fail; }
--        if (p->slab_bytes>d.maxBufferLength || p->gu_s_in.bytes>d.maxBufferLength ||
--            p->slab_bytes>budget || p->gu_s_in.bytes>budget-p->slab_bytes) {
+-        size_t signs=p->gu_s_in.bytes+(p->count?extra:0);
+-        if (p->slab_bytes>d.maxBufferLength || signs>d.maxBufferLength ||
+-            p->slab_bytes>budget || signs>budget-p->slab_bytes) {
 -            rc=EFBIG;
 -            goto fail;
 -        }
--        budget-=p->slab_bytes+p->gu_s_in.bytes;
+-        budget-=p->slab_bytes+signs;
 -        s->stats.slab_bytes+=p->slab_bytes;
--        s->stats.sign_bytes+=p->gu_s_in.bytes;
+-        s->stats.sign_bytes+=signs;
 -        s->stats.experts+=p->count;
 -    }
 +    // All packed expert records are now staged. Only layer input
@@ -575,13 +591,33 @@
 -        v->gu_disabled=p->gu_disabled;
 -        v->dn_disabled=p->dn_disabled;
 -        if (p->slab_bytes) rc=allocate(d,p->slab_bytes,&v->slab);
--        if (!rc) rc=allocate(d,p->gu_s_in.bytes,&v->gu_s_in);
+-        if (!rc) rc=allocate(d,p->gu_s_in.bytes+(p->count?extra:0),&v->gu_s_in);
 -        if (!rc) rc=load(&s->stats,p->fd,v->gu_s_in,0,p->gu_s_in.offset,p->gu_s_in.bytes);
 +        v->gu_disabled=l->gu.disabled;
 +        v->dn_disabled=l->dn.disabled;
 +        rc=allocate(d,2048,&v->gu_s_in);
 +        if (!rc) rc=load(&s->stats,l->fd,v->gu_s_in,0,l->gu_s_in.offset,2048);
          if (rc) goto fail;
+-        if (extra && p->count) {
+-            uint8_t *base=[(__bridge id<MTLBuffer>)v->gu_s_in contents];
+-            q4_gather_binding *map=(void *)(base+Q4_SIGN_BYTES);
+-            _Static_assert(NATIVE_QWEN4_HOT_MAX_BYTES<UINT32_MAX-1,"rotation offsets");
+-            uint32_t *rot=(void *)(base+Q4_SIGN_BYTES+2*Q4_MAP_BYTES);
+-            for (unsigned e=0;e<256;++e) {
+-                native_qwen4_binding g=p->experts[e].gu,d=p->experts[e].dn;
+-                map[e]=(q4_gather_binding){g.format_id,g.code_word,g.scale_half};
+-                map[256+e]=(q4_gather_binding){d.format_id,d.code_word,d.scale_half};
+-                if (device_mv) {
+-                    // Reserve UINT32_MAX for bypass and UINT32_MAX-1 for cold.
+-                    const uint32_t cold=UINT32_MAX-1;
+-                    rot[256*NATIVE_QWEN4_GU_OUT+e]=!g.format_id ? cold :
+-                        (p->gu_disabled & (1u<<g.format_id)) ? UINT32_MAX : (uint32_t)g.s_out_bits.offset;
+-                    rot[256*NATIVE_QWEN4_DN_IN+e]=!d.format_id ? cold : (uint32_t)d.s_in_bits.offset;
+-                    rot[256*NATIVE_QWEN4_DN_OUT+e]=!d.format_id ? cold :
+-                        (p->dn_disabled & (1u<<d.format_id)) ? UINT32_MAX : (uint32_t)d.s_out_bits.offset;
+-                }
+-            }
+-        }
 -        for (size_t j=0;j<p->copy_count;++j) {
 -            native_qwen4_hot_copy c=p->copies[j];
 -            rc=load(&s->stats,p->fd,v->slab,c.slab_offset,c.file_offset,c.bytes);
@@ -592,7 +628,7 @@
      }
      return s;
  fail:
-@@ -107,6 +86,7 @@
+@@ -133,6 +87,7 @@
  
  int native_qwen4_hot_store_job(const native_qwen4_hot_store *s,uint32_t layer,
      uint32_t expert,uint32_t scatter,size_t rows,native_qwen4_route_job *out) {
@@ -785,26 +821,28 @@
          w->decode.moe=s->moe;
 --- a/native_qwen4_moe_submit.m
 +++ b/native_qwen4_moe_submit.m
-@@ -1,8 +1,10 @@
+@@ -1,10 +1,10 @@
  #import <Metal/Metal.h>
  #include "native_qwen4_moe_submit.h"
 +#include "native_qwen4_pipeline.h"
  #include "native_qwen4_profile.h"
  #include <errno.h>
  #include <stdlib.h>
-+#include <stdio.h>
+ #include <stdio.h>
+-#include "native_qwen4_project_gather.h"
  
  struct native_qwen4_moe_submitter {
      __strong id<MTLCommandQueue> queue;
-@@ -10,6 +12,7 @@
+@@ -12,7 +12,7 @@
      native_qwen4_project_arena *active;
      native_qwen4_cold_submitter *cold;
      int cold_pending;
+-    int device_reported;
 +    size_t batches, gathered, layers_with_gather;
      const native_qwen4_index *index;
      const native_qwen4_hot_store *store;
  #if NATIVE_QWEN4_PROFILE
-@@ -80,6 +83,8 @@
+@@ -83,6 +83,8 @@
      Q4_REPORT(s,cold_stage_submit_wait);
      Q4_REPORT(s,reduce_encode);
      Q4_REPORT(s,reduce_wait);
@@ -813,17 +851,60 @@
      s->queue=nil;
      free(s);
      return 1;
-@@ -173,7 +178,8 @@
+@@ -175,57 +177,26 @@
+ }
  #endif
  
+-#ifdef NATIVE_QWEN4_STANDALONE
+-int q4_device_begin(native_qwen4_moe_submitter *s,uint32_t layer,void *ids,
+-                    const native_qwen4_moe_batch *b) {
+-    const native_qwen4_hot_view *v=native_qwen4_hot_store_layer(s->store,layer);
+-    if (!v || s->pending || s->cold_pending) { errno=EINVAL; return 0; }
+-    if (!v->count) return 1;
+-    int rc=resources(s,b,1);
+-    if (rc) { errno=rc; return 0; }
+-    const native_qwen4_cold_chain *c=b->chain;
+-    const native_qwen4_cold_scratch *p=&b->scratch;
+-    native_qwen4_route_job jobs[8]={0};
+-    for (unsigned i=0;i<8;i++) jobs[i].scatter=i;
+-    Q4_START(start,1);
+-    id<MTLCommandBuffer> hot=[s->queue commandBuffer];
+-    void *cmd=(__bridge void *)hot,*signs=v->gu_s_in,*slab=v->slab;
+-    // Preserve original top-k slots. The final rotation writes resident routes
+-    // directly; the cold scatter owns every remaining slot on this same queue.
+-    if (!hot || !native_qwen4_gu_input_encode(b->gu_input,cmd,jobs,8,1,b->x,signs,b->gu_in) ||
+-        !q4_project_device(c->gu,cmd,0,ids,b->gu_in,slab,signs,c->gu_luts,p->gu_raw) ||
+-        !q4_rotate_device(c->rotate,cmd,NATIVE_QWEN4_GU_OUT,ids,signs,p->gu_raw,slab,p->gu_rot) ||
+-        !native_qwen4_swiglu_encode(c->swiglu,cmd,p->gu_rot,p->mid,8) ||
+-        !q4_rotate_device(c->rotate,cmd,NATIVE_QWEN4_DN_IN,ids,signs,p->mid,slab,p->dn_in) ||
+-        !q4_project_device(c->dn,cmd,1,ids,p->dn_in,slab,signs,c->dn_luts,p->dn_raw) ||
+-        !q4_rotate_device(c->rotate,cmd,NATIVE_QWEN4_DN_OUT,ids,signs,p->dn_raw,slab,b->routes)) {
+-        errno=EIO;
+-        return 0;
+-    }
+-#if NATIVE_QWEN4_PROFILE
+-    s->pending_t1=1;
+-#endif
+-    s->pending=hot;
+-    s->active=b->hot;
+-    [hot commit];
+-    Q4_END(start,s->hot_encode);
+-    return 1;
+-}
+-#endif
+-
  static int run(native_qwen4_moe_submitter *s,uint32_t layer,const uint32_t *ids,
--               size_t count,size_t rows,const native_qwen4_moe_batch *b) {
+-               size_t count,size_t rows,const native_qwen4_moe_batch *b,int device) {
 +               size_t count,size_t rows,const native_qwen4_moe_batch *b,
 +               native_qwen4_pipeline *pipeline) {
      const native_qwen4_hot_view *v=native_qwen4_hot_store_layer(s->store,layer);
      uint32_t gu,dn;
      if (!v || !ids || !rows || rows>4 || count!=8*rows || !b || !b->chain ||
-@@ -184,7 +190,13 @@
+         !b->gu_input || !b->reduce ||
+         !native_qwen4_index_rotation_masks(s->index,layer,&gu,&dn) ||
+         gu!=v->gu_disabled || dn!=v->dn_disabled) return EINVAL;
+-    int rc=device && v->count ? 0 : resources(s,b,rows);
++    int rc=resources(s,b,rows);
      if (rc) return rc;
      native_qwen4_cold_stats stats;
      if (!native_qwen4_cold_submit_stats(s->cold,&stats)) return errno;
@@ -838,8 +919,22 @@
      // Release an empty recording before requesting another command on a
      // bounded queue. Only a nonempty recording can survive this pool.
      id<MTLCommandBuffer> hot=nil;
-@@ -200,21 +212,24 @@
-     @autoreleasepool {
+@@ -238,34 +209,27 @@
+     native_qwen4_tail_fn encode_tail=reduce_tail;
+     const void *tail_context=b;
+ #endif
+-    if (device) {
+-        // The CPU still owns cold staging and validates its partition against
+-        // the very same immutable plan from which the GPU maps were built.
+-        mask=0;
+-        for (unsigned j=0;j<8;++j) {
+-            native_qwen4_route_job job;
+-            int lookup=native_qwen4_hot_store_job(s->store,layer,ids[j],j,1,&job);
+-            if (!lookup) mask|=1u<<j;
+-            else if (lookup!=ENOENT) return lookup;
+-        }
+-    } else @autoreleasepool {
++    @autoreleasepool {
          id<MTLCommandBuffer> cb=[s->queue commandBuffer];
          if (!cb) return EIO;
 -        Q4_START(encode,rows==1);
@@ -876,10 +971,11 @@
      for (unsigned i=0;!rc && i<layout.plan.batches;++i) {
          unsigned jobs=layout.plan.job_offset[i+1]-layout.plan.job_offset[i];
          if (2*((jobs+7)/8)>b->cold->capacity) rc=ENOSPC;
-@@ -222,6 +237,11 @@
+@@ -273,7 +237,11 @@
      // A single T1 batch has at most eight jobs, hence one scatter encoder.
      // Tracked buffers on this serial queue order hot writes before cold reads.
      int tail=!rc && NATIVE_QWEN4_T1_REDUCE_TAIL && rows==1 && layout.plan.batches<=1;
+-    if (tail && device && !layout.plan.unique) tail=0; // hot already committed
 +#if Q4_CHAIN_LAYERS
 +    if (tail) native_qwen4_pipeline_extend(pipeline,&encode_tail,&tail_context);
 +#else
@@ -888,26 +984,21 @@
      if (tail && !layout.plan.unique && !encode_tail((__bridge void *)hot,tail_context)) rc=EIO;
      if (rc) {
          // Empty on entry, never committed: discard the entire recording.
-@@ -229,7 +249,7 @@
-         native_qwen4_project_after_fence(b->hot);
-         return rc;
-     }
--    if (mask) {
-+    if (hot) {
-         s->pending=hot;
-         s->active=b->hot;
-         [hot commit];
-@@ -249,6 +269,9 @@
+@@ -301,10 +269,9 @@
      int hot_error=wait_command(s);
      if (s->cold_pending || hot_error==EBUSY) return EBUSY;
      if (rc || hot_error) return rc ? rc : hot_error;
+-    if (device && mask && !s->device_reported) {
+-        fprintf(stderr,"NATIVE_QWEN4_DEVICE_MV=1\n");
+-        s->device_reported=1;
+-    }
 +    ++s->batches;
 +    s->gathered+=gathered;
 +    s->layers_with_gather+=gathered!=0;
      if (tail) return 0;
      id<MTLCommandBuffer> reduce=[s->queue commandBuffer];
      if (!reduce) return EIO;
-@@ -262,11 +285,20 @@
+@@ -318,21 +285,20 @@
      return wait_command(s);
  }
  
@@ -928,10 +1019,20 @@
      const uint32_t *ids,size_t count,size_t rows,const native_qwen4_moe_batch *b) {
 -    if (!native_qwen4_moe_submit_drain(s)) return 0;
 -    int rc;
--    @autoreleasepool { rc=run(s,layer,ids,count,rows,b); }
+-    @autoreleasepool { rc=run(s,layer,ids,count,rows,b,0); }
 -    if (rc) errno=rc;
 -    return !rc;
 -}
+-
+-#ifdef NATIVE_QWEN4_STANDALONE
+-int q4_device_finish(native_qwen4_moe_submitter *s,uint32_t layer,const uint32_t *ids,
+-                     const native_qwen4_moe_batch *b) {
+-    int rc;
+-    @autoreleasepool { rc=run(s,layer,ids,8,1,b,1); }
+-    if (rc) errno=rc;
+-    return !rc;
+-}
+-#endif
 +    return native_qwen4_pipeline_submit(s,layer,ids,count,rows,b,NULL);
 +}
 --- /dev/null
@@ -1068,20 +1169,35 @@
  #endif
 --- a/native_qwen4_rotate.m
 +++ b/native_qwen4_rotate.m
-@@ -10,6 +10,9 @@
+@@ -1,7 +1,6 @@
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #include "native_qwen4_rotate.h"
+-#include "native_qwen4_project_gather.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include "lamq_metal.h"
+@@ -13,7 +12,9 @@
  
  struct native_qwen4_rotate {
      __strong id<MTLComputePipelineState> pipeline;
+-    __strong id<MTLComputePipelineState> device_mv;
 +#if NATIVE_QWEN4_FUSE_EXPERT_MID
 +    __strong id<MTLComputePipelineState> mid;
 +#endif
  };
  
  native_qwen4_rotate *native_qwen4_rotate_create(void *device, const char *source,
-@@ -40,8 +43,24 @@
+@@ -36,17 +37,23 @@
                           "unsupported rotation pipeline");
              return NULL;
          }
+-        id<MTLComputePipelineState> device_mv=nil;
+-        if (q4_device_mv_enabled()) {
+-            opts.preprocessorMacros=@{@"Q4_DEVICE_ROTATE":@1};
+-            device_mv=lamq_compile_kernel(dev,text,opts,
+-                (LamqKernel){@"qwen4_rotate_device",256,0},error,error_bytes);
+-            if (!device_mv) return NULL;
 +#if NATIVE_QWEN4_FUSE_EXPERT_MID
 +        id<MTLFunction> mid_fn=[lib newFunctionWithName:@"qwen4_expert_mid"];
 +        id<MTLComputePipelineState> mid=mid_fn ?
@@ -1091,33 +1207,54 @@
 +                snprintf(error,error_bytes,"%s",failure.localizedDescription.UTF8String ?:
 +                         "unsupported fused expert pipeline");
 +            return NULL;
-+        }
+         }
 +#endif
          native_qwen4_rotate *s=calloc(1,sizeof(*s));
--        if (s) s->pipeline=pipeline;
-+        if (s) {
-+            s->pipeline=pipeline;
+         if (s) {
+             s->pipeline=pipeline;
+-            s->device_mv=device_mv;
 +#if NATIVE_QWEN4_FUSE_EXPERT_MID
 +            s->mid=mid;
 +#endif
-+        }
+         }
          return s;
      }
- }
-@@ -49,6 +68,9 @@
+@@ -55,7 +62,9 @@
  void native_qwen4_rotate_destroy(native_qwen4_rotate *s) {
      if (!s) return;
      s->pipeline=nil;
+-    s->device_mv=nil;
 +#if NATIVE_QWEN4_FUSE_EXPERT_MID
 +    s->mid=nil;
 +#endif
      free(s);
  }
  
-@@ -56,22 +78,20 @@
+@@ -63,43 +72,20 @@
      return a<b ? b-a<na : a-b<nb;
  }
  
+-int q4_rotate_device(native_qwen4_rotate *s,void *command,native_qwen4_rotation mode,
+-    void *ids,void *signs,void *input,void *slab,void *output) {
+-    if (!s || !s->device_mv || !command || (unsigned)mode>NATIVE_QWEN4_DN_OUT) return 0;
+-    id<MTLCommandBuffer> cb=(__bridge id<MTLCommandBuffer>)command;
+-    const size_t in[]={4096,1024,8192}, out[]={2048,1024,8192};
+-    const size_t start=Q4_SIGN_BYTES+2*Q4_MAP_BYTES;
+-    void *args[]={input,slab,output,ids,signs};
+-    size_t bytes[]={8*in[mode],1,8*out[mode],8*sizeof(uint32_t),start+3*Q4_ROTATE_MAP_BYTES};
+-    if (cb.device!=s->device_mv.device || !lamq_validate_buffers(cb.device,args,bytes,5)) return 0;
+-    id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+-    if (!enc) return 0;
+-    [enc setComputePipelineState:s->device_mv];
+-    lamq_bind(enc,args,4);
+-    [enc setBuffer:(__bridge id<MTLBuffer>)signs offset:start+mode*Q4_ROTATE_MAP_BYTES atIndex:4];
+-    uint32_t op=mode;
+-    [enc setBytes:&op length:sizeof(op) atIndex:5];
+-    [enc dispatchThreadgroups:MTLSizeMake(8,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+-    [enc endEncoding];
+-    return 1;
+-}
+-
 -int native_qwen4_rotate_encode(native_qwen4_rotate *s, void *command,
 +static int encode(native_qwen4_rotate *s, void *command,
      native_qwen4_rotation mode, const native_qwen4_route_job *jobs, size_t count,
@@ -1140,7 +1277,7 @@
      for (unsigned i=0;i<3;++i)
          if (!b[i] || b[i].device!=dev || !bytes[i] || b[i].length<bytes[i]) return 0;
      for (unsigned i=0;i<2;++i) {
-@@ -84,33 +104,37 @@
+@@ -112,33 +98,37 @@
              overlap((uintptr_t)b[i].contents,(uintptr_t)b[2].contents,bytes[i],bytes[2]))
              return 0;
      }
@@ -1352,7 +1489,16 @@
  #include "native_qwen4_profile.h"
  #include <errno.h>
  #include <stdlib.h>
-@@ -139,11 +140,10 @@
+@@ -24,6 +25,8 @@
+ native_qwen4_routed_moe *native_qwen4_routed_moe_create(void *queue,
+     native_qwen4_router *router,const native_qwen4_index *index,
+     const native_qwen4_hot_store *store,size_t budget,unsigned workers) {
++    // This variant stages every expert; it has no resident GPU maps.
++    if (q4_device_mv_enabled()) { errno=EINVAL; return NULL; }
+     if (!queue || !router || !index || !store) { errno=EINVAL; return NULL; }
+     native_qwen4_routed_moe *s=calloc(1,sizeof(*s));
+     if (!s) return NULL;
+@@ -140,15 +143,10 @@
      return 0;
  }
  
@@ -1362,11 +1508,21 @@
      native_qwen4_prefix_fn prefix,void *prefix_context,
      native_qwen4_shared_encode_fn encode,void *context) {
 -    if (!native_qwen4_routed_moe_drain(s)) return 0;
+-#ifdef NATIVE_QWEN4_STANDALONE
+-    int device=q4_device_mv_enabled();
+-    if (device && q4_gather_enabled(0)) return fail(EINVAL);
+-#endif
      @autoreleasepool {
          int rc=preflight(s,layer,b,gate,logits,probs,ids,encode!=NULL,prefix!=NULL);
          if (rc) return fail(rc);
-@@ -161,13 +161,47 @@
+@@ -164,22 +162,49 @@
+         s->pending=cb;
+         [cb commit];
          Q4_END(submit,s->router_pipeline_submit);
+-#ifdef NATIVE_QWEN4_STANDALONE
+-        // Commit first: a bounded queue can block on the second allocation.
+-        if (device && !q4_device_begin(s->moe,layer,ids,b)) return 0;
+-#endif
          if (!fence(s)) return 0;
      }
 -    uint32_t experts[8];
@@ -1381,6 +1537,8 @@
          for (unsigned j=0;j<i;++j)
              if (experts[j]==experts[i]) return fail(EDOM);
      }
+-#ifdef NATIVE_QWEN4_STANDALONE
+-    if (device) return q4_device_finish(s->moe,layer,experts,b);
 +    return 1;
 +}
 +
@@ -1402,7 +1560,7 @@
 +int native_qwen4_pipeline_ids(void *ids,uint32_t *experts) {
 +    return read_ids(ids,experts);
 +}
-+#endif
+ #endif
 +
 +static int run(native_qwen4_routed_moe *s,uint32_t layer,
 +    const native_qwen4_moe_batch *b,void *gate,void *logits,void *probs,void *ids,

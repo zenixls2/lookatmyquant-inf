@@ -21,6 +21,20 @@
     "for(uint j=0;j<G;++j) acc[r]+=float(staged[idx*G+j])*xr[j];\n" \
     "}}}\n"
 #define QKV_TRELLIS(K,G,INDEX) QKV_TRELLIS_BODY(K,G,INDEX,"float","float(xs[col+j])")
+/* Scalar RTR rows pack symbols in reverse order. In 2p5 and 3p5
+ * the first symbol is the shorter one, so the prefix rounds down. */
+#define NDP_RTR_HELPERS \
+    "inline uint ndp_prefix(uint count,uint k){return k>4u?count*k/2u:count*k;}\n" \
+    "inline uint ndp_state(const device uint *row,uint bits,uint col,uint k){\n" \
+    "uint bit=bits-ndp_prefix(col+1u,k);\n" \
+    "return lamq_window(row,bits/32u,bit/32u,bit%32u,12u)&4095u;}\n"
+#define NDP_RTR_DOT(TYPE,READ) \
+    "{uint bits=ndp_prefix(n,k);\n" \
+    "for(uint col=hl;col<n;col+=16u){" TYPE " xr=" READ ";\n" \
+    "#pragma unroll\n" \
+    "for(uint r=0;r<4u;++r){if(r0+r>=m)continue;\n" \
+    "auto row=(const device uint*)codes+(ulong)(r0+r)*(bits/32u);\n" \
+    "acc[r]+=float(staged[ndp_state(row,bits,col,k)])*xr;}}}\n"
 #define QKV_LM(K) QKV_LM_VALUE(K, "((const device float*)table)[idx]")
 #define QKV_LM_VALUE(K, VALUE) QKV_LM_BODY(K,VALUE,"float","float(xs[col])")
 #define QKV_LM_BODY(K,VALUE,TYPE,READ) \

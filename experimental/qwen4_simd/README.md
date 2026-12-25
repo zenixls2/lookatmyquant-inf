@@ -16,9 +16,10 @@ stock and fast gate weights independently of the selection algorithm.
 
 Run from the repository root on macOS with Xcode's Metal tools, Git
 and Python 3. The existing shader exporters read pinned Git objects
-from a local upstream checkout at revision
-`0abf32d8cfdf5a4c414297c353867d416ef0cd96`. The default upstream is
-`~/qwen4-upstream-review`. Override with `--upstream PATH`. The model
+from `~/src/lookatmyquant` at 0.8.14
+(`6d20b8939557bb0fba8fbeffd49f2e03d78d960b`). To reproduce the older
+`0abf32d8cfdf5a4c414297c353867d416ef0cd96` export, pass
+`--upstream ~/qwen4-upstream-review`. The model
 defaults to `models/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB`. Override
 with `--model PATH`. No lab checkout, model download or GPU is needed
 to compile with those local inputs.
@@ -437,7 +438,7 @@ three-token MTP verifier has a separate build below.
 
 The optional MTP worker runs C++17 with NEON and Accelerate for the
 draft and the native Metal target for verification. It uses the
-[pinned 3-bit Qwen4 companion](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-mtp/tree/7cf7f0d15112f5cad4490372b5d62bc2093420af).
+[pinned 3-bit Qwen4 companion](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-mtp/tree/6d3a256b807fabf043e117367d15d43a691690f5).
 Supply the directory containing layer_00_packed.safetensors,
 steering.safetensors and luts.safetensors. These files are separate
 from the target. The reader checks their sizes and SHA-256 digests.
@@ -449,6 +450,7 @@ builds, with json-c available through pkg-config. Run from the
 repository root with fresh build and output paths.
 
 ```sh
+export MTP_WEIGHTS="$PWD/models/Qwen4-35B-A3B-LookAtMyQuant-mtp"
 rtk proxy python3 -B experimental/qwen4_simd/build_mtp.py --out "$MTP_BUILD"
 rtk proxy python3 -B experimental/qwen4_simd/test_mtp.py
 rtk proxy python3 -B experimental/qwen4_simd/run_mtp.py --build "$MTP_BUILD" --weights "$MTP_WEIGHTS" --prompt "$PROMPT" --out "$MTP_OUTPUT" --gpu
@@ -564,6 +566,10 @@ output path. In each affected kernel the group cooperatively loads
 lookup retain FP32 tables (16 KiB). Kernels which already rounded each
 weight to FP16 stage the rounded values (8 KiB). LM and NVFP4R tables
 retain their original paths.
+
+With 0.8.14, all five shared RTR4 shaders already stage their tables.
+The trellis builder preserves these source/library pairs and rebuilds the
+other five. A mixture of old and new shared shaders fails validation.
 
 ```sh
 rtk proxy python3 -B experimental/qwen4_simd/build_mtp_trellis.py --base "$WARM_BUILD" --out "$TRELLIS_BUILD"
@@ -892,7 +898,7 @@ created by `build_mtp_packed.py --prompt-tiles` above, before running
 the compact conversion. Use fresh output directories.
 
 ```sh
-rtk proxy python3 -B experimental/qwen4_simd/build_mtp_adaptive.py \
+rtk proxy python3 -B experimental/qwen4_simd/build_mtp_adaptive.py --no-pressure-overlap \
     --base "$TILED_TARGET" --out "$ADAPTIVE_BUILD"
 rtk proxy python3 -B experimental/qwen4_simd/run_mtp_adaptive.py --gpu \
     --build "$ADAPTIVE_BUILD" --weights "$MTP_WEIGHTS" \
@@ -1475,24 +1481,64 @@ request. MTP alone remains faster on this prompt.
 Build the combined path on Apple Silicon from the unmodified
 `--prompt-tiles` target described above. Run from the inference checkout.
 Use a matching packed MTP directory, a 64-token prompt binary and fresh
-output paths. The standard build remains unchanged.
+output paths. A build without variant flags selects the pressure profile.
+Use `--no-pressure-overlap` for the earlier plain adaptive verifier.
+Explicit research variants such as `--eight` still select their own settings.
 
 ```bash
 P=experimental/qwen4_simd
-rtk proxy python3 -B "$P/build_mtp_adaptive.py" --pressure-overlap \
+rtk proxy python3 -B "$P/build_mtp_adaptive.py" \
   --base "$TILED_TARGET" --out "$PRESSURE_BUILD"
 rtk proxy python3 -B "$P/run_pressure.py" --gpu --build "$PRESSURE_BUILD" \
   --weights "$MTP" --prompt "$PROMPT" --out "$RESULT"
 ```
 
-Add `--prefill-down` to the run command to extend prompt overlap through
-down projection. The builder enables the ranked output grid, packed MTP
+Both `run_pressure.py` and `native_qwen4 --mtp` with this build default to
+overlap through the prefill down projection. Use `--no-prefill-down` to
+limit prompt overlap to the earlier stages. Older non-pressure builds
+retain the standard expert policy. The builder enables the ranked output grid, packed MTP
 and asynchronous history. Use this launcher for stock routing and wide
 banks. It checks the normal adaptive trace and all 190 KV digest records,
 then uses the route keys to replay prompt LRU, layer handoff, ranked
 eviction, pressure history and packet grants. Only a successful replay
 writes `pressure.json`. Compare KV digests with a reference separately.
 The trace contains routed expert IDs. Keep it with local test artifacts.
+
+For the 0.8.14 adaptive MTP comparison, add `--mtp-fused-mid` to the
+builder. Run the resulting binary with `--prefill-down` in both arms.
+Only the B run adds `--mtp-fused-mid` to `run_pressure.py`. The normal
+`mid_grid` already fuses SwiGLU and the signed transform across rows.
+B substitutes the single-row `qwen4_expert_mid` kernel for each contiguous
+run of selected experts within a row, retaining early and late visit masks.
+The runner checks for a dispatch marker before writing `pressure.json`.
+The standalone `DEVICE_MV` hot-bank path is incompatible with this
+verifier's staged expert packets and stays disabled.
+
+After a warmup, run the two arms serially in ABBA then BAAB order.
+From the inference root, compare the eight directories in execution order:
+
+```bash
+python3 ../kv-cache-lab/qwen4_pressure_compare.py --order ABBABAAB \
+  "$RESULT"/{0,1,2,3,4,5,6,7}
+```
+
+This checks the prompt and generated IDs, first full vocabulary row,
+ordered expert keys for grouped calls, speculative decisions and committed
+KV digests. It excludes the pending-read counts, which depend on I/O timing.
+The comparison does not score all vocabulary rows or qualify corpus quality.
+
+For a separate diagnostic pair, build with `--audit-logits` (implies
+`--mtp-fused-mid`) and repeat A and B once. The worker checks finite
+values and greedy picks and hashes all 128 committed FP32 vocabulary rows.
+Compare with the same script in AB order. Audit timings are excluded.
+
+On the 24 GB M3, the 0.8.14 rebuild with stock routing and 64+128 tokens
+averaged 29.911 tok/s and 5.396 s per request for the grouped grid versus
+29.733 tok/s and 5.422 s for the replacement. B lost 0.16% in ABBA and
+1.03% in BAAB. All 1,024 output IDs matched; the separate audit matched
+31,784,960 FP32 values by row digest. Keep the grouped grid as the
+adaptive MTP baseline. Code and documentation single runs of the baseline
+reached 31.23 and 24.12 tok/s respectively. Corpus quality remains open.
 
 The builder installs `read_pressure.h` and applies `read_pressure.patch`,
 `expand_pressure.patch`, `down_pressure.patch`, `prefill_pressure.patch`

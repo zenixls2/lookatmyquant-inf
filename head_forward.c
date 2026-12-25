@@ -83,6 +83,12 @@ static int evaluate(const initialized_head *h, const float *in, size_t tokens,
         tokens > SIZE_MAX/sizeof(float)/h->vocabulary ||
         (tokens && (!in || (!out && !ids)))) return 0;
     if (!tokens) return 1;
+    /* A mixed head may start with LM8. Reject it before doing any CPU work
+     * if a later bucket requires the periodic Metal decoder. */
+    for (size_t i=0;i<h->count;++i) {
+        double k=h->buckets[i].k;
+        if (!(k>=1 && k<=8) || k!=(size_t)k) return 0;
+    }
     size_t n = h->hidden_size, a = 1, p = n;
     while (p%2 == 0) { a *= 2; p /= 2; }
     if (p != 1) {
@@ -111,7 +117,7 @@ static int evaluate(const initialized_head *h, const float *in, size_t tokens,
     size_t offset = 0;
     for (size_t bi = 0; bi < h->count; ++bi) {
         const head_bucket *b = h->buckets+bi;
-        size_t k = b->k;
+        size_t k = (size_t)b->k;
         int lm = (k == 6 && !strcmp(b->format,"lm6")) || (k == 8 && !strcmp(b->format,"lm8"));
         int rtr = k >= 1 && k <= 4 && !strncmp(b->format,"rtr",3) &&
                   b->format[3] == '0'+(int)k && !b->format[4];
@@ -123,8 +129,10 @@ static int evaluate(const initialized_head *h, const float *in, size_t tokens,
             !raw_floats(&scales,&b->scales,b->rows)) goto done;
         const float *table;
         if (lm) {
-            if (strcmp(b->codes.dtype+1,"u1") || b->codes.rank != 1 ||
-                b->codes.shape[0] != b->codes.bytes || !b->levels.data ||
+            if (strcmp(b->codes.dtype+1,"u1") ||
+                !((b->codes.rank==1 && b->codes.shape[0]==b->codes.bytes) ||
+                  (b->codes.rank==2 && b->codes.shape[0]==b->rows && b->codes.shape[1]==stride)) ||
+                !b->levels.data ||
                 b->levels.count != ((size_t)1<<k)) goto done;
             table = b->levels.data;
         } else {

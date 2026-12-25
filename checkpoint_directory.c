@@ -47,11 +47,12 @@ static int compare_specs(const void *a,const void *b) {
     return strcmp(x->name,y->name);
 }
 
-/* Protect the filenames used by the model, rather than their stems: for
- * example head_packed.safetensors is not the required head_packed.npz.
+/* Current manifests identify the protected files by exact name. Older
+ * checkpoints lack this index and use the original NPZ naming convention.
  * Layer syntax must be the exact %02zu rendering of a representable size_t.
  * This recognizes syntax, not configured layer membership. */
-static int model_filename(const char *name) {
+static int model_filename(const char *name,json_object *packed) {
+    if (packed) return json_object_object_get_ex(packed,name,NULL);
     if (!strcmp(name,"embed_packed.npz") || !strcmp(name,"head_packed.npz") ||
         !strcmp(name,"luts.npz") || !strcmp(name,"steering.safetensors")) return 1;
     if (strncmp(name,"layer_",6)) return 0;
@@ -78,7 +79,7 @@ static int same_file(const struct stat *a,const struct stat *b) {
 /* Success returns 1 with either an exclusion or NULL. Failure to establish
  * identity returns 0, never an apparent "no candidate". A dangling symlink
  * with an archive extension is therefore an error, not an ignored entry. */
-static int colliding_override(DIR *d,const char *dir,const char *override_path,
+static int colliding_override(DIR *d,const char *dir,const char *override_path,json_object *packed,
                               char **exclude) {
     *exclude=NULL;
     struct stat target;
@@ -112,7 +113,7 @@ static int colliding_override(DIR *d,const char *dir,const char *override_path,
         }
         if (same_file(&target,&st)) {
             ++matches;
-            if (model_filename(name)) protected=1;
+            if (model_filename(name,packed)) protected=1;
             free(candidate);
             candidate=path;
         } else free(path);
@@ -133,7 +134,7 @@ static int colliding_override(DIR *d,const char *dir,const char *override_path,
     /* Only the Python model's actual checkpoint filenames qualify. Unrelated
      * duplicate stems continue to fail even if one was passed as an override. */
     int collides=0;
-    if (model_filename(other_name)) {
+    if (model_filename(other_name,packed)) {
         struct stat st;
         if (!stat(counterpart,&st)) {
             if (!S_ISREG(st.st_mode)) {
@@ -175,13 +176,20 @@ static int load_directory(checkpoint_store *dst,const char *dir,
     size_t count=0;
     int ok=0, scan_error=0;
     char *config=NULL,*manifest=NULL;
-    if (!colliding_override(d,dir,override_path,&exclude)) {
-        scan_error=errno;
-        goto done;
-    }
+    json_object *index=NULL,*packed=NULL;
     config=join(dir,"config.json");
     manifest=join(dir,"manifest.json");
     if (!regular(config) || !regular(manifest)) goto done;
+    if (override_path) {
+        index=checkpoint_json_load(manifest);
+        if (!json_object_is_type(index,json_type_object)) goto done;
+        if (json_object_object_get_ex(index,"packed_sha256",&packed) &&
+            !json_object_is_type(packed,json_type_object)) goto done;
+        if (!colliding_override(d,dir,override_path,packed,&exclude)) {
+            scan_error=errno;
+            goto done;
+        }
+    }
     struct dirent *entry;
     for (;;) {
         errno=0;
@@ -245,6 +253,7 @@ static int load_directory(checkpoint_store *dst,const char *dir,
     }
     ok=checkpoint_store_load(dst,config,manifest,parts,count);
 done:
+    if (index) json_object_put(index);
     for (size_t i=0;i<count;++i) {
         free((void *)parts[i].name);
         free((void *)parts[i].weights_path);

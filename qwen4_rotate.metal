@@ -8,18 +8,41 @@ inline float packed_sign(device const uchar *bits, uint i) {
 
 // runtime_mlx/lamq.py:_ROT_SRC, specialized to A=n, p=1, Pm=[1].
 // The two narrow casts are the adjacent NativeCold.forward boundaries.
+#ifdef Q4_DEVICE_ROTATE
+#define qwen4_rotate qwen4_rotate_device
+#endif
 kernel void qwen4_rotate(device const uchar *src [[buffer(0)]],
                          device const uchar *slab [[buffer(1)]],
                          device uchar *dst [[buffer(2)]],
+#ifdef Q4_DEVICE_ROTATE
+                         device const uint *ids [[buffer(3)]],
+                         device const uint *map [[buffer(4)]],
+                         constant uint &mode [[buffer(5)]],
+#else
                          constant ulong *offsets [[buffer(3)]],
                          constant uint &mode [[buffer(4)]],
+#endif
                          uint row [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_threadgroup]]) {
 #pragma clang fp contract(off)
     threadgroup float buf[2048];
     const uint n = mode == 0 ? 1024 : mode == 1 ? 512 : 2048;
     const uint base = row * n;
+#ifdef Q4_DEVICE_ROTATE
+    const uint expert = ids[row];
+    const uint cold = ~0u - 1u;
+    const uint entry = expert < 256 ? map[expert] : cold;
+    if (entry == cold) {
+        // SwiGLU consumes every GU row; leave cold route destinations alone.
+        if (mode == 0)
+            for (uint i = lane; i < n; i += 256)
+                ((device bfloat *)dst)[base+i] = bfloat(0.0f);
+        return;
+    }
+    const ulong offset = entry == ~0u ? ~0ul : ulong(entry);
+#else
     const ulong offset = offsets[row];
+#endif
     if (offset == ~0ul) {
         for (uint i = base + lane; i < base + n; i += 256) {
             if (mode == 0)

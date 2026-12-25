@@ -85,6 +85,7 @@ def compile_plan(doc, shaders, upstream, stage):
 
 
 def build(model, upstream, out):
+    revision = native.pinned_revision(upstream)
     doc = plan(model)
     if out.exists():
         raise FileExistsError(out)
@@ -96,6 +97,9 @@ def build(model, upstream, out):
         if plan(model) != doc:
             raise ValueError("Model metadata changed during compilation")
         compile_plan(doc, bundle / "shaders", upstream, stage)
+        if native.pinned_revision(upstream) != revision:
+            raise ValueError("Upstream changed during AOT export")
+        doc["upstream_revision"] = revision
         units = []
         for path in sorted(ROOT.glob("native_qwen4_*.[mc]")):
             if path.name == "native_qwen4_main.m":
@@ -162,7 +166,7 @@ def build(model, upstream, out):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--upstream", type=Path, default=Path.home() / "qwen4-upstream-review")
+    parser.add_argument("--upstream", type=Path, default=native.DEFAULT_UPSTREAM)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     build(args.model.resolve(), args.upstream.resolve(), args.out.resolve())

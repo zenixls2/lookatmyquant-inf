@@ -1,5 +1,7 @@
 #import <Metal/Metal.h>
 #include "native_qwen4_hot_store.h"
+#include "native_qwen4_project_gather.h"
+#include "native_qwen4_rotate.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -134,6 +136,32 @@ int main(void) {
         assert(!live);
         fclose(b);
         b=fixture(idx.layers+1,1);
+        assert(!setenv("NATIVE_QWEN4_DEVICE_MV","1",1));
+        const size_t extra=2*Q4_MAP_BYTES+3*Q4_ROTATE_MAP_BYTES;
+        assert(extra==9216);
+        assert(!native_qwen4_hot_store_create(dev,&idx,2,TOTAL+2*extra-1) && errno==EFBIG);
+        native_qwen4_hot_store *mapped=native_qwen4_hot_store_create(dev,&idx,2,TOTAL+2*extra);
+        assert(mapped && native_qwen4_hot_store_stats(mapped)->sign_bytes==4096+2*extra);
+        assert(native_qwen4_hot_store_stats(mapped)->payload_bytes==TOTAL);
+        for (unsigned i=0;i<2;i++) {
+            const native_qwen4_hot_view *v=native_qwen4_hot_store_layer(mapped,i);
+            Buffer *signs=(__bridge Buffer *)v->gu_s_in;
+            assert(signs.length==Q4_SIGN_BYTES+extra);
+            const q4_gather_binding *maps=(void *)((uint8_t *)signs.contents+Q4_SIGN_BYTES);
+            const uint32_t *rot=(const void *)(maps+512);
+            unsigned id=9+i;
+            native_qwen4_route_job job={0};
+            assert(!native_qwen4_hot_store_job(mapped,i,id,0,1,&job));
+            assert(maps[id].word==job.gu.code_word && maps[id+256].word==job.dn.code_word);
+            assert(rot[id]==UINT32_MAX && rot[id+512]==UINT32_MAX);
+            assert(rot[id+256]==job.dn.s_in_bits.offset);
+            for (unsigned e=0;e<256;e++) if (e!=id) {
+                assert(!maps[e].format && !maps[e+256].format);
+                for (unsigned j=0;j<3;j++) assert(rot[e+j*256]==UINT32_MAX-1);
+            }
+        }
+        native_qwen4_hot_store_destroy(mapped);
+        assert(!unsetenv("NATIVE_QWEN4_DEVICE_MV"));
         interrupt_once=YES;
         payload=reads=allocations=fail_at=0;
         native_qwen4_hot_store *s=native_qwen4_hot_store_create(dev,&idx,2,TOTAL);

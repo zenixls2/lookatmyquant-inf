@@ -162,14 +162,19 @@ def check_history(lines):
                 raise ValueError("Malformed " + tag)
 
 
-def run(build, weights, prompt, out, down=False):
-    if not json.loads((build / "build.json").read_bytes()).get("pressure_overlap"):
+def run(build, weights, prompt, out, down=True, fused_mid=False):
+    manifest = json.loads((build / "build.json").read_bytes())
+    if not manifest.get("pressure_overlap"):
         raise ValueError("Use a --pressure-overlap build")
+    if fused_mid and manifest.get("mtp_fused_mid") is not True:
+        raise ValueError("Use an --mtp-fused-mid build")
     if "LAB_PREFILL_DOWN" in os.environ:
         raise ValueError("Unset LAB_PREFILL_DOWN and use --prefill-down")
     features = adaptive.FEATURES
     try:
         adaptive.FEATURES = (*features, "Q4_CHECK_HISTORY")
+        if fused_mid:
+            adaptive.FEATURES += ("Q4_FUSED_MID",)
         if down:
             os.environ["LAB_PREFILL_DOWN"] = "1"
         adaptive.run(build, weights, prompt, out, policy="wide")
@@ -177,10 +182,21 @@ def run(build, weights, prompt, out, down=False):
         adaptive.FEATURES = features
         os.environ.pop("LAB_PREFILL_DOWN", None)
     lines = (out / "worker.log").read_text().splitlines()
+    marks = [line for line in lines if line.startswith("q4fusedmid ")]
+    if len(marks) != int(fused_mid) or (marks and not marks[0].startswith("q4fusedmid qwen4_expert_mid ")):
+        raise ValueError("Unexpected fused expert dispatch")
     check_history(lines)
+    audit_logits = manifest.get("audit_logits", False)
+    rows = [line.split()[1:] for line in lines if line.startswith("q4row ")
+            and not line.startswith("q4row metadata=")]
+    if len(rows) != (128 if audit_logits else 0) or any(
+        int(idx) != i or len(bytes.fromhex(digest)) != 32
+        for i, (idx, digest) in enumerate(rows)
+    ):
+        raise ValueError("Invalid committed logits audit")
     counts = audit(lines, down)
     with (out / "pressure.json").open("x") as f:
-        json.dump(dict(prefill_down=down, **counts), f, indent=2)
+        json.dump(dict(prefill_down=down, fused_mid=fused_mid, audit_logits=audit_logits, **counts), f, indent=2)
     print(counts)
 
 
@@ -188,7 +204,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "weights", "prompt", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--prefill-down", action="store_true")
+    parser.add_argument("--prefill-down", action=argparse.BooleanOptionalAction, default=True,
+                        help="Overlap prefill through the down projection (default: on)")
+    parser.add_argument("--mtp-fused-mid", action="store_true")
     parser.add_argument("--gpu", action="store_true", required=True)
     a = parser.parse_args()
     run(
@@ -197,4 +215,5 @@ if __name__ == "__main__":
         a.prompt.resolve(),
         a.out.resolve(),
         a.prefill_down,
+        a.mtp_fused_mid,
     )

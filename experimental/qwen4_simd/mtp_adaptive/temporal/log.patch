@@ -1,0 +1,83 @@
+--- a/native_qwen4_attn_bridge.m
++++ b/native_qwen4_attn_bridge.m
+@@ -5,5 +5,5 @@
+ struct native_qwen4_attn_bridge { __strong id<MTLComputePipelineState> pipe;
+-    __strong id<MTLComputePipelineState> pass[4];
++    __strong id<MTLComputePipelineState> pass[6];
+     __strong id<MTLBuffer> rows;
+ };
+ #include "temporal.inc"
+@@ -30,3 +30,3 @@
+ void native_qwen4_attn_bridge_destroy(native_qwen4_attn_bridge *s) {
+-    if (s) { s->pipe=nil;s->rows=nil;for(unsigned i=0;i<4;i++)s->pass[i]=nil;free(s); }
++    if (s) { s->pipe=nil;s->rows=nil;for(unsigned i=0;i<6;i++)s->pass[i]=nil;free(s); }
+ }
+--- /dev/null
++++ b/log_bridge.inc
+@@ -0,0 +1,4 @@
++#include "native_qwen4_token_cache.h"
++extern native_qwen4_gdn_cache *q4_gdn_of(native_qwen4_token_cache *);
++extern int q4_log_bind(native_qwen4_gdn_cache *,unsigned,unsigned,unsigned,
++    id<MTLCommandBuffer>,id<MTLComputeCommandEncoder>,id<MTLComputePipelineState>);
+--- a/native_qwen4_gdn_cache.m
++++ b/native_qwen4_gdn_cache.m
+@@ -7,12 +7,19 @@
+ enum { Layers=30, ConvBytes=3*8192*4, RecBytes=32*128*128*4 };
++enum { LogBytes=24704*3 };
+ struct native_qwen4_gdn_cache {
+     void *slots[4][Layers][2];
++    __strong id<MTLBuffer> changes;
++    __strong id<MTLCommandQueue> queue;
++    __strong id<MTLComputePipelineState> repair;
++    unsigned mask,width,first_at_two;
+     uint64_t position;
+     unsigned pending;
+ };
++#include "log.inc"
+ 
+ size_t native_qwen4_gdn_cache_bytes(void) {
++    if(getenv("Q4_GDN_LOG"))return Layers*(4*ConvBytes+2*RecBytes+LogBytes);
+     return 4*Layers*(ConvBytes+RecBytes);
+ }
+ 
+ void native_qwen4_gdn_cache_destroy(native_qwen4_gdn_cache *c) {
+@@ -21,4 +28,5 @@
+         for (unsigned i=0;i<Layers;i++)
+             for (unsigned k=0;k<2;k++)
+                 if (c->slots[s][i][k]) CFRelease(c->slots[s][i][k]);
++    c->changes=nil;c->queue=nil;c->repair=nil;
+     free(c);
+@@ -34,7 +42,17 @@
+     native_qwen4_gdn_cache *c=calloc(1,sizeof(*c));
+     if (!c) return NULL;
++    if(getenv("Q4_GDN_LOG")){
++        c->first_at_two=getenv("Q4_FIRST_AT_TWO")!=NULL;
++        c->changes=[d newBufferWithLength:Layers*LogBytes
++            options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
++        if(!c->changes){free(c);return NULL;}
++    }
+     for (unsigned s=0;s<4;s++)
+         for (unsigned i=0;i<Layers;i++)
+             for (unsigned k=0;k<2;k++) @autoreleasepool {
++                if(c->changes && k && s>=2){
++                    c->slots[s][i][k]=(void *)CFRetain(c->slots[s-2][i][k]);
++                    continue;
++                }
+                 size_t bytes=k?RecBytes:ConvBytes;
+                 id<MTLBuffer> b=[d newBufferWithLength:bytes
+--- a/native_qwen4_token_cache.m
++++ b/native_qwen4_token_cache.m
+@@ -105,6 +105,12 @@
++native_qwen4_gdn_cache *q4_gdn_of(native_qwen4_token_cache *c){
++    return c ? c->gdn : NULL;
++}
++extern int q4_log_finish(native_qwen4_gdn_cache *,unsigned,unsigned,unsigned);
+ int q4_commit_group(native_qwen4_token_cache *c,unsigned start,unsigned n,unsigned keep) {
+     if (!c || c->position!=start || n!=c->prefill || n>4 || !keep || keep>n ||
+-        c->pending!=Layers*n || !native_qwen4_gdn_prefill_done(c->gdn,start+keep)) return 0;
++        c->pending!=Layers*n ||
++        !q4_log_finish(c->gdn,start,n,keep) ||
++        !native_qwen4_gdn_prefill_done(c->gdn,start+keep)) return 0;
+     // KV suffixes are unreachable. The next append overwrites before reading.
+     c->position=start+keep;
+     c->prefill=c->pending=0;

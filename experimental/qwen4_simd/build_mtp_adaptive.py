@@ -80,13 +80,35 @@ def add_warm_chain(src):
     path.write_text(source.replace('RTR3_SOURCE', json.dumps(kernel)))
 
 
-def add_temporal(src):
+def add_temporal(src, gdn_log=False):
     mtp.apply(src, 'mtp_adaptive/temporal/target.patch')
     folder = ADAPTIVE/'temporal'
     body = (folder/'temporal.inc').read_text()
     if body.count('TEMPORAL_SOURCE') != 1:
         raise ValueError('Expected exactly one temporal shader marker')
     kernel = (folder/'temporal.metal').read_text()
+    if gdn_log:
+        mtp.apply(src, 'mtp_adaptive/temporal/log.patch')
+        shutil.copy2(folder/'log.inc', src/'log.inc')
+        kernel = kernel.rstrip().removesuffix('#endif') + (folder/'log.metal').read_text() + '\n#endif\n'
+        body = (src/'log_bridge.inc').read_text() + body
+        for old, new in [
+            ('@"temporal_post"}', '@"temporal_post",@"log_step",@"repair_prefix"}'),
+            ('for(unsigned i=0;i<4;i++){\n        NSError', 'for(unsigned i=0;i<6;i++){\n        NSError'),
+            ('    [e setComputePipelineState:bridge->pass[2]];\n    for(unsigned i=0;i<4;i++)BUF(i,rec[i]);',
+             '''    if(!w->warm_loop && getenv("Q4_GDN_LOG")){
+        [e setComputePipelineState:bridge->pass[4]];
+        BUF(0,rec[3]);BUF(1,rec[0]);
+        if(!q4_log_bind(q4_gdn_of(p->cache),s->layer,first,n,cb,e,bridge->pass[5])){
+            [e endEncoding];return 0;
+        }
+    }else{
+        [e setComputePipelineState:bridge->pass[2]];
+        for(unsigned i=0;i<4;i++)BUF(i,rec[i]);
+    }''')]:
+            if body.count(old)!=1:
+                raise ValueError('Unexpected temporal bridge')
+            body = body.replace(old,new)
     (src/'temporal.inc').write_text(body.replace('TEMPORAL_SOURCE', json.dumps(kernel)))
 
 
@@ -380,13 +402,16 @@ PRESSURE_FILES = ('read_pressure.h', 'read_pressure.patch', 'expand_pressure.pat
                   'down_pressure.patch', 'prefill_pressure.patch', 'grant_trace.patch')
 
 
-def pressure_inputs(recipe, fused_mid=False, audit=False):
+def pressure_inputs(recipe, fused_mid=False, audit=False, gdn_log=False):
     files = {'mtp_adaptive/warm/'+name: digest(ADAPTIVE/'warm'/name)
              for name in PRESSURE_FILES}
     if fused_mid:
         files['mtp_fused_mid.patch'] = digest(ADAPTIVE.parent/'mtp_fused_mid.patch')
     if audit:
         files['mtp_logits.patch'] = digest(ADAPTIVE.parent/'mtp_logits.patch')
+    if gdn_log:
+        for name in ('log.inc','log.metal','log.patch'):
+            files['mtp_adaptive/temporal/'+name] = digest(ADAPTIVE/'temporal'/name)
     return {**recipe, **files}
 
 
@@ -455,13 +480,16 @@ def check(root):
     pressure = doc.get('pressure_overlap', False)
     fused_mid = doc.get('mtp_fused_mid', False)
     audit = doc.get('audit_logits', False)
+    gdn_log = doc.get('gdn_log', False)
+    if type(gdn_log) is not bool or (gdn_log and not (pressure and temporal)):
+        raise ValueError('GDN log requires temporal pressure build')
     if type(audit) is not bool or (audit and not fused_mid):
         raise ValueError('Expected fused middle comparison build for logits audit')
     if type(fused_mid) is not bool or (fused_mid and not pressure):
         raise ValueError('Fused middle requires pressure overlap')
     validate_pressure(pressure, ranked, output_grid, packed_draft, async_history, dflash)
     if pressure:
-        recipes = [pressure_inputs(recipes[0], fused_mid, audit)]
+        recipes = [pressure_inputs(recipes[0], fused_mid, audit, gdn_log)]
     else:
         # Exact builder used by the ranked grid before pressure scheduling.
         recipes.append({**recipes[0], 'build_mtp_adaptive.py':
@@ -485,6 +513,17 @@ def check(root):
                         '9c1fa1152f85b8b54a4bc324c71c6853827e7e3a7ffdb7ba4055a8f32a974fce'})
     recipes.append({**recipes[0], 'build_mtp_adaptive.py':
                     '3d73c77792f4e7c7c3e46cd80fc49b419408ff63a45ee429da19625d0fe59376'})
+    prior_log = {**recipes[0], 'build_mtp_adaptive.py':
+                 'e4fb0260aef3caa290a3b0eae2c2563e3aece29ed5b219857dee22af0ca795fc'}
+    if gdn_log:
+        prior_log.update({
+            'mtp_adaptive/temporal/log.inc': '159246271090c0a22a363dbde7493d63543db75ccd00b9771ae9365898e90628',
+            'mtp_adaptive/temporal/log.metal': '676bd1e6ff9adb742f9f1e25cbaabb79ebff875758225537f63cc7195d40ccde',
+            'mtp_adaptive/temporal/log.patch': 'b4d7663d3733c4c2ad79831c045628271bb723c4e5346a9f61c92738f0ec0f94'})
+    recipes.append(prior_log)
+    if not gdn_log:
+        recipes.append({**recipes[0], 'build_mtp_adaptive.py':
+                        'ec8d22c75d71434f8f79533fe94d19282f2dbc87c48c0f292529bc6b55839910'})
     if not audit:
         recipes.append({**recipes[0], 'build_mtp_adaptive.py':
                         '4581f761c4c22cad768e466d42d79c76ec81118ddd9f2a5e7d2e13bbf00fd23a'})
@@ -528,7 +567,9 @@ def validate_grid(enabled, eight, reuse, scatter):
         raise ValueError('Output grid requires adaptive prompt expert reuse without scatter rows')
 
 
-def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, boundaries=False, ple_tiles=False, warm_chain=False, temporal=False, causal=False, packed_draft=False, prompt_hc8=False, cross_prompt=False, async_history=False, prepare_stage=False, reuse_prompt_experts=False, *, dflash=False, scatter=False, ranked=False, output_grid=False, pressure=False, cascade=False, coalesced=False, fused_mid=False, audit=False):
+def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, boundaries=False, ple_tiles=False, warm_chain=False, temporal=False, causal=False, packed_draft=False, prompt_hc8=False, cross_prompt=False, async_history=False, prepare_stage=False, reuse_prompt_experts=False, *, dflash=False, scatter=False, ranked=False, output_grid=False, pressure=False, cascade=False, coalesced=False, fused_mid=False, audit=False, gdn_log=False):
+    if gdn_log and (not temporal or not pressure or eight or dflash):
+        raise ValueError('GDN log requires four-slot temporal pressure MTP')
     if audit and not fused_mid:
         raise ValueError('Expected fused middle comparison build for logits audit')
     if fused_mid and not pressure:
@@ -553,7 +594,7 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
         raise ValueError('Use the unmodified --prompt-tiles target before compact conversion')
     recipe = draft_inputs(inputs(eight, overlap, concurrent, moe, boundaries, ple_tiles, warm_chain, temporal, causal, packed_draft, prompt_hc8, cross_prompt, async_history, prepare_stage, reuse_prompt_experts), dflash, scatter, ranked, output_grid)
     if pressure:
-        recipe = pressure_inputs(recipe, fused_mid, audit)
+        recipe = pressure_inputs(recipe, fused_mid, audit, gdn_log)
     if cascade:
         recipe = cascade_inputs(recipe)
     if coalesced:
@@ -597,7 +638,10 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
             add_warm_chain(src)
             doc['warm_chain'] = True
         if temporal:
-            add_temporal(src)
+            add_temporal(src, gdn_log)
+            if gdn_log:
+                doc['gdn_log'] = True
+                doc['first_at_two'] = True
             doc['temporal_gdn'] = True
         if causal:
             add_causal(src, bundle)
@@ -653,6 +697,8 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
                  '-DNATIVE_QWEN4_T1_REDUCE_TAIL=1', '-DNATIVE_QWEN4_PROFILE=0',
                  '-DNATIVE_QWEN4_DIAGNOSTIC_DUMP=0', '-DNATIVE_QWEN4_FUSE_EXPERT_MID=0',
                  '-DNATIVE_QWEN4_STANDALONE=1', '-DNATIVE_QWEN4_PIPELINE=1', '-DQ4_BANK_SLOTS=9']
+        if gdn_log:
+            flags.append(f'-DQ4_LOG_AUDIT={int(audit)}')
         units = sorted(f for f in src.glob('native_qwen4_*.[mc]') if f.name != 'native_qwen4_main.m')
         subprocess.run(['xcrun', 'clang', *flags, '-dynamiclib', '-install_name',
                         '@loader_path/'+packed.LIB, *units, *extra, '-framework', 'Foundation',
@@ -662,7 +708,7 @@ def build(base, out, eight=False, overlap=False, concurrent=False, moe=False, bo
         prompt.check_build(base)
         current = draft_inputs(inputs(eight, overlap, concurrent, moe, boundaries, ple_tiles, warm_chain, temporal, causal, packed_draft, prompt_hc8, cross_prompt, async_history, prepare_stage, reuse_prompt_experts), dflash, scatter, ranked, output_grid)
         if pressure:
-            current = pressure_inputs(current, fused_mid, audit)
+            current = pressure_inputs(current, fused_mid, audit, gdn_log)
         if cascade:
             current = cascade_inputs(current)
         if coalesced:
@@ -727,13 +773,14 @@ def parse_args(argv=None):
                         help='Screen packed MTP rows on GPU and enable pressure overlap')
     parser.add_argument('--contiguous-experts', action='store_true',
                         help='Pack seven-span experts into a local file and enable pressure overlap')
+    parser.add_argument('--gdn-log', action='store_true', help='Include optional terminal checkpoint replay')
     args = parser.parse_args(argv)
     if args.pressure_overlap is None:
         args.pressure_overlap = not any(v for k, v in vars(args).items() if k not in ('base', 'out'))
     elif not args.pressure_overlap and (args.draft_cascade or args.contiguous_experts or
-                                        args.audit_logits or args.mtp_fused_mid):
+                                        args.audit_logits or args.mtp_fused_mid or args.gdn_log):
         parser.error('Selected variant requires pressure overlap')
-    if args.draft_cascade or args.contiguous_experts:
+    if args.draft_cascade or args.contiguous_experts or args.gdn_log:
         args.pressure_overlap = True
     if args.audit_logits:
         args.mtp_fused_mid = True
@@ -773,4 +820,4 @@ def parse_args(argv=None):
 if __name__=='__main__':
     args = parse_args()
     build(args.base.resolve(strict=True), args.out.resolve(), args.eight, args.overlap, args.concurrent_projections, args.concurrent_moe,
-          args.group_boundaries, args.tile_ple, args.warm_chain, args.temporal_gdn, args.causal_rows, args.packed_draft, args.prompt_hc8, args.cross_prompt, args.async_history, args.prepare_stage, args.reuse_prompt_experts, scatter=args.scatter_rows, ranked=args.ranked_experts, output_grid=args.output_grid, pressure=args.pressure_overlap, cascade=args.draft_cascade, coalesced=args.contiguous_experts, fused_mid=args.mtp_fused_mid, audit=args.audit_logits)
+          args.group_boundaries, args.tile_ple, args.warm_chain, args.temporal_gdn, args.causal_rows, args.packed_draft, args.prompt_hc8, args.cross_prompt, args.async_history, args.prepare_stage, args.reuse_prompt_experts, scatter=args.scatter_rows, ranked=args.ranked_experts, output_grid=args.output_grid, pressure=args.pressure_overlap, cascade=args.draft_cascade, coalesced=args.contiguous_experts, fused_mid=args.mtp_fused_mid, audit=args.audit_logits, gdn_log=args.gdn_log)

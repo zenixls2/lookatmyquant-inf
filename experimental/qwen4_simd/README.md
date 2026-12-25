@@ -1540,6 +1540,29 @@ averaged 29.911 tok/s and 5.396 s per request for the grouped grid versus
 adaptive MTP baseline. Code and documentation single runs of the baseline
 reached 31.23 and 24.12 tok/s respectively. Corpus quality remains open.
 
+**Experimental GDN checkpoints.** Build the four-slot pressure variant
+with `--gdn-log`. Use that same build in `run_pressure.py` for A (no
+extra flags) and B (`--gdn-log`). Keep the default grouped expert grid
+on both arms. For a separate diagnostic pair, add `--audit-logits` to
+the build command and compare the two directories with
+`../kv-cache-lab/qwen4_gdn_compare.py A B`. Use fresh paths for each run.
+
+B keeps four convolution slots, two FP32 recurrent states and three
+24,704-byte log entries per GDN layer. The final state is ready on full
+acceptance. A partial accept recomputes only the accepted prefix from
+the preserved base, in order, before making the new state visible. The
+repair adds one Metal submission and wait per partial acceptance. The
+diagnostic hashes all 30 recurrent states after each grouped verification;
+it also hashes the committed vocabulary rows. The stock 64+128 audit
+matched all 44 grouped checkpoints (19 repairs) and all 128 logit rows.
+
+For a separate placement experiment use `--gdn-log` on both runs and
+add `--first-at-two` to B in `run_pressure.py`. Only width-two groups
+change: save row one and log row two. Keeping one row requires no repair;
+keeping both replays the second update in place before publishing. A
+workload that usually accepts both rows can incur extra waits. The
+runner checks `ntfirst` markers against the width-two verification trace.
+
 The builder installs `read_pressure.h` and applies `read_pressure.patch`,
 `expand_pressure.patch`, `down_pressure.patch`, `prefill_pressure.patch`
 and `grant_trace.patch` after the output grid. The following measurements

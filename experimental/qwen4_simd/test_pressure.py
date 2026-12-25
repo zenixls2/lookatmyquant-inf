@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from build_mtp_adaptive import parse_args, pressure_inputs, validate_pressure
 import run_mtp_adaptive
-from run_pressure import audit, visit, check_history
+from run_pressure import audit, visit, check_history, check_checkpoints
 
 
 def fixture():
@@ -70,6 +70,30 @@ class Pressure(unittest.TestCase):
         self.assertEqual(len(pressure_inputs({})), 6)
         self.assertEqual(set(pressure_inputs({}, True)) - set(pressure_inputs({})),
                          {"mtp_fused_mid.patch"})
+
+    def test_log_recipe(self):
+        args = ["--base", "tiles", "--out", "fresh"]
+        self.assertFalse(parse_args(args).gdn_log)
+        log = parse_args(args + ["--gdn-log"])
+        self.assertTrue(log.gdn_log and log.pressure_overlap and log.temporal_gdn)
+        self.assertFalse(log.audit_logits or log.mtp_fused_mid)
+        self.assertEqual(set(pressure_inputs({}, gdn_log=True)) - set(pressure_inputs({})),
+                         {"mtp_adaptive/temporal/log." + ext for ext in ("inc", "metal", "patch")})
+
+    def test_checkpoint_placement(self):
+        stops = ["q4stop 64 2 1", "q4stop 65 2 2", "q4stop 67 3 2", "q4stop 69 1 1"]
+        logs = [s.replace("q4stop", "ntlog") for s in stops[:3]]
+        first = ["ntfirst 64 2 1", "ntfirst 65 2 2"]
+        check_checkpoints(stops, False, False)
+        check_checkpoints(stops + logs, True, False)
+        check_checkpoints(stops + logs + first, True, True)
+        for markers in (first[:1], first[::-1], first + ["ntfirst 67 3 2"]):
+            with self.assertRaises(ValueError):
+                check_checkpoints(stops + logs + markers, True, True)
+        with self.assertRaises(ValueError):
+            check_checkpoints(stops + logs + first, True, False)
+        with self.assertRaises(ValueError):
+            check_checkpoints(stops, False, True)
 
     def test_history(self):
         lines = fixture()
